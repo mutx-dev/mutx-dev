@@ -20,6 +20,8 @@ package struct ProjectDiscovery: Sendable {
     package let projects: [LocalProject]
     /// Unreadable folders, unusable repositories and unavailable registered checkouts.
     package let skipped: Int
+    /// The portion of skipped attributable to each discovered project with unavailable checkouts.
+    package let missingByProject: [String: Int]
 
     private static let ignored: Set<String> = [
         "node_modules", "bower_components", "vendor", "Pods", "Carthage", "DerivedData", "Caches",
@@ -40,13 +42,14 @@ package struct ProjectDiscovery: Sendable {
         var folders = candidates
         var skipped = skipped
         var projects = [String: LocalProject]()
+        var missingByProject = [String: Int]()
         var known = Set<String>()
         try await withThrowingTaskGroup(of: (LocalProject?, Int).self) { tasks in
             var active = 0
             while !folders.isEmpty || active > 0 {
                 while active < 4, let folder = folders.popLast() {
                     try Task.checkCancellation()
-                    guard !known.contains(folder.path) else { continue }
+                    guard known.insert(folder.path).inserted else { continue }
                     active += 1
                     tasks.addTask {
                         do {
@@ -62,6 +65,7 @@ package struct ProjectDiscovery: Sendable {
                 if let project {
                     guard projects[project.id] == nil else { continue }
                     projects[project.id] = project
+                    if missing > 0 { missingByProject[project.id] = missing }
                     known.formUnion(project.worktrees.map(\.id))
                 }
                 skipped += missing
@@ -72,7 +76,7 @@ package struct ProjectDiscovery: Sendable {
             let order = $0.name.localizedStandardCompare($1.name)
             return order == .orderedSame ? $0.id < $1.id : order == .orderedAscending
         }
-        return ProjectDiscovery(projects: sorted, skipped: skipped)
+        return ProjectDiscovery(projects: sorted, skipped: skipped, missingByProject: missingByProject)
     }
 
     private static func candidates(in roots: [URL]) throws -> ([URL], Int) {
@@ -137,20 +141,30 @@ package struct ProjectDiscovery: Sendable {
         let common = try await git.text("rev-parse", "--path-format=absolute", "--git-common-dir")
         let fields = try await git.fields(["worktree", "list", "--porcelain", "-z"])
         var checkouts = [LocalCheckout]()
+        var unbornPrimary: URL?
         var missing = 0
-        for tree in Repository.parseWorktrees(fields) where !tree.bare {
+        for (index, tree) in Repository.parseWorktrees(fields).enumerated() where !tree.bare {
             try Task.checkCancellation()
             let path = URL(fileURLWithPath: tree.path, isDirectory: true).resolvingSymlinksInPath()
-            guard let head = tree.head, head.isObjectID, head.contains(where: { $0 != "0" }),
+            guard let head = tree.head, head.isObjectID,
                 FileManager.default.isReadableFile(atPath: path.appendingPathComponent(".git").path)
             else {
                 missing += 1
                 continue
             }
+            // Git lists an unborn branch with a zero object ID. Keep the project without a rehearsal input.
+            guard head.contains(where: { $0 != "0" }) else {
+                if index == 0, tree.branch?.hasPrefix("refs/heads/") == true {
+                    unbornPrimary = path
+                } else {
+                    missing += 1
+                }
+                continue
+            }
             let branch = tree.branch.map { String($0.dropFirst("refs/heads/".count)) }
             checkouts.append(LocalCheckout(folder: path, branch: branch, head: head))
         }
-        guard let primary = checkouts.first?.folder else { return (nil, max(1, missing)) }
+        guard let primary = checkouts.first?.folder ?? unbornPrimary else { return (nil, max(1, missing)) }
         let origin = try? await git.text("config", "--local", "--no-includes", "--get", "remote.origin.url")
         let project = LocalProject(
             id: URL(fileURLWithPath: common, isDirectory: true).resolvingSymlinksInPath().path,

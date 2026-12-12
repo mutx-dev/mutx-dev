@@ -26,32 +26,32 @@
     },
     {
       "source": "/download",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.0/MUTX-2.0.0-macOS-universal.dmg",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.1/MUTX-2.0.1-macOS-universal.dmg",
       "permanent": false
     },
     {
       "source": "/download/macos",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.0/MUTX-2.0.0-macOS-universal.dmg",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.1/MUTX-2.0.1-macOS-universal.dmg",
       "permanent": false
     },
     {
       "source": "/download/macos/arm64",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.0/MUTX-2.0.0-macOS-universal.dmg",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.1/MUTX-2.0.1-macOS-universal.dmg",
       "permanent": false
     },
     {
       "source": "/download/macos/intel",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.0/MUTX-2.0.0-macOS-universal.dmg",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.1/MUTX-2.0.1-macOS-universal.dmg",
       "permanent": false
     },
     {
       "source": "/download/macos/zip",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.0/MUTX-2.0.0-macOS-universal.zip",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.1/MUTX-2.0.1-macOS-universal.zip",
       "permanent": false
     },
     {
       "source": "/download/macos/release-notes",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/tag/v2.0.0",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/tag/v2.0.1",
       "permanent": false
     },
     {
@@ -61,7 +61,7 @@
     },
     {
       "source": "/docs",
-      "destination": "https://mutx.dev/#guide",
+      "destination": "https://github.com/mutx-dev/mutx-dev/blob/main/docs/guide.md",
       "permanent": false
     },
     {

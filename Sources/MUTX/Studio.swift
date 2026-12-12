@@ -174,6 +174,8 @@ final class Studio {
                     self.error = error.localizedDescription
                     opening = false
                     observe()
+                    // The previous rehearsal was unwatched while opening the new selection.
+                    refresh()
                 }
             }
         }

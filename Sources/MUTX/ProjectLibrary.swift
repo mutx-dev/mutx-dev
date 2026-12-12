@@ -23,7 +23,7 @@ struct ProjectLibrary: View {
         let pinned = projects.filter { catalog.pins.contains($0.id) }
         let others = projects.filter { !catalog.pins.contains($0.id) }
         let parallel = others.filter { $0.worktrees.count > 1 }
-        let solo = others.filter { $0.worktrees.count == 1 }
+        let solo = others.filter { $0.worktrees.count <= 1 }
         let duplicates = Set(
             Dictionary(grouping: catalog.projects, by: \.name).filter { $0.value.count > 1 }.keys)
         let active =
@@ -129,7 +129,7 @@ struct ProjectLibrary: View {
                     Text(error).font(.callout).foregroundStyle(Ink.negative).padding(10)
                 } else if catalog.skipped > 0 && !catalog.onGitHub {
                     Text(
-                        "Skipped \(catalog.skipped) unavailable folders or checkouts. Check access and look for a first commit."
+                        "Skipped \(catalog.skipped) unavailable folders or checkouts. Check folder access and linked paths."
                     )
                     .font(.callout).foregroundStyle(Ink.muted).padding(10)
                 }
@@ -152,7 +152,7 @@ struct ProjectLibrary: View {
             } else {
                 Empty(
                     icon: "folder.badge.plus", title: "Add your projects",
-                    hint: "Choose folders with Git repositories. Projects appear once they have a first commit."
+                    hint: "Choose the folders where you keep your Git repositories."
                 )
                 Button("Choose Folders…") { studio.sheet = .setup }.buttonStyle(PrimaryAction(emphasized: true))
                     .disabled(catalog.cloning)
@@ -193,8 +193,13 @@ struct ProjectLibrary: View {
                             Circle().fill(Ink.accent).frame(width: 6, height: 6).accessibilityLabel(
                                 "New worktree")
                         }
-                        Text("\(project.worktrees.count)").font(.callout.monospacedDigit()).foregroundStyle(
-                            Ink.muted)
+                        if project.worktrees.isEmpty {
+                            Image(systemName: "hourglass").foregroundStyle(Ink.muted)
+                                .accessibilityLabel("Waiting for the first commit")
+                        } else {
+                            Text("\(project.worktrees.count)").font(.callout.monospacedDigit()).foregroundStyle(
+                                Ink.muted)
+                        }
                     }.padding(.horizontal, 10).frame(height: duplicate ? 47 : 38).rowHover(selected: selected)
                 }.buttonStyle(.plain).help(project.folder.path)
                     .contextMenu {
@@ -204,7 +209,8 @@ struct ProjectLibrary: View {
                         Button("Reveal in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([project.folder])
                         }
-                        Button("Open Repository") { studio.open(project.folder) }
+                        Button("Open Repository") { studio.open(project.folder) }.disabled(
+                            project.worktrees.isEmpty)
                     }
             }
         }
@@ -242,45 +248,18 @@ private struct CheckoutList: View {
                     NSWorkspace.shared.activateFileViewerSelecting([project.folder])
                 }
             }.padding(.horizontal, 32).padding(.vertical, 26)
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("Worktrees").font(.system(size: 16, weight: .semibold))
-                Text("\(project.worktrees.count)").monospacedDigit().foregroundStyle(Ink.muted)
+            if project.worktrees.isEmpty {
                 Spacer()
-                if !selection.isEmpty {
-                    Button("Clear") { selection = [] }
-                } else if project.worktrees.count > 1 {
-                    Button("Select linked") { selection = Array(project.worktrees.dropFirst()) }
-                }
-            }.buttonStyle(.plain).foregroundStyle(.primary).padding(.horizontal, 32).padding(.bottom, 12)
-            Line().padding(.horizontal, 32)
-            ScrollView {
-                LazyVStack(spacing: 3) {
-                    ForEach(project.worktrees) { checkout in
-                        checkoutRow(checkout)
-                    }
-                }.padding(.horizontal, 22).padding(.vertical, 7)
+                Empty(
+                    icon: "folder", title: "Waiting for the first commit",
+                    hint: catalog.watching
+                        ? "Commit a file in this project. Its first worktree will appear here automatically."
+                        : "Commit a file in this project, then press ⌘R to refresh."
+                ).frame(maxWidth: .infinity)
+                Spacer()
+            } else {
+                checkoutPicker
             }
-            Line()
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(selection.isEmpty ? "Choose worktrees in merge order" : "\(selection.count) selected")
-                        .fontWeight(.medium)
-                    Text(
-                        selection.isEmpty
-                            ? "Or open the repository to browse branches."
-                            : "You can change the order before running a check."
-                    )
-                    .foregroundStyle(Ink.muted).font(.callout)
-                }
-                Spacer()
-                Button {
-                    catalog.selectedID = project.id
-                    catalog.markSeen(selection.isEmpty ? project.worktrees : selection)
-                    studio.open(project.folder, selecting: selection)
-                } label: {
-                    Label(selection.isEmpty ? "Open repository" : "Rehearse", systemImage: "arrow.right")
-                }.buttonStyle(PrimaryAction(emphasized: true)).keyboardShortcut(.return, modifiers: [.command])
-            }.padding(.horizontal, 30).padding(.vertical, 17)
         }
         .onChange(of: selection) {
             if !selection.isEmpty { catalog.selectedID = project.id }
@@ -292,6 +271,48 @@ private struct CheckoutList: View {
                 studio.notify("A changed worktree was deselected. Review it before rehearsing.")
             }
         }
+    }
+
+    @ViewBuilder private var checkoutPicker: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("Worktrees").font(.system(size: 16, weight: .semibold))
+            Text("\(project.worktrees.count)").monospacedDigit().foregroundStyle(Ink.muted)
+            Spacer()
+            if !selection.isEmpty {
+                Button("Clear") { selection = [] }
+            } else if project.worktrees.count > 1 {
+                Button("Select linked") { selection = Array(project.worktrees.dropFirst()) }
+            }
+        }.buttonStyle(.plain).foregroundStyle(.primary).padding(.horizontal, 32).padding(.bottom, 12)
+        Line().padding(.horizontal, 32)
+        ScrollView {
+            LazyVStack(spacing: 3) {
+                ForEach(project.worktrees) { checkout in
+                    checkoutRow(checkout)
+                }
+            }.padding(.horizontal, 22).padding(.vertical, 7)
+        }
+        Line()
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(selection.isEmpty ? "Choose worktrees in merge order" : "\(selection.count) selected")
+                    .fontWeight(.medium)
+                Text(
+                    selection.isEmpty
+                        ? "Or open the repository to browse branches."
+                        : "You can change the order before running a check."
+                )
+                .foregroundStyle(Ink.muted).font(.callout)
+            }
+            Spacer()
+            Button {
+                catalog.selectedID = project.id
+                catalog.markSeen(selection.isEmpty ? project.worktrees : selection)
+                studio.open(project.folder, selecting: selection)
+            } label: {
+                Label(selection.isEmpty ? "Open repository" : "Rehearse", systemImage: "arrow.right")
+            }.buttonStyle(PrimaryAction(emphasized: true)).keyboardShortcut(.return, modifiers: [.command])
+        }.padding(.horizontal, 30).padding(.vertical, 17)
     }
 
     private func checkoutRow(_ checkout: LocalCheckout) -> some View {

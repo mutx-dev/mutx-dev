@@ -5,7 +5,6 @@ struct GitHubLibrary: View {
     @Environment(Studio.self) private var studio
     let catalog: WorkspaceCatalog
     @State private var query = ""
-    @State private var chosen = Set<String>()
     @State private var filter = Filter.active
     private enum Filter: String, CaseIterable {
         case active = "Active", missing = "To clone", here = "On this Mac", archived = "Archived"
@@ -23,7 +22,10 @@ struct GitHubLibrary: View {
             }
         }
         let ready = visible.filter { local[$0.id] == nil }
-        let selected = catalog.repositories.filter { chosen.contains($0.id) && local[$0.id] == nil }
+        let selected = catalog.repositories.filter {
+            catalog.cloneChoices.contains($0.id) && local[$0.id] == nil
+        }
+        let hidden = selected.count - ready.filter { catalog.cloneChoices.contains($0.id) }.count
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text("GitHub").font(.system(size: 28, weight: .semibold)).tracking(-0.7)
@@ -65,9 +67,10 @@ struct GitHubLibrary: View {
                     SectionLabel("\(visible.count) shown")
                     Spacer()
                     if !ready.isEmpty {
-                        Button("Select \(ready.count) to clone") { chosen.formUnion(ready.map(\.id)) }
+                        Button("Select \(ready.count) to clone") {
+                            catalog.cloneChoices.formUnion(ready.map(\.id))
+                        }
                     }
-                    if !selected.isEmpty { Button("Clear") { chosen.removeAll() } }
                 }.buttonStyle(.plain).font(.callout).disabled(catalog.cloning)
                 ScrollView {
                     LazyVStack(spacing: 2) {
@@ -94,19 +97,20 @@ struct GitHubLibrary: View {
                 }.frame(height: 32)
             } else {
                 HStack(spacing: 12) {
-                    Text("Each clone goes into owner/repository inside the folder you choose.")
-                        .font(.callout).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+                    Text(
+                        hidden > 0
+                            ? "\(hidden) selected outside this filter. Each clone goes in owner/repository."
+                            : "Each clone goes into owner/repository inside the folder you choose."
+                    )
+                    .font(.callout).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
                     Spacer()
+                    if !selected.isEmpty { Button("Clear") { catalog.cloneChoices.removeAll() } }
                     Button("Clone \(selected.count)…") { chooseDestination(for: selected) }
                         .buttonStyle(PrimaryAction(emphasized: true))
                         .disabled(selected.isEmpty || catalog.fetching || catalog.scanning)
                 }
             }
         }.padding(.horizontal, 30).padding(.bottom, 18)
-            .onChange(of: catalog.repositories) { chosen.formIntersection(catalog.repositories.map(\.id)) }
-            .onChange(of: catalog.projects) {
-                chosen.subtract(catalog.projects.compactMap { $0.githubName?.lowercased() })
-            }
     }
 
     private func row(_ repo: GitHubRepo, local: LocalProject?) -> some View {
@@ -115,16 +119,20 @@ struct GitHubLibrary: View {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.positive)
                 Text(repo.fullName).lineLimit(1).truncationMode(.middle)
                 Spacer()
-                Button("Show worktrees") {
+                Button(local.worktrees.isEmpty ? "Show project" : "Show worktrees") {
                     catalog.selectedID = local.id
                     catalog.onGitHub = false
                 }
             } else {
                 Toggle(
                     isOn: Binding(
-                        get: { chosen.contains(repo.id) },
+                        get: { catalog.cloneChoices.contains(repo.id) },
                         set: { value in
-                            if value { chosen.insert(repo.id) } else { chosen.remove(repo.id) }
+                            if value {
+                                catalog.cloneChoices.insert(repo.id)
+                            } else {
+                                catalog.cloneChoices.remove(repo.id)
+                            }
                         })
                 ) {
                     Text(repo.fullName).lineLimit(1).truncationMode(.middle)
@@ -136,7 +144,7 @@ struct GitHubLibrary: View {
                 Image(systemName: "lock").foregroundStyle(Ink.muted).accessibilityLabel("Private")
             }
         }.padding(.horizontal, 10).frame(height: 37).rowHover(
-            selected: local == nil && chosen.contains(repo.id))
+            selected: local == nil && catalog.cloneChoices.contains(repo.id))
     }
 
     private func chooseDestination(for repositories: [GitHubRepo]) {

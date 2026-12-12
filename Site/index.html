@@ -3,17 +3,17 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MUTX for Mac — Rehearse the merge</title>
+  <title>MUTX for Mac — Test changes together</title>
   <meta name="description" content="Combine Git branches and unfinished worktrees on your Mac. Test them together, isolate a failing pair and see what changed since your last check.">
   <meta name="theme-color" content="#f6f5f0">
-  <meta property="og:title" content="MUTX for Mac — Rehearse the merge">
+  <meta property="og:title" content="MUTX for Mac — Test changes together">
   <meta property="og:description" content="Two branches can pass alone and fail together. Find the pair on your Mac, even before you commit.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://mutx.dev/">
   <meta property="og:image" content="https://mutx.dev/share.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="MUTX for Mac showing a clean Git merge and a failing pair of changes.">
+  <meta property="og:image:alt" content="MUTX for Mac. Test changes together.">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="canonical" href="https://mutx.dev/">
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
@@ -29,144 +29,63 @@
   </svg>
   <header class="wrap">
     <a class="brand" href="/" aria-label="MUTX home"><img src="/mark.svg" width="32" height="32" alt="">MUTX</a>
-    <nav aria-label="Main"><a href="#sample">Try the sample</a><a href="#guide">Guide</a>
+    <nav aria-label="Main"><a href="/docs">Guide</a>
       <a href="https://github.com/mutx-dev/mutx-dev">GitHub <svg class="arrow" aria-hidden="true"><use href="#external"/></svg></a>
     </nav>
   </header>
   <main>
-    <section class="intro wrap" aria-labelledby="headline">
-      <h1 id="headline">Rehearse<br>the merge<span>.</span></h1>
-      <div class="pitch">
-        <p>Two agents can each pass their tests and still break the build together. Test their Git worktrees on your Mac, even before you commit.</p>
-        <a class="download" href="/download/macos"><svg aria-hidden="true"><use href="#download"/></svg>Download for Mac</a>
-        <div class="compat">v2.0.0 &nbsp;·&nbsp; macOS 14+ &nbsp;·&nbsp; Apple silicon &amp; Intel</div>
+    <section class="intro" aria-labelledby="headline">
+      <div class="art">
+        <svg class="weave" aria-hidden="true" viewBox="0 0 1560 790" preserveAspectRatio="none"></svg>
+        <img src="/icon.png" alt="" width="174" height="174">
+      </div>
+      <h1 id="headline">Test changes together<span>.</span></h1>
+      <p class="pitch">Two branches can pass every test on their own and break the build together. MUTX finds the pair on your Mac, even before you commit.</p>
+      <a class="download" href="/download/macos"><svg aria-hidden="true"><use href="#download"/></svg>Download for Mac</a>
+      <p class="compat"><a href="/download/macos/release-notes">v2.0.1</a> · macOS 14+ · Git 2.43+<span class="desktop"> · </span><span class="platform">Apple silicon &amp; Intel</span></p>
+      <div class="install"><code id="brew">brew install --cask <span>mutx-dev/tap/mutx-desktop</span></code>
+        <button type="button" aria-label="Copy Homebrew command" title="Copy Homebrew command" hidden>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><g class="copy"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></g><path class="check" d="m4 12 5 5 11-11"/></svg>
+        </button>
+        <span class="sr" role="status"></span>
       </div>
     </section>
-    <figure id="tour">
-      <svg class="weave" aria-hidden="true" viewBox="0 0 1560 790" preserveAspectRatio="none"></svg>
-      <div class="product">
-        <div class="window" tabindex="0" role="region" aria-label="MUTX screenshot. Scroll sideways on small screens.">
-          <img id="scene" src="/diagnosis.webp" width="2340" height="1520" fetchpriority="high"
-            alt="In Soundcheck, Git merged three worktrees cleanly. The vocals and master branches passed individually but failed their combined check by 2 dB.">
-        </div>
-        <figcaption>
-          <div class="pan" aria-hidden="true"><div class="range"><i></i></div>Swipe to explore</div>
-          <div class="views" role="group" aria-label="Choose an app screenshot">
-            <button type="button" aria-pressed="true" data-view="diagnosis">Check</button>
-            <button type="button" aria-pressed="false" data-view="compare">Compare</button>
-            <button type="button" aria-pressed="false" data-view="conflict">Conflict</button>
-          </div>
-          <p aria-live="polite" id="caption">The merge is clean. Two changes fail the test together.</p>
-          <a id="zoom" href="/diagnosis.webp" aria-label="Open full-size screenshot" title="Open full-size screenshot">
-            <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M12 3h5v5M3 12v5h5M3 17l5-5m4-4 5-5"/></svg>
-          </a>
-        </figcaption>
-      </div>
-    </figure>
-
-    <section class="sample" id="sample" aria-labelledby="sample-title">
-      <div class="wrap inner">
-        <div class="about">
-          <div class="eyebrow"><span class="pulse"></span> Soundcheck / Interactive sample</div>
-          <h2 id="sample-title">Two edits. <br>One failure<span>.</span></h2>
-          <p>One branch turns up the vocals. Another raises the master gain. Git sees two edits on different lines. Together they push the mix past its limit.</p>
-          <p>Switch either change off to see the peak drop. In the Mac app, choose <strong>Alternatives</strong> to test the rest of your work without each branch in turn.</p>
-        </div>
-        <div class="mixer">
-          <div class="readout"><span>Output peak</span><output id="peak" for="vocal master">+2 dB</output></div>
-          <div class="meter" aria-hidden="true"><div id="level"></div></div>
-          <div class="scale" aria-hidden="true"><span>−8</span><span>0 dB</span><span>+4</span></div>
-          <div class="result" aria-live="polite" aria-atomic="true"><i></i><strong id="verdict">Fail</strong><span id="reason">2 dB above the ceiling</span></div>
-          <label><span class="dot orange"></span><code>mix/vocals</code><span class="gain">+6 dB</span>
-            <input id="vocal" type="checkbox" role="switch" checked aria-label="Include the vocals change">
-          </label>
-          <label><span class="dot blue"></span><code>mix/master</code><span class="gain">+4 dB</span>
-            <input id="master" type="checkbox" role="switch" checked aria-label="Include the master change">
-          </label>
-          <div class="source"><span>Input &nbsp; −8 dB</span><span>Ceiling &nbsp; 0 dB</span></div>
-        </div>
-      </div>
-    </section>
-
-    <section class="projects wrap" id="workspace" aria-labelledby="workspace-title">
-      <div class="about">
-        <div class="eyebrow"><span class="pulse"></span> Workspace</div>
-        <h2 id="workspace-title">Where did that<br> branch go<span>?</span></h2>
-        <p>Point MUTX at your code folders once. It groups each project with its worktrees, even the detached ones tucked away by Codex.</p>
-        <p>When Claude Code creates another worktree, it shows up alongside the others. Pick two in order and rehearse them together.</p>
-        <p>Connect GitHub if you like. Browse your repositories, see what’s already on this Mac and clone a selection in one go.</p>
-      </div>
-      <a href="/workspace.webp" class="workspace-shot" aria-label="Open the full-size workspace screenshot">
-        <img src="/workspace.webp" width="2340" height="1520" loading="lazy"
-          alt="MUTX showing a sample workspace with local projects, pinned repositories and linked worktrees ready to select in order.">
-      </a>
-    </section>
-
     <section class="guide wrap" id="guide" aria-labelledby="guide-title">
       <div>
-        <div class="eyebrow">MUTX / Field guide</div>
-        <h2 id="guide-title">Before <br>you merge<span>.</span></h2>
+        <h2 id="guide-title">How it works</h2>
+        <a class="more" href="/docs">Read the guide <svg class="arrow" aria-hidden="true"><use href="#external"/></svg></a>
       </div>
       <div class="answers">
-        <details open>
-          <summary>How do I try it?</summary>
-          <p>Drag MUTX into Applications. Choose <b>Try a sample</b> and press <kbd>⌘</kbd> <kbd>↩</kbd> to review and run the sample check. Select <b>Review Pair</b> to see the two edits side by side. The sample uses a real Git repository and a shell test.</p>
-          <p>For your own projects, choose <b>Find my projects…</b> or drop a Git folder into MUTX. Choose a base commit, add branches or worktrees, then drag to change their order. You’ll need Git 2.43 or newer.</p>
+        <details>
+          <summary>What can I check?</summary>
+          <p>Pick branches or worktrees from a Git project. MUTX combines them in a temporary folder, including any local edits you select. You can inspect the diff or run a command you trust. Your branches stay put.</p>
+          <p>Turn on failure isolation for up to six inputs. If the combined check fails, MUTX tests the base, individual changes and pairs until it finds a failure. You can then try leaving out each change in turn.</p>
         </details>
         <details>
-          <summary>Can I install with Homebrew?</summary>
-          <p>Run <code>brew install --cask mutx-dev/tap/mutx-desktop</code> to install the same signed Mac app. See the <a href="https://github.com/mutx-dev/homebrew-tap#mutx-for-mac">Homebrew tap</a> for trust and update instructions. The separate <code>mutx</code> formula installs the older CLI.</p>
+          <summary>Can I use it alongside T3 Code?</summary>
+          <p>Yes. Keep working in T3 Code, Codex, Claude Code or your editor. MUTX picks up new Git worktrees and can test their changes together. It works with hand-written code too.</p>
+          <p>MUTX doesn’t launch or direct agents. It needs no AI account or API key.</p>
         </details>
         <details>
-          <summary>How do I connect GitHub?</summary>
-          <p>Install <a href="https://cli.github.com/">GitHub CLI</a> and sign in with <code>gh auth login</code> in Terminal. Choose <b>File → Manage Workspace</b>, then <b>Include GitHub repositories</b>. Select projects and a folder for your clones. MUTX keeps each owner’s projects together and skips existing destinations.</p>
-          <p>Local discovery works without GitHub. Select parent folders once and press <kbd>⌘</kbd> <kbd>L</kbd> to come back. New repositories appear after their first commit. You can also add a folder that would normally be skipped, such as a hidden worktree directory.</p>
-        </details>
-        <details>
-          <summary>Which changes are included?</summary>
-          <p>Each selected checkout includes tracked files as they are on disk, even after partial staging. New, untracked files stay out until you choose them. Turn off tracked edits to test just the commit. The base always starts at a commit.</p>
-          <p>Detached worktrees from coding agents work too. MUTX reads local Git data directly, so you can keep your current editor and agents.</p>
-        </details>
-        <details>
-          <summary>How does MUTX find a failing pair?</summary>
-          <p>Run your own command on the combined files. If it fails and you opt in, MUTX tests the base, each input and then pairs, stopping at the first failure. Comparison supports up to six inputs. It can’t prove a single root cause or rule out a flaky test.</p>
-          <p>Once a pair fails, open <b>Alternatives</b>. MUTX can test two combinations, each leaving out one of the pair and keeping everything else. Choose a passing result to continue with those inputs, then export a patch or copy a report.</p>
-          <p>Each run gets a fresh folder without Git metadata, existing build products or submodule contents. Include setup in your command when needed. Commands run in zsh with pipefail and a 10-minute limit per run. Run only trusted code. Commands have your Mac permissions and can access other files and the network.</p>
-        </details>
-        <details>
-          <summary>What happens when an agent keeps editing?</summary>
-          <p>With live refresh enabled, MUTX watches selected worktrees and local refs. When the result goes out of date, open <b>Changes Since Check</b> to compare the checked files with the current combination. The old result stays attached to the files it tested.</p>
+          <summary>How do I add my projects?</summary>
+          <p>Choose <b>Find my projects</b> and select your code folders. MUTX groups repositories with their worktrees and watches for new ones. To open just one project, press ⌘O.</p>
+          <p>Connect GitHub through the optional GitHub CLI to browse and clone selected repositories.</p>
         </details>
         <details id="privacy">
-          <summary>What does MUTX write or send?</summary>
-          <p>Rehearsals use private temporary Git data and leave worktrees, refs and indexes alone. The app has no analytics or code upload. Commands you choose to run have your Mac permissions and can use the network.</p>
-          <p>MUTX saves preferences, folder paths, pins and recent repositories locally. Clear your workspace in the File menu and recents in Settings. Commands and check results stay in the current session.</p>
-          <p>If you enable GitHub, its CLI requests a repository list when you connect, at launch, on refresh and every 15 minutes while MUTX is open. The list stays in memory. Only repositories you select get cloned. Turn GitHub off in <b>Manage Workspace</b>.</p>
-        </details>
-        <details>
-          <summary>Is MUTX open source?</summary>
-          <p>Yes. The <a href="https://github.com/mutx-dev/mutx-dev">Mac app and website</a> are available under the <a href="https://github.com/mutx-dev/mutx-dev/blob/main/LICENSE">Apache License 2.0</a>. Build the app from source with Xcode or download a signed and notarized release. No subscription or account is required.</p>
-        </details>
-        <details>
-          <summary>Where is the original MUTX?</summary>
-          <p>Version 2 is a new native Mac app. The earlier control plane, CLI, SDK and desktop shell are preserved on the <a href="https://github.com/mutx-dev/mutx-dev/tree/legacy/control-plane-1.x">1.x branch</a>. Version 2 doesn’t migrate your previous services or accounts.</p>
+          <summary>What stays on my Mac?</summary>
+          <p>Local projects work offline. MUTX stores settings, pins and folder paths on your Mac. It has no telemetry. If you connect GitHub, its CLI requests a repository list and clones only what you select.</p>
+          <p>Checks run with your permissions and can access other files and the network. Only run code you trust. See the <a href="/docs">guide</a> for details.</p>
         </details>
       </div>
-    </section>
-
-    <section class="get wrap" id="get" aria-label="Get MUTX">
-      <img src="/icon.png" alt="" width="100" height="100">
-      <div><h2>MUTX for Mac</h2><p>Open source &nbsp;·&nbsp; Signed and notarized</p></div>
-      <a class="download" href="/download/macos"><svg aria-hidden="true"><use href="#download"/></svg>Download for Mac</a>
     </section>
   </main>
   <footer class="wrap">
     <span>© 2026 MUTX</span>
     <nav aria-label="Resources">
       <a href="/download/macos/release-notes">Release notes</a>
-      <a href="https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.0/SHA256SUMS">Checksums</a>
+      <a href="https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.1/SHA256SUMS">Checksums</a>
       <a href="#privacy">Privacy</a>
-      <a href="https://github.com/mutx-dev/mutx-dev/blob/main/LICENSE">License</a>
+      <a href="https://github.com/mutx-dev/mutx-dev/blob/main/LICENSE">Apache 2.0</a>
       <a href="https://github.com/mutx-dev/mutx-dev/issues">Support</a>
     </nav>
   </footer>

@@ -7,11 +7,9 @@ Work from the current `main` branch. Earlier deployments, the CLI and the Python
 Use a Mac with Xcode 26 or newer, Swift 6 and Git 2.43 or newer. The distribution target is macOS 14. The package has no external Swift dependencies. Open `Package.swift` in Xcode or use the command line.
 
 ```sh
-swift format format --in-place --recursive Package.swift Sources Tests
-swift format lint --strict --recursive Package.swift Sources Tests
 swift test -j 3 -Xswiftc -warnings-as-errors
 Tools/build.sh debug
-open dist/debug/MUTX.app --args --sample
+open dist/debug/MUTX.app
 ```
 
 The build script compiles the app icon and prepares an ad hoc signed development bundle. Debug builds have a separate bundle identifier. Use `JOBS=3 Tools/build.sh release` to build a universal development copy. Neither build command submits anything to Apple.
@@ -20,12 +18,23 @@ Contributions to version 2 are covered by the [Apache License 2.0](LICENSE). Kee
 
 ## What to check
 
+Format changed Swift files with `swift format format --in-place path/to/File.swift`. Run the following read-only checks before opening a pull request.
+
+```sh
+swift format lint --strict --recursive Package.swift Sources Tests
+for script in Tools/*.sh; do bash -n "$script"; done
+shellcheck Tools/*.sh
+ruff check Tools/dmg-settings.py
+ruff format --check Tools/dmg-settings.py
+plutil -lint Resources/Info.plist
+node --check Site/site.js
+```
+
 - Give Git changes tests against temporary repositories. Assert the resulting tree and the state of the original worktrees. Cover staged and unstaged edits, detached checkouts and odd file names where relevant.
-- For UI changes run Soundcheck in light and dark appearances. Isolate the failing pair, compare the edits, test an alternative and add the conflicting branch. Try the smallest supported window and keyboard navigation. Stop a running check and quit during a check.
-- With **Find my projects…**, choose disposable roots, add a linked worktree outside the roots and verify automatic discovery, pinning and selection order. The suite uses offline GitHub fixtures. Never require contributors to connect a real account to run tests.
+- For Git UI changes choose **File → Try a Sample** and run Soundcheck in light and dark appearances. Isolate the failing pair, compare the edits, test an alternative and add the conflicting branch. Try the smallest supported window and keyboard navigation. Stop a running check and quit during a check.
+- With **Find my projects…**, choose disposable roots. Verify discovery before and after the first commit. Add a linked worktree outside the roots and verify automatic discovery, pinning and selection order. The suite uses offline GitHub fixtures. Never require contributors to connect a real account to run tests.
 - Test live changes in a disposable second checkout. Verify that an earlier result no longer describes the new files, then use **Changes Since Check** to compare them.
-- Check any touched scripts with `bash -n` and ShellCheck. Use `ruff check Tools/dmg-settings.py` and `ruff format --check Tools/dmg-settings.py` for installer code. Validate the manifest with `plutil -lint Resources/Info.plist`.
-- The static site in [Site](Site) works with `python3 -m http.server 8080 --bind 127.0.0.1 --directory Site`. Try all four mixer states, the three screenshot views, the workspace image, the guide and the privacy link at phone and desktop widths. The local server does not process Vercel redirects.
+- The static site in [Site](Site) works with `python3 -m http.server 8080 --bind 127.0.0.1 --directory Site`. Check the download target, copy the Homebrew command and open the guide and privacy links at phone and desktop widths. The local server does not process Vercel redirects.
 
 ## Code layout
 
@@ -36,7 +45,7 @@ Contributions to version 2 are covered by the [Apache License 2.0](LICENSE). Kee
 | [Tests/MUTXCoreTests](Tests/MUTXCoreTests) | Integration and regression tests, including the app’s state transitions |
 | [Resources](Resources) | Bundle manifest, layered icon, wordmark and installer background |
 | [Tools](Tools) | Building, signing, notarizing and verifying the Mac packages |
-| [Site](Site) | Landing page, interactive example and download redirects |
+| [Site](Site) | Landing page and download redirects |
 
 The two Swift targets share a package-scoped API. Keep application state on the main actor and Git and process work outside it. A completed check belongs to its original files. Prefer an explicit unsupported case over an inaccurate result.
 
