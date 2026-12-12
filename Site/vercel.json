@@ -3,6 +3,17 @@
   "framework": null,
   "redirects": [
     {
+      "source": "/",
+      "has": [
+        {
+          "type": "host",
+          "value": "www.mutx.dev"
+        }
+      ],
+      "destination": "https://mutx.dev/",
+      "permanent": true
+    },
+    {
       "source": "/:path*",
       "has": [
         {
@@ -41,6 +52,31 @@
     {
       "source": "/download/macos/release-notes",
       "destination": "https://github.com/mutx-dev/mutx-dev/releases/tag/v2.0.0",
+      "permanent": false
+    },
+    {
+      "source": "/releases",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases",
+      "permanent": false
+    },
+    {
+      "source": "/docs",
+      "destination": "https://mutx.dev/#guide",
+      "permanent": false
+    },
+    {
+      "source": "/docs/releases/:version",
+      "destination": "https://github.com/mutx-dev/mutx-dev/tree/19d922d653fc3c0528e521f022f30dfdbf564b7c/docs/releases",
+      "permanent": false
+    },
+    {
+      "source": "/support",
+      "destination": "https://github.com/mutx-dev/mutx-dev/issues",
+      "permanent": false
+    },
+    {
+      "source": "/privacy-policy",
+      "destination": "https://mutx.dev/#privacy",
       "permanent": false
     }
   ],

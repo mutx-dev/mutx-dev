@@ -176,7 +176,7 @@ code, .gain { font: 14px var(--mono); letter-spacing: -.015em }
   cursor: zoom-in;
 }
 .workspace-shot img { width: 100%; height: auto }
-.answers code { font: .9em var(--mono) }
+.answers code { font: .9em var(--mono); overflow-wrap: anywhere }
 details { border-bottom: 1px solid var(--rule) }
 details:first-child { border-top: 1px solid var(--rule) }
 summary { font-size: 19px; font-weight: 545; list-style: none; line-height: 1.35; padding: 22px 0; display: flex; align-items: center; justify-content: space-between; gap: 20px; cursor: pointer; letter-spacing: -.035em }
