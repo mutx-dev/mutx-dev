@@ -8,11 +8,14 @@ enum Sheet: String, Identifiable {
     var id: String { rawValue }
 }
 
+enum AppSection: String, CaseIterable { case storage = "Storage", usage = "Usage", projects = "Projects" }
+
 enum Tab { case changes, checks }
 
 @Observable @MainActor
 final class Studio {
     let catalog: WorkspaceCatalog
+    var section: AppSection = .storage
     var showingWorkspace = false
 
     init(catalog: WorkspaceCatalog = WorkspaceCatalog()) {
@@ -23,6 +26,7 @@ final class Studio {
 
     func showWorkspace() {
         guard !running, !opening else { return }
+        section = .projects
         if catalog.configured {
             showingWorkspace = true
         } else {
@@ -119,6 +123,7 @@ final class Studio {
 
     func open(_ url: URL? = nil, selecting checkouts: [LocalCheckout] = []) {
         guard !running else { return }
+        section = .projects
         loadTask?.cancel()
         watch = nil
         watching = false

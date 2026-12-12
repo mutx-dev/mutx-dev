@@ -1,0 +1,326 @@
+import Foundation
+import MUTXCore
+import Observation
+import UserNotifications
+
+struct MonitorOptions: Codable, Equatable, Sendable {
+    var groups: Set<StorageGroup> = [.codex, .claude, .captures, .temporary]
+    var folders: [URL] = []
+    var usage = false
+    var menuBar = true
+    var minutes = 30
+    var bollard = false
+    var alerts = false
+    var freeGB = 20
+    var growthGB = 5
+
+    var canScan: Bool { !groups.isEmpty || !folders.isEmpty || usage }
+    var selected: Set<StorageGroup> { folders.isEmpty ? groups : groups.union([.folders]) }
+}
+
+private actor StorageWorker {
+    let home: URL
+    let historyFile: URL
+    let temporary: URL
+    let shared: URL
+
+    init(home: URL, historyFile: URL, temporary: URL, shared: URL) {
+        self.home = home
+        self.historyFile = historyFile
+        self.temporary = temporary
+        self.shared = shared
+    }
+
+    func measure(
+        _ options: MonitorOptions, clear: Bool, progress: @Sendable (String) -> Void
+    ) throws -> (StorageSnapshot, StorageHistory, String?) {
+        let locations = StorageLocation.locations(
+            for: options.selected, folders: options.folders, home: home, temporary: temporary, shared: shared)
+        let names = Dictionary(uniqueKeysWithValues: locations.map { ($0.id, $0.name) })
+        let scan = try StorageSnapshot(at: Date(), locations: locations, disk: home) { id in
+            progress(names[id] ?? "Storage")
+        }
+        try Task.checkCancellation()
+        var history = StorageHistory()
+        do {
+            if !clear { history = try StorageHistory.load(from: historyFile) }
+            history.record(scan.sizes, at: scan.date)
+            try Task.checkCancellation()
+            try history.save(to: historyFile)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return (scan, history, "Couldn’t update disk history. \(error.localizedDescription)")
+        }
+        return (scan, history, nil)
+    }
+
+    func clear() throws {
+        if FileManager.default.fileExists(atPath: historyFile.path) {
+            try FileManager.default.removeItem(at: historyFile)
+        }
+    }
+
+    func available() -> Int64? {
+        let info = try? home.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+        return info?.volumeAvailableCapacity.map(Int64.init)
+    }
+}
+
+@Observable @MainActor
+final class Monitor {
+    private let defaults: UserDefaults
+    private let home: URL
+    private let worker: StorageWorker
+    private var reader: UsageReader?
+    @ObservationIgnored private var scan: Task<Void, Never>?
+    @ObservationIgnored private var timer: Task<Void, Never>?
+    private var ticket = 0
+    private var started = false
+    private var pressure = StoragePressure()
+    private var clearBeforeScan = false
+    private(set) var options: MonitorOptions?
+    private(set) var storage: StorageSnapshot?
+    private(set) var history = StorageHistory()
+    private(set) var usage: UsageSnapshot?
+    private(set) var rates: [String: ModelRate]
+    private(set) var activity: BollardActivity?
+    private(set) var bollardError: String?
+    private(set) var phase: String?
+    private(set) var warnings: [String] = []
+    private(set) var freeBytes: Int64?
+    private(set) var moving = false
+    private(set) var receipts: [TrashReceipt] = []
+    var notice: String?
+    var range = TimeRange.month
+    var storageFilter: StorageGroup?
+    var usageFilter: AgentProvider?
+    var menuBarEnabled: Bool { options?.menuBar == true }
+    var active: Bool { phase != nil || moving }
+
+    init(
+        defaults: UserDefaults = .standard, home: URL = FileManager.default.homeDirectoryForCurrentUser,
+        historyFile: URL? = nil, temporary: URL = FileManager.default.temporaryDirectory,
+        shared: URL = URL(filePath: "/private/tmp")
+    ) {
+        self.defaults = defaults
+        self.home = home
+        let identifier = Bundle.main.bundleIdentifier ?? "dev.mutx.desktop"
+        let file =
+            historyFile
+            ?? home.appendingPathComponent("Library/Application Support/\(identifier)/Storage.plist")
+        worker = StorageWorker(home: home, historyFile: file, temporary: temporary, shared: shared)
+        options = defaults.data(forKey: "monitor.options").flatMap {
+            try? JSONDecoder().decode(MonitorOptions.self, from: $0)
+        }
+        rates =
+            defaults.data(forKey: "monitor.rates").flatMap {
+                try? JSONDecoder().decode([String: ModelRate].self, from: $0)
+            } ?? [:]
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+        schedule()
+        refresh()
+    }
+
+    func stop() {
+        ticket += 1
+        scan?.cancel()
+        timer?.cancel()
+        phase = nil
+        started = false
+    }
+
+    func configure(_ next: MonitorOptions) {
+        guard next.canScan, !moving else { return }
+        if let options, options.selected != next.selected || options.folders != next.folders {
+            storage = nil
+            history = StorageHistory()
+            storageFilter = nil
+            clearBeforeScan = true
+        }
+        if !next.usage {
+            usage = nil
+            reader = nil
+            usageFilter = nil
+        }
+        if !next.bollard { activity = nil; bollardError = nil }
+        if next.alerts != options?.alerts || next.freeGB != options?.freeGB
+            || next.growthGB != options?.growthGB
+        {
+            pressure = StoragePressure()
+        }
+        options = next
+        defaults.set(try? JSONEncoder().encode(next), forKey: "monitor.options")
+        stop()
+        start()
+    }
+
+    func setMenuBar(_ enabled: Bool) {
+        guard var current = options else { return }
+        current.menuBar = enabled
+        options = current
+        defaults.set(try? JSONEncoder().encode(current), forKey: "monitor.options")
+    }
+
+    func setRate(_ rate: ModelRate?, for model: UsageModel) {
+        guard rate?.isValid != false else { return }
+        rates[model.id] = rate
+        defaults.set(try? JSONEncoder().encode(rates), forKey: "monitor.rates")
+    }
+
+    func forget() async throws {
+        guard !moving else { throw Failure("Wait for the move to finish.") }
+        stop()
+        options = nil
+        defaults.removeObject(forKey: "monitor.options")
+        usage = nil
+        reader = nil
+        storage = nil
+        storageFilter = nil
+        usageFilter = nil
+        activity = nil
+        bollardError = nil
+        freeBytes = nil
+        warnings = []
+        history = StorageHistory()
+        clearBeforeScan = false
+        pressure = StoragePressure()
+        rates = [:]
+        defaults.removeObject(forKey: "monitor.rates")
+        try await worker.clear()
+    }
+
+    func refresh() {
+        guard let options, !active else { return }
+        ticket += 1
+        let id = ticket
+        warnings = []
+        phase = "Measuring storage"
+        scan = Task(priority: .utility) {
+            defer { if id == ticket { phase = nil } }
+            do {
+                let (snapshot, log, issue) = try await worker.measure(options, clear: clearBeforeScan) {
+                    [weak self] name in
+                    Task { @MainActor in
+                        guard let self, self.ticket == id, self.phase != nil else { return }
+                        self.phase = "Measuring \(name)"
+                    }
+                }
+                try Task.checkCancellation()
+                guard id == ticket else { return }
+                clearBeforeScan = false
+                storage = snapshot
+                freeBytes = snapshot.available
+                history = log
+                if let issue { warnings.append(issue) }
+                if options.alerts { await checkPressure() }
+                try Task.checkCancellation()
+                if options.bollard {
+                    phase = "Checking active folders"
+                    do {
+                        let current = try await BollardActivity.read()
+                        try Task.checkCancellation()
+                        activity = current
+                        bollardError = nil
+                    } catch {
+                        try Task.checkCancellation()
+                        activity = nil
+                        bollardError = error.localizedDescription
+                    }
+                }
+                if options.usage {
+                    phase = "Reading local token counts"
+                    let source = reader ?? UsageReader(home: home)
+                    reader = source
+                    let snapshot = try await source.read()
+                    try Task.checkCancellation()
+                    guard id == ticket else { return }
+                    usage = snapshot
+                }
+            } catch {
+                if !Task.isCancelled, id == ticket { warnings.append(error.localizedDescription) }
+            }
+        }
+    }
+
+    private func schedule() {
+        timer?.cancel()
+        guard let options, options.minutes > 0 else { return }
+        timer = Task(priority: .background) { [weak self] in
+            let interval = max(5, options.minutes) * 60
+            var elapsed = 0
+            while !Task.isCancelled {
+                let delay = options.alerts ? 60 : interval
+                do { try await Task.sleep(for: .seconds(delay), tolerance: .seconds(5)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                elapsed += delay
+                if elapsed >= interval {
+                    if !self.active { self.refresh(); elapsed = 0 }
+                } else if options.alerts {
+                    let free = await self.worker.available()
+                    guard !Task.isCancelled else { return }
+                    self.freeBytes = free
+                    await self.checkPressure()
+                }
+            }
+        }
+    }
+
+    private func checkPressure() async {
+        guard let options, options.alerts, let storage, !Task.isCancelled else { return }
+        let growth = history.change(for: Set(storage.sizes.keys), since: Date().addingTimeInterval(-86_400))
+        guard
+            pressure.update(
+                free: freeBytes, increase: growth?.bytes,
+                freeLimit: Int64(options.freeGB) * 1_000_000_000,
+                growthLimit: Int64(options.growthGB) * 1_000_000_000)
+        else { return }
+        let content = UNMutableNotificationContent()
+        content.title = pressure.low ? "Your Mac is low on space" : "Watched folders are growing"
+        let text =
+            pressure.low
+            ? "Less than \(options.freeGB) GB is available."
+            : "Measured storage grew by at least \(options.growthGB) GB in the past 24 hours."
+        content.body = text + " Open MUTX to see what changed."
+        let request = UNNotificationRequest(identifier: "storage-pressure", content: content, trigger: nil)
+        do { try await UNUserNotificationCenter.current().add(request) } catch {
+            if !Task.isCancelled { warnings.append("Check notification permission in System Settings.") }
+        }
+    }
+
+    func moveConfirmed(_ items: [ReviewedItem]) async {
+        guard !active, let options, !items.isEmpty else { return }
+        moving = true
+        do {
+            let result = try await TrashResult.move(items, useBollard: options.bollard)
+            receipts = result.receipts
+            let moved = "\(result.moved) \(result.moved == 1 ? "item" : "items") moved to Trash."
+            let more =
+                result.skipped.isEmpty
+                ? "" : " \(result.skipped.count) skipped. " + (result.skipped.first ?? "")
+            notice = moved + more
+        } catch { notice = error.localizedDescription }
+        moving = false
+        refresh()
+    }
+
+    func restore() async {
+        guard !active else { return }
+        moving = true
+        let items = receipts
+        let remaining = await Task.detached(priority: .userInitiated) {
+            items.filter { (try? $0.restore()) == nil }
+        }.value
+        receipts = remaining
+        notice =
+            remaining.isEmpty
+            ? "Restored to the original locations."
+            : "\(remaining.count) couldn’t be restored. Check Trash in Finder."
+        moving = false
+        refresh()
+    }
+}

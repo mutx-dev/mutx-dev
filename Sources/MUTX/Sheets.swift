@@ -234,6 +234,6 @@ struct Preferences: View {
                 "Local review works offline. Optional GitHub listing and cloning use GitHub CLI. Manage these in File → Manage Workspace. Your check commands can use the network."
             )
             .font(.system(size: 12)).foregroundStyle(Ink.muted).lineSpacing(3)
-        }.formStyle(.grouped).frame(width: 465, height: 405)
+        }.formStyle(.grouped)
     }
 }

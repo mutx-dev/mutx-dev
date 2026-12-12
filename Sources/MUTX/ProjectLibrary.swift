@@ -30,11 +30,7 @@ struct ProjectLibrary: View {
             projects.first { $0.id == catalog.selectedID } ?? pinned.first ?? parallel.first ?? solo.first
         HStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 5) {
-                    Spacer()
-                    Brand(size: 18)
-                    Text("MUTX").font(.system(size: 13, weight: .bold)).tracking(1)
-                }.frame(height: 48).padding(.horizontal, 18)
+                DashboardReturn().frame(height: 48).padding(.horizontal, 18)
                 Text("Workspace").font(.system(size: 22, weight: .semibold)).tracking(-0.55)
                     .padding(.horizontal, 18).padding(.top, 5)
                 SearchBox(prompt: "Find a project or branch", query: $query)

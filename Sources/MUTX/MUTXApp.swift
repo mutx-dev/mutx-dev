@@ -5,6 +5,7 @@ import SwiftUI
 @main
 struct MUTXApp: App {
     @State private var studio = Studio()
+    @State private var monitor = Monitor()
     @AppStorage("appearance") private var theme = "system"
     @NSApplicationDelegateAdaptor(Lifecycle.self) private var lifecycle
 
@@ -18,19 +19,28 @@ struct MUTXApp: App {
 
     var body: some Scene {
         Window("MUTX", id: "main") {
-            Root().environment(studio)
+            Root().environment(studio).environment(monitor)
                 .preferredColorScheme(colorScheme)
-                .onAppear { lifecycle.studio = studio }
+                .onAppear {
+                    lifecycle.studio = studio; lifecycle.monitor = monitor
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1170, height: 760)
         .commands {
             CommandGroup(replacing: .newItem) {
+                Button("Storage") { studio.section = .storage }
+                    .keyboardShortcut("1", modifiers: [.command, .option])
+                Button("Usage") { studio.section = .usage }
+                    .keyboardShortcut("2", modifiers: [.command, .option])
+                Divider()
                 Button("Workspace") { studio.showWorkspace() }
                     .keyboardShortcut("l").disabled(studio.running || studio.opening)
-                Button("Manage Workspace…") { studio.sheet = .setup }
-                    .disabled(studio.running || studio.catalog.cloning)
+                Button("Manage Workspace…") {
+                    studio.section = .projects; studio.sheet = .setup
+                }
+                .disabled(studio.running || studio.catalog.cloning)
                 Divider()
                 Button("Open Repository…") { studio.chooseFolder() }
                     .keyboardShortcut("o").disabled(studio.running)
@@ -52,42 +62,58 @@ struct MUTXApp: App {
             }
             CommandMenu("Rehearsal") {
                 Button("Refresh") {
-                    if studio.showingWorkspace { studio.catalog.refresh() } else { studio.refresh() }
+                    if studio.section != .projects {
+                        monitor.refresh()
+                    } else if studio.showingWorkspace {
+                        studio.catalog.refresh()
+                    } else {
+                        studio.refresh()
+                    }
                 }.keyboardShortcut("r").disabled(
-                    !studio.showingWorkspace && (studio.repository == nil || studio.running))
+                    studio.section == .projects
+                        ? (!studio.showingWorkspace && (studio.repository == nil || studio.running))
+                        : monitor.active || monitor.options == nil)
                 Button("Choose Base…") { studio.sheet = .selection }.keyboardShortcut("b").disabled(
-                    studio.showingWorkspace || studio.repository == nil || studio.running)
+                    studio.section != .projects || studio.showingWorkspace || studio.repository == nil
+                        || studio.running)
                 Divider()
                 Button("Show Changes") { studio.tab = .changes }.keyboardShortcut("1").disabled(
-                    studio.showingWorkspace || studio.preview == nil)
+                    studio.section != .projects || studio.showingWorkspace || studio.preview == nil)
                 Button("Show Checks") { studio.tab = .checks }.keyboardShortcut("2").disabled(
-                    studio.showingWorkspace || studio.preview == nil)
+                    studio.section != .projects || studio.showingWorkspace || studio.preview == nil)
                 Button("Next File") { studio.stepFile(by: 1) }.keyboardShortcut(
                     "]", modifiers: [.command, .option]
                 )
-                .disabled(studio.showingWorkspace || studio.tab != .changes || studio.visibleFiles.isEmpty)
+                .disabled(
+                    studio.section != .projects || studio.showingWorkspace || studio.tab != .changes
+                        || studio.visibleFiles.isEmpty)
                 Button("Previous File") { studio.stepFile(by: -1) }.keyboardShortcut(
                     "[", modifiers: [.command, .option]
                 )
-                .disabled(studio.showingWorkspace || studio.tab != .changes || studio.visibleFiles.isEmpty)
+                .disabled(
+                    studio.section != .projects || studio.showingWorkspace || studio.tab != .changes
+                        || studio.visibleFiles.isEmpty)
                 Button("Changes Since Check…") { studio.sheet = .sinceCheck }
                     .disabled(
-                        !studio.canCheck || studio.evidence == nil
+                        studio.section != .projects || !studio.canCheck || studio.evidence == nil
                             || studio.evidence?.combined.tree == studio.preview?.merge.tree)
                 Divider()
                 Button("Run Check…") { studio.sheet = .command }.keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!studio.canCheck)
+                    .disabled(studio.section != .projects || !studio.canCheck)
                 Button("Stop Check") { studio.stop() }.keyboardShortcut(".").disabled(!studio.running)
                 Divider()
                 Button("Copy Report…") { studio.sheet = .report }.keyboardShortcut(
                     "c", modifiers: [.command, .shift]
                 )
-                .disabled(!studio.canShare)
+                .disabled(studio.section != .projects || !studio.canShare)
                 Button("Export Patch…") { studio.exportPatch() }.keyboardShortcut("e")
-                    .disabled(!studio.canCheck || studio.preview?.changes.isEmpty != false)
+                    .disabled(
+                        studio.section != .projects || !studio.canCheck
+                            || studio.preview?.changes.isEmpty != false)
             }
             CommandGroup(replacing: .help) {
-                Button("MUTX Guide") { studio.sheet = .guide }.keyboardShortcut("?", modifiers: .command)
+                Link("MUTX Guide", destination: URL(string: "https://mutx.dev/docs")!)
+                Button("Git Project Help") { studio.sheet = .guide }.keyboardShortcut("?", modifiers: .command)
                 Link(
                     "Release Notes",
                     destination: URL(string: "https://github.com/mutx-dev/mutx-dev/releases/latest")!)
@@ -97,15 +123,40 @@ struct MUTXApp: App {
             }
         }
         Settings {
-            Preferences().environment(studio).preferredColorScheme(colorScheme)
+            TabView {
+                MonitorPreferences().tabItem { Label("Monitoring", systemImage: "internaldrive") }
+                Preferences().tabItem { Label("General", systemImage: "gearshape") }
+            }
+            .frame(width: 550, height: 580)
+            .environment(studio).environment(monitor).preferredColorScheme(colorScheme)
         }
+        MenuBarExtra(isInserted: Binding(get: { monitor.menuBarEnabled }, set: { monitor.setMenuBar($0) })) {
+            StatusPanel().environment(studio).environment(monitor).preferredColorScheme(colorScheme)
+        } label: {
+            if let url = Bundle.main.url(forResource: "Mark", withExtension: "png"),
+                let icon = NSImage(contentsOf: url)
+            {
+                Image(nsImage: menuIcon(icon)).renderingMode(.template).accessibilityLabel("MUTX")
+            } else {
+                Label("MUTX", systemImage: "internaldrive")
+            }
+        }.menuBarExtraStyle(.window)
+    }
+
+    private func menuIcon(_ icon: NSImage) -> NSImage {
+        icon.size = NSSize(width: 19, height: 19)
+        return icon
     }
 }
 
 final class Lifecycle: NSObject, NSApplicationDelegate {
     weak var studio: Studio?
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    weak var monitor: Monitor?
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        monitor?.menuBarEnabled != true
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        monitor?.stop()
         let tasks = studio?.prepareForExit() ?? []
         // AppKit runs a nested event loop after terminateLater. Don't enqueue
         // another main-actor task just to exit an idle application.
@@ -120,6 +171,7 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
 
 private struct Root: View {
     @Environment(Studio.self) private var studio
+    @Environment(Monitor.self) private var monitor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dropTarget = false
     @State private var started = false
@@ -127,7 +179,9 @@ private struct Root: View {
     var body: some View {
         @Bindable var studio = studio
         ZStack {
-            if studio.showingWorkspace {
+            if studio.section != .projects {
+                if monitor.options == nil { StartMonitoring() } else { Dashboard() }
+            } else if studio.showingWorkspace {
                 ProjectLibrary()
             } else if let repo = studio.repository {
                 HStack(spacing: 0) {
@@ -211,6 +265,7 @@ private struct Root: View {
         .onAppear {
             guard !started else { return }
             started = true
+            monitor.start()
             studio.catalog.start(live: studio.monitorEnabled)
             if CommandLine.arguments.contains("--sample") {
                 studio.open()
