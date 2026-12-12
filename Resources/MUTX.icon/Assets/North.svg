@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs><linearGradient id="flare" gradientUnits="userSpaceOnUse" x1="512.000" y1="135.200" x2="776.395" y2="350.473"><stop offset="0" stop-color="#FFA74C"/><stop offset="0.18" stop-color="#FF842A"/><stop offset="0.41" stop-color="#FF6611"/><stop offset="0.78" stop-color="#FF5B03"/><stop offset="0.91" stop-color="#FF5000"/><stop offset="0.975" stop-color="#D53B00"/><stop offset="1" stop-color="#AE2700"/></linearGradient></defs>
+  <path d="M154.4 597.2 Q154.4 574.4 168.8 556.724 L471.848 184.52 Q512 135.2 552.152 184.52 L731.84 405.2 Q731.836 405.2 731.84 405.2 L644.876 512 Q644.879 512 644.876 512 L521.096 359.972 Q512 348.8 502.904 359.972 L167.276 772.184 Q154.4 788 154.4 767.6 Z" fill="url(#flare)"/>
+</svg>

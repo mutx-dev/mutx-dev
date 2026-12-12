@@ -1,0 +1,57 @@
+name: MUTX for Mac
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  mac:
+    name: Test on ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, macos-26-intel]
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          uname -m
+          xcodebuild -version
+          swift --version
+          git --version
+      - name: Format and check release scripts
+        run: |
+          swift format lint --strict --recursive Package.swift Sources Tests
+          for script in Tools/*.sh; do bash -n "$script"; done
+          plutil -lint Resources/Info.plist
+      - name: Compile and run integration tests
+        run: swift test -j 3 -Xswiftc -warnings-as-errors
+      - name: Build the universal app
+        if: runner.arch == 'ARM64'
+        run: Tools/build.sh release
+      - name: Build the Intel app
+        if: runner.arch == 'X64'
+        run: Tools/build.sh debug
+
+  validation:
+    name: Required Validation
+    runs-on: ubuntu-latest
+    needs: mac
+    if: always()
+    timeout-minutes: 2
+    steps:
+      - name: Require both architectures
+        run: test "${{ needs.mac.result }}" = success

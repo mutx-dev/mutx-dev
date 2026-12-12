@@ -1,0 +1,8 @@
+{
+  "indentation": {"spaces": 4},
+  "lineLength": 112,
+  "respectsExistingLineBreaks": true,
+  "rules": {
+    "AlwaysUseLowerCamelCase": false
+  }
+}

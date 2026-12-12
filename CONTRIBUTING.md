@@ -1,188 +1,53 @@
-# Contributing
+# Contributing to MUTX for Mac
 
-Thanks for helping improve `mutx.dev`.
+Work from the current `main` branch. Earlier deployments, the CLI and the Python SDK live on [legacy/control-plane-1.x](https://github.com/mutx-dev/mutx-dev/tree/legacy/control-plane-1.x).
 
-## Before You Start
+## Build
 
-- Read `README.md`, `docs/README.md`, `roadmap.md`, and `docs/project-status.md`.
-- Trust the code over older docs when they disagree.
-- Keep changes scoped. This repo spans web, API, CLI, SDK, Docker, Terraform, and Ansible.
+Use a Mac with Xcode 26 or newer, Swift 6 and Git 2.43 or newer. The distribution target is macOS 14. The package has no external Swift dependencies. Open `Package.swift` in Xcode or use the command line.
 
-## Local Setup
-
-Use the canonical quickstart in `docs/deployment/quickstart.md`.
-
-### Quick Start (Makefile)
-
-For rapid local development, use the Makefile targets:
-
-```bash
-make help              # Show available targets
-make dev               # Start local dev stack (Docker Compose)
-make test-auth         # Register test user, login, get token (one-command)
-make test-api          # Run API health tests
-make test              # Run full test suite
-make lint              # Run linters
+```sh
+swift format format --in-place --recursive Package.swift Sources Tests
+swift format lint --strict --recursive Package.swift Sources Tests
+swift test -j 3 -Xswiftc -warnings-as-errors
+Tools/build.sh debug
+open dist/debug/MUTX.app --args --sample
 ```
 
-This starts the FastAPI backend on http://localhost:8000 with API docs at http://localhost:8000/docs.
+The build script compiles the app icon and prepares an ad hoc signed development bundle. Debug builds have a separate bundle identifier. Use `JOBS=3 Tools/build.sh release` to build a universal development copy. Neither build command submits anything to Apple.
 
-## What To Work On
+Contributions to version 2 are covered by the [Apache License 2.0](LICENSE). Keep changes focused. Explain the behavior and how you tested it in a pull request. Never commit signing material, private logs, real worktree paths or user repositories. Send a minimal synthetic example with bug reports.
 
-The best starting points live in:
+## What to check
 
-- `roadmap.md`
-- `docs/project-status.md`
-- open issues created from those docs
+- Give Git changes tests against temporary repositories. Assert the resulting tree and the state of the original worktrees. Cover staged and unstaged edits, detached checkouts and odd file names where relevant.
+- For UI changes run Soundcheck in light and dark appearances. Isolate the failing pair, compare the edits, test an alternative and add the conflicting branch. Try the smallest supported window and keyboard navigation. Stop a running check and quit during a check.
+- With **Find my projects…**, choose disposable roots, add a linked worktree outside the roots and verify automatic discovery, pinning and selection order. The suite uses offline GitHub fixtures. Never require contributors to connect a real account to run tests.
+- Test live changes in a disposable second checkout. Verify that an earlier result no longer describes the new files, then use **Changes Since Check** to compare them.
+- Check any touched scripts with `bash -n` and ShellCheck. Use `ruff check Tools/dmg-settings.py` and `ruff format --check Tools/dmg-settings.py` for installer code. Validate the manifest with `plutil -lint Resources/Info.plist`.
+- The static site in [Site](Site) works with `python3 -m http.server 8080 --bind 127.0.0.1 --directory Site`. Try all four mixer states, the three screenshot views, the workspace image, the guide and the privacy link at phone and desktop widths. The local server does not process Vercel redirects.
 
-Good contribution shapes:
+## Code layout
 
-- API contract fixes
-- CLI and SDK alignment
-- dashboard/product surface improvements
-- docs drift cleanup
-- backend tests and CI improvements
+| Path | Responsibility |
+| --- | --- |
+| [Sources/MUTXCore](Sources/MUTXCore) | Git plumbing, snapshot lifetimes, diffs, check execution and evidence |
+| [Sources/MUTX](Sources/MUTX) | Native views, app state, commands and live refresh |
+| [Tests/MUTXCoreTests](Tests/MUTXCoreTests) | Integration and regression tests, including the app’s state transitions |
+| [Resources](Resources) | Bundle manifest, layered icon, wordmark and installer background |
+| [Tools](Tools) | Building, signing, notarizing and verifying the Mac packages |
+| [Site](Site) | Landing page, interactive example and download redirects |
 
-## GitBook Sync Guardrails
+The two Swift targets share a package-scoped API. Keep application state on the main actor and Git and process work outside it. A completed check belongs to its original files. Prefer an explicit unsupported case over an inaccurate result.
 
-GitBook is a presentation layer over repo content, not a second source of truth.
+## Maintainers’ release checklist
 
-- GitHub stays canonical for synced docs content.
-- `.gitbook.yaml` pins GitBook to the repo root.
-- `README.md` and `SUMMARY.md` are repo-owned and control the published homepage and sidebar.
-- Do not create README pages from the GitBook UI.
-- Prefer GitHub -> GitBook for the first sync after structural cleanup.
+1. Set the version and increasing build number in [Info.plist](Resources/Info.plist). Update the site version and file paths in [vercel.json](Site/vercel.json) and [index.html](Site/index.html). Capture the real sample UI if it changed.
+2. Run the gates above, review the final diff and check both Mac CI jobs. Document any infrastructure outage, run the same gates locally for both architectures and keep results visible in the release record. Never waive a code failure. Release from the exact reviewed source.
+3. Use a valid Developer ID Application identity and a previously configured `notarytool` Keychain profile. Install `uv` for the pinned installer builder. Provide the identity selector in `SIGNING_IDENTITY` and the profile name in `NOTARY_PROFILE` through the local release environment. Keep credentials in Keychain.
+4. Run `Tools/release.sh`. This builds a universal app, signs it with a secure timestamp and hardened runtime, waits for notarization and staples the app. It separately signs, notarizes and staples the installer. Both packages are verified locally. Submission records under `dist/notary` are private.
+5. Tag the reviewed commit. Create a draft GitHub release containing only the DMG, ZIP and `SHA256SUMS` from `dist/<version>/`. Verify version, checksum and release notes before making it public.
+6. Download all three public assets into an empty folder. Run `Tools/verify-release.sh /absolute/path/to/downloads` and compare the public checksums with the local manifest. Launch the distributed app and exercise the sample.
+7. Deploy only the contents of `Site`. Check the production download aliases against the release. The homepage, Homebrew cask and GitHub release should all point at the same installer.
 
-## Pull Requests
-
-- Prefer small PRs by area.
-- Link an issue when there is one.
-- Explain what changed and why.
-- Include the validation commands you ran.
-- Update the closest docs when behavior changes.
-- Do not bundle unrelated cleanup with the main change.
-
-Recommended split for CLI/TUI distribution work:
-
-- PR 1: release/docs truth plus shared CLI service extraction
-- PR 2: `mutx tui` shell and operator flows
-- PR 3: Homebrew tap/formula and install docs
-
-### Updating the Changelog
-
-When your change affects users, update [CHANGELOG.md](CHANGELOG.md):
-
-1. Add your change under the `[Unreleased]` section
-2. Use the appropriate type:
-   - **Added**: New features
-   - **Changed**: Changes to existing functionality
-   - **Fixed**: Bug fixes
-   - **Security**: Security-related changes
-3. Be descriptive but concise
-
-Example:
-```markdown
-### Added
-- New `/agents/list` endpoint for bulk agent retrieval
-```
-
-## Validation
-
-Use the smallest relevant validation set for your change.
-
-### Frontend
-
-```bash
-npm run lint
-npm run typecheck
-npm run build
-```
-
-### Python API, CLI, and SDK
-
-```bash
-ruff check src/api cli sdk
-ruff format --check src/api cli sdk src/security
-python3 -m compileall src/api cli sdk/mutx
-```
-
-### CLI/TUI
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev,tui]"
-mutx --help
-mutx status
-python -m pytest tests/test_cli_auth_and_tui.py tests/test_cli_agents_contract.py tests/test_cli_deploy_contract.py
-```
-
-### Playwright
-
-```bash
-npm run build
-npx playwright test --list
-```
-
-Important: Playwright targets the local standalone app server from `playwright.config.ts`, so build first when `.next/standalone` is missing.
-
-### Helm Chart / Kubernetes
-
-```bash
-helm lint infrastructure/helm/mutx
-helm template mutx infrastructure/helm/mutx
-```
-
-## Release Process
-
-For maintainers releasing new versions:
-
-1. **Update versions** in:
-   - `package.json` (frontend/app)
-   - root `pyproject.toml` (CLI distribution)
-   - `sdk/pyproject.toml` (SDK, when needed)
-
-2. **Update CHANGELOG.md**:
-   - Move `[Unreleased]` items to a new version section
-   - Add release date
-   - Create GitHub Release with the notes
-
-3. **Run validation**:
-   ```bash
-   npm run release:check
-   ```
-
-4. **Tag and publish**:
-   - Frontend: `git tag v1.4.0 && git push origin v1.4.0`
-   - CLI: `git tag cli-v0.2.1 && git push origin cli-v0.2.1`
-
-5. **Publish the third-party tap**:
-   - Push the matching `cli-vX.Y.Z` tag
-   - The release workflow regenerates and pushes `mutx-dev/homebrew-tap`
-   - If automation fails, run `python scripts/generate_homebrew_formula.py --tag cli-vX.Y.Z --output homebrew-tap/Formula/mutx.rb`
-   - Validate with `brew tap mutx-dev/homebrew-tap && brew install mutx && mutx status`
-
-See [docs/changelog-status.md](docs/changelog-status.md) for full release documentation.
-
-## Source Of Truth
-
-When behavior is unclear, inspect:
-
-- `src/api/routes/`
-- `cli/commands/`
-- `sdk/mutx/`
-- `docker-compose.yml`
-- `infrastructure/docker/docker-compose.prod.yml`
-- `infrastructure/helm/mutx/` (Kubernetes/Helm chart and K8s manifests)
-
-## Questions And Support
-
-See `support.md`.
-
-## Licensing
-
-MUTX core is source-available under [BUSL-1.1](LICENSE). The Python SDK is licensed under [Apache-2.0](sdk/LICENSE).
-
-By contributing to this repository, you confirm that your contributions do not conflict with these license terms. If you are contributing significant new code, ensure your employer or legal counsel is aware of the licensing terms.
-
-For commercial licensing questions, contact hello@mutx.dev.
+See Apple’s [software distribution guide](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution) and [notarization documentation](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
