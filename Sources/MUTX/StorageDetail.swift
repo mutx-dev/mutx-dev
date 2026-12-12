@@ -2,17 +2,39 @@ import MUTXCore
 import QuickLook
 import SwiftUI
 
+enum StorageDetailList: Hashable {
+    case items, builds, families
+
+    var title: String {
+        switch self {
+        case .items: "Largest items"
+        case .builds: "Build folders"
+        case .families: "Name families"
+        }
+    }
+}
+
 struct StorageDetail: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(Monitor.self) private var monitor
     let row: StorageRow
-    @State private var builds = false
+    @State private var list: StorageDetailList
     @State private var reviewing = false
     @State private var selected: InventoryItem?
+
+    init(row: StorageRow, list: StorageDetailList = .items) {
+        self.row = row
+        _list = State(initialValue: list)
+    }
+
+    private var builds: Bool { list == .builds }
 
     var body: some View {
         let summary = row.summary
         let entries = builds ? summary.buildGroups : summary.children
+        let lists =
+            [StorageDetailList.items] + (summary.buildGroups.isEmpty ? [] : [.builds])
+            + (summary.families.isEmpty ? [] : [.families])
         VStack(alignment: .leading, spacing: 16) {
             HStack(alignment: .firstTextBaseline) {
                 Text(row.location.name).font(.system(size: 23, weight: .semibold)).lineLimit(1)
@@ -28,12 +50,15 @@ struct StorageDetail: View {
                 Spacer()
                 Button("Open in Finder") { NSWorkspace.shared.open(row.location.root.url) }
             }.foregroundStyle(Ink.muted)
-            if !summary.buildGroups.isEmpty {
-                ChoiceStrip("Items", [false, true], selected: $builds) {
-                    $0 ? "Build folders" : "Largest items"
-                }
+            if lists.count > 1 {
+                ChoiceStrip("Items", lists, selected: $list) { $0.title }
             }
-            if builds {
+            if list == .families {
+                ReportMessage(
+                    message:
+                        "Folders and files named by the same tool, such as numbered pytest runs or mktemp workspaces. Explain shows which Tidy rule looks after each."
+                )
+            } else if builds {
                 ReportMessage(
                     message:
                         "Review checks individual compilation caches for age, contents and Git status. Project and dependency folders stay in place."
@@ -51,13 +76,23 @@ struct StorageDetail: View {
             Line()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(entries) { item in
-                        itemRow(item)
-                        Line()
+                    if list == .families {
+                        ForEach(summary.families) { family in
+                            FamilyRow(root: row.location.root.url, family: family, total: row.bytes)
+                            Line()
+                        }
+                    } else {
+                        ForEach(entries) { item in
+                            itemRow(item)
+                            Line()
+                        }
+                    }
+                    if !summary.protected.isEmpty {
+                        ProtectedNote(paths: summary.protected).padding(.top, 12)
                     }
                 }
             }
-            if builds ? summary.buildGroupsTruncated : summary.childrenTruncated {
+            if list != .families && (builds ? summary.buildGroupsTruncated : summary.childrenTruncated) {
                 Text("Showing the largest \(entries.count) items. The total includes the rest.").font(.callout)
                     .foregroundStyle(Ink.muted)
             }
@@ -294,4 +329,206 @@ struct ReviewFiles: View {
             }
         }.frame(height: 49)
     }
+}
+
+/// Children macOS keeps from every app. They aren't measured, and granting access can't change that.
+struct ProtectedNote: View {
+    let paths: [String]
+
+    var body: some View {
+        let names = Dictionary(grouping: paths) { ($0 as NSString).lastPathComponent }
+            .sorted { $0.key < $1.key }
+            .map { name, found in found.count == 1 ? name : "\(found.count) \(name) folders" }
+            .joined(separator: ", ")
+        ReportMessage(
+            message:
+                "Not measured: \(names). macOS protects \(paths.count == 1 ? "it" : "these") from every app.",
+            icon: "lock"
+        )
+        .help(paths.map { ($0 as NSString).abbreviatingWithTildeInPath }.joined(separator: "\n"))
+    }
+}
+
+/// One family of generated names in a temporary folder, with Reveal and Explain.
+struct FamilyRow: View {
+    let root: URL
+    let family: InventoryFamily
+    let total: Int64
+    var compact = false
+    @State private var explaining = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: family.members > 1 ? "square.stack" : "folder").foregroundStyle(Ink.muted)
+                .frame(width: compact ? 14 : 20)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(family.title).fontWeight(.medium).truncationMode(.middle)
+                if !compact {
+                    Text(caption).font(.system(size: 11)).foregroundStyle(Ink.muted)
+                }
+            }.lineLimit(1).help(root.appending(path: family.name).path)
+            if compact {
+                Text(members).foregroundStyle(Ink.muted).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            ToolButton("Explain", "questionmark.circle", active: explaining) { explaining.toggle() }
+                .popover(isPresented: $explaining, arrowEdge: .leading) {
+                    FamilyExplanation(root: root, family: family)
+                }
+            if compact {
+                ToolButton("Reveal in Finder", "folder") { reveal() }
+                // Lines up with the location table's On disk column.
+                Text(Readout.size(family.bytes)).monospacedDigit().foregroundStyle(Ink.muted)
+                    .frame(width: 103, alignment: .trailing)
+            } else {
+                Text(Readout.size(family.bytes)).monospacedDigit().frame(width: 114, alignment: .trailing)
+                ToolButton("Reveal in Finder", "folder") { reveal() }
+            }
+        }
+        .font(.system(size: compact ? 13 : 14)).frame(height: compact ? 32 : 52)
+    }
+
+    private var members: String {
+        family.members == 1 ? "" : "\(family.members.formatted()) items"
+    }
+
+    private var caption: String {
+        var parts = [String]()
+        if family.members > 1 { parts.append(members) }
+        parts.append(family.fileCount == 1 ? "1 file" : "\(family.fileCount.formatted()) files")
+        if total > 0 {
+            parts.append(
+                (Double(family.bytes) / Double(total)).formatted(.percent.precision(.fractionLength(0))))
+        }
+        if let date = family.lastModified {
+            parts.append("modified " + date.formatted(date: .abbreviated, time: .omitted))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private func reveal() {
+        let (root, family) = (root, family)
+        Task {
+            let members = await Task.detached(priority: .userInitiated) {
+                Inventory.members(of: family, in: root, limit: 100)
+            }.value
+            if members.isEmpty {
+                NSWorkspace.shared.open(root)
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting(members)
+            }
+        }
+    }
+}
+
+/// Which Tidy rules look after a family, from their territories, and what the latest survey found in it.
+struct FamilyExplanation: View {
+    @Environment(TidyModel.self) private var tidy
+    @Environment(Studio.self) private var studio
+    let root: URL
+    let family: InventoryFamily
+    @State private var answer: Answer?
+
+    struct Answer: Sendable {
+        struct Rule: Sendable, Identifiable {
+            let id: String
+            let title: String
+            let summary: String
+            let mode: TidyMode
+        }
+        let members: [String]
+        let rules: [Rule]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(family.title).font(.system(size: 15, weight: .semibold)).lineLimit(1).truncationMode(
+                    .middle)
+                Text(
+                    "\(family.members == 1 ? "1 item" : "\(family.members.formatted()) items") · \(Readout.size(family.bytes))"
+                )
+                .font(.system(size: 12)).foregroundStyle(Ink.muted)
+            }
+            Line()
+            if let answer {
+                if answer.rules.isEmpty {
+                    Label("No Tidy rule covers this", systemImage: "questionmark.diamond").fontWeight(.medium)
+                    Text("MUTX leaves it alone. Coverage counts it as unexplained.")
+                        .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ForEach(answer.rules) { rule in
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 6) {
+                                Text(rule.title).fontWeight(.medium)
+                                Text(label(rule.mode)).font(.system(size: 11, weight: .medium))
+                                    .padding(.horizontal, 6).padding(.vertical, 1)
+                                    .background(Ink.selected, in: .capsule)
+                            }
+                            Text(rule.summary).foregroundStyle(Ink.muted).fixedSize(
+                                horizontal: false, vertical: true)
+                        }
+                    }
+                    Line()
+                    findings(answer)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Checking rules…").foregroundStyle(Ink.muted)
+                }
+            }
+        }
+        .font(.system(size: 12)).padding(16).frame(width: 340, alignment: .leading)
+        .task { await explain() }
+    }
+
+    @ViewBuilder private func findings(_ answer: Answer) -> some View {
+        let found = (tidy.survey?.findings ?? []).filter { finding in
+            guard let path = finding.path else { return false }
+            return answer.members.contains { CoverageReport.contains($0, path) }
+        }
+        if tidy.survey == nil {
+            Text("Findings appear after the next rule check.").foregroundStyle(Ink.muted)
+        } else if found.isEmpty {
+            Text("Nothing here qualifies right now. Items stay while they’re in use, recent or protected.")
+                .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+        } else {
+            let bytes = found.reduce(Int64.zero) { $0 &+ $1.bytes }
+            Label(
+                "\(found.count.formatted()) ready to tidy · \(Readout.size(bytes))",
+                systemImage: "checkmark.circle"
+            ).foregroundStyle(Ink.positive).fontWeight(.medium)
+        }
+    }
+
+    private func label(_ mode: TidyMode) -> String {
+        switch mode {
+        case .automatic: "Automatic"
+        case .review: "Review"
+        case .off: "Off"
+        }
+    }
+
+    private func explain() async {
+        let (root, family, policy, folders) = (root, family, tidy.policy, studio.catalog.roots)
+        answer = await Task.detached(priority: .userInitiated) {
+            let members = Inventory.members(of: family, in: root).map(\.path)
+            let context = TidyContext(
+                home: FileManager.default.homeDirectoryForCurrentUser,
+                temporary: StorageLocation.physical(FileManager.default.temporaryDirectory), now: .now,
+                liveness: Liveness(holders: [], programs: [], complete: false), policy: policy,
+                projectFolders: folders)
+            let sample = members.first ?? root.appending(path: family.name).path
+            let rules = CoverageReport.rules(covering: sample, in: context, rules: TidyEngine.rules).map {
+                Answer.Rule(id: $0.id, title: $0.title, summary: $0.summary, mode: policy.mode(for: $0))
+            }
+            return Answer(members: members, rules: rules)
+        }.value
+    }
+}
+
+extension InventoryFamily {
+    /// A family whose names are generated throughout, such as UUIDs, has the pattern `*`, which reads as nothing.
+    var title: String { name == "*" ? "Randomly named items" : name }
 }

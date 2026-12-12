@@ -1,6 +1,40 @@
 import Darwin
 import Foundation
 
+/// Whether this process has Full Disk Access, read from files only that permission opens. Opening them fails with
+/// EPERM and never shows a prompt, and the answer changes as soon as the person flips the switch in System Settings.
+package enum DiskAccess: Equatable, Sendable {
+    case granted, denied, unknown
+
+    /// The per-user `TCC.db` is not a probe: recent macOS versions keep no such file, so it can't tell granted from
+    /// denied. Other apps' containers are avoided too, because touching those shows an "access data" prompt.
+    package static func probes(home: URL) -> [String] {
+        [
+            home.appending(path: "Library/Safari/Bookmarks.plist").path,
+            home.appending(path: "Library/Messages/chat.db").path,
+            home.appending(path: "Library/Mail").path,
+            "/Library/Application Support/com.apple.TCC/TCC.db",
+        ]
+    }
+
+    /// The first probe that exists decides. A missing probe says nothing, so the next one is tried.
+    package static func check(_ paths: [String]) -> Self {
+        for path in paths {
+            let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+            if fd >= 0 {
+                close(fd)
+                return .granted
+            }
+            if errno == EPERM || errno == EACCES { return .denied }
+        }
+        return .unknown
+    }
+
+    package static func current(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Self {
+        check(probes(home: home))
+    }
+}
+
 /// How much of the disk MUTX can explain. Owner: scanner.
 package struct CoverageReport: Sendable {
     package struct Area: Sendable, Identifiable, Hashable {
@@ -29,12 +63,17 @@ package struct CoverageReport: Sendable {
     package let explained: Int64
     /// Largest areas, explained or not, most bytes first.
     package let areas: [Area]
+    /// Areas with the most bytes no rule or storage location explains, most unexplained bytes first.
+    package let unexplained: [Area]
     /// Folders that could not be read, cut to area depth (four levels below home), shallowest first, so the report never
     /// overstates coverage. Without Full Disk Access this includes the folders MUTX skips because reading them would
     /// ask for permission, such as Desktop, Documents and other apps' containers.
     package let unreadable: [String]
     /// Unreadable folders left out of `unreadable` by its limit of 50.
     package let unreadableOmitted: Int
+    /// The part of `unreadable` that macOS denies to every app, such as `$TMPDIR/TemporaryItems`. Granting access
+    /// can't change these.
+    package let systemProtected: [String]
     /// Whether the walk could read folders that need Full Disk Access.
     package let fullDiskAccess: Bool
     /// False when folders deeper than 256 levels were skipped.
@@ -42,7 +81,9 @@ package struct CoverageReport: Sendable {
 
     package init(
         date: Date, used: Int64, free: Int64, measured: Int64, explained: Int64, areas: [Area],
-        unreadable: [String], unreadableOmitted: Int = 0, fullDiskAccess: Bool = true, complete: Bool = true
+        unexplained: [Area] = [], unreadable: [String], unreadableOmitted: Int = 0,
+        systemProtected: [String] = [],
+        fullDiskAccess: Bool = true, complete: Bool = true
     ) {
         self.date = date
         self.used = used
@@ -50,8 +91,10 @@ package struct CoverageReport: Sendable {
         self.measured = measured
         self.explained = explained
         self.areas = areas
+        self.unexplained = unexplained
         self.unreadable = unreadable
         self.unreadableOmitted = unreadableOmitted
+        self.systemProtected = systemProtected
         self.fullDiskAccess = fullDiskAccess
         self.complete = complete
     }
@@ -67,22 +110,20 @@ package struct CoverageReport: Sendable {
             fullDiskAccess: hasFullDiskAccess(home: context.home))
     }
 
-    /// The user's privacy database opens only with Full Disk Access. Checking never shows a prompt.
+    /// Unknown counts as not granted, so a walk never risks a prompt.
     package static func hasFullDiskAccess(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
-        let fd = open(
-            home.appending(path: "Library/Application Support/com.apple.TCC/TCC.db").path,
-            O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return false }
-        close(fd)
-        return true
+        DiskAccess.current(home: home) == .granted
     }
 
-    /// Reading these asks for permission (Files and Folders, iCloud, File Provider, App Data) unless the app has
-    /// Full Disk Access. Mail, Messages, Safari and the like fail with EPERM without asking and stay in the walk.
+    /// Reading these asks for permission (Files and Folders, iCloud, File Provider, App Data, Contacts, Calendars)
+    /// unless the app has Full Disk Access. Mail, Messages, Safari and the like fail with EPERM without asking and
+    /// stay in the walk. Photos libraries, wherever they are, are skipped by their extension.
     static let promptingFolders = [
         "Desktop", "Documents", "Downloads", "Library/Mobile Documents", "Library/CloudStorage",
-        "Library/Containers", "Library/Group Containers",
+        "Library/Containers", "Library/Group Containers", "Library/Application Support/AddressBook",
+        "Library/Calendars", "Library/Reminders",
     ]
+    static let promptingExtensions = [".photoslibrary"]
 
     static func measure(_ context: TidyContext, rules: [any TidyRule], shared: URL, fullDiskAccess: Bool)
         async throws -> CoverageReport
@@ -110,7 +151,9 @@ package struct CoverageReport: Sendable {
                 (StorageLocation.physical(context.temporary).path, 1, true),
                 (StorageLocation.physical(shared).path, 1, true),
             ], known: known, patterns: patterns,
-            skipped: fullDiskAccess ? [] : Set(promptingFolders.map { home + "/" + $0 }))
+            skipped: fullDiskAccess ? [] : Set(promptingFolders.map { home + "/" + $0 }),
+            skippedExtensions: fullDiskAccess ? [] : promptingExtensions,
+            protectedRoot: StorageLocation.physical(context.temporary).path)
         let found = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 Thread { continuation.resume(with: Result { try walk.run() }) }.start()
@@ -121,7 +164,7 @@ package struct CoverageReport: Sendable {
         var volume = statfs()
         let measuredVolume = statfs(context.home.path, &volume) == 0
         let block = Int64(volume.f_bsize)
-        let areas = found.areas(limit: 60).map { area in
+        let all = found.areas().map { area in
             Area(
                 path: area.path, bytes: area.bytes, explained: area.explained,
                 rules: Set(
@@ -129,6 +172,12 @@ package struct CoverageReport: Sendable {
                         \.rule)
                 ).sorted())
         }
+        let unexplained = all.filter { $0.bytes > $0.explained }
+            .sorted {
+                let (a, b) = ($0.bytes - $0.explained, $1.bytes - $1.explained)
+                return a == b ? $0.path < $1.path : a > b
+            }
+            .prefix(20)
         // Shallowest first, so a denied ~/Library/Mail outranks one more container; nested paths fold into a kept ancestor.
         var kept = Set<String>()
         var unreadable = [String]()
@@ -144,17 +193,37 @@ package struct CoverageReport: Sendable {
             kept.insert(path)
             unreadable.append(path)
         }
+        let systemProtected = Array(found.systemProtected.sorted().prefix(100))
         return CoverageReport(
             date: context.now,
             used: measuredVolume ? (Int64(volume.f_blocks) - Int64(volume.f_bfree)) * block : 0,
             free: measuredVolume ? Int64(volume.f_bavail) * block : 0, measured: found.total.bytes,
-            explained: found.total.explained, areas: areas, unreadable: Array(unreadable.prefix(50)),
-            unreadableOmitted: max(0, unreadable.count - 50), fullDiskAccess: fullDiskAccess,
-            complete: !found.deep)
+            explained: found.total.explained, areas: Array(all.prefix(60)), unexplained: Array(unexplained),
+            unreadable: Array(unreadable.prefix(50)), unreadableOmitted: max(0, unreadable.count - 50),
+            systemProtected: systemProtected, fullDiskAccess: fullDiskAccess, complete: !found.deep)
+    }
+
+    /// The rules that look after `path`: those whose territory is `path` or lies inside it, or else those whose
+    /// territory holds it most closely. A catch-all such as all of `$TMPDIR` only answers when nothing more specific
+    /// does. Territory only says a rule understands the place; whether it acts also depends on its evidence, idle
+    /// time, protection and liveness. Display order is kept.
+    package static func rules(covering path: String, in context: TidyContext, rules: [any TidyRule])
+        -> [any TidyRule]
+    {
+        let path = StorageLocation.physical(URL(filePath: path)).path
+        let matches = rules.compactMap { rule -> (rule: any TidyRule, inside: Bool, closest: Int)? in
+            let territories = rule.territory(in: context).map { StorageLocation.physical($0).path }
+            if territories.contains(where: { contains(path, $0) }) { return (rule, true, 0) }
+            return territories.filter { contains($0, path) }.map(\.utf8.count).max().map { (rule, false, $0) }
+        }
+        let specific = matches.filter(\.inside)
+        guard specific.isEmpty else { return specific.map(\.rule) }
+        let closest = matches.map(\.closest).max()
+        return matches.filter { $0.closest == closest }.map(\.rule)
     }
 
     /// Component-bounded: `/a/b` contains `/a/b` and `/a/b/c`, not `/a/bc`.
-    static func contains(_ outer: String, _ inner: String) -> Bool {
+    package static func contains(_ outer: String, _ inner: String) -> Bool {
         inner == outer || inner.hasPrefix(outer.hasSuffix("/") ? outer : outer + "/")
     }
 }
@@ -176,12 +245,14 @@ private struct CoverageResult {
     var roots: [String] = []
     /// Denied folders, each cut to its root's area depth.
     var unreadable: Set<String> = []
+    /// Denied folders that macOS protects from every app, whole.
+    var systemProtected: Set<String> = []
     var total = AreaTally()
     /// Some folder was deeper than the walk follows.
     var deep = false
 
-    /// Splits every area holding at least 1 % of the bytes into its sub-areas, then keeps the largest `limit`.
-    func areas(limit: Int) -> [(path: String, bytes: Int64, explained: Int64)] {
+    /// Splits every area holding at least 1 % of the bytes into its sub-areas, largest first.
+    func areas() -> [(path: String, bytes: Int64, explained: Int64)] {
         var subtree = [String: AreaTally]()
         var children = [String: Set<String>]()
         func add(_ tally: AreaTally, to path: String) {
@@ -218,7 +289,7 @@ private struct CoverageResult {
         }
         return areas.filter { $0.tally.bytes > 0 }
             .sorted { $0.tally.bytes == $1.tally.bytes ? $0.path < $1.path : $0.tally.bytes > $1.tally.bytes }
-            .prefix(limit).map { ($0.path, $0.tally.bytes, $0.tally.explained) }
+            .map { ($0.path, $0.tally.bytes, $0.tally.explained) }
     }
 }
 
@@ -242,17 +313,26 @@ private final class CoverageWalk: @unchecked Sendable {
     let parents: Set<String>
     /// Folders never opened, reported as unreadable instead.
     let skipped: Set<String>
+    /// Folder name endings never opened, such as Photos libraries.
+    let skippedExtensions: [String]
+    /// The root where `StorageLocation.systemProtected` names are recognized, at any depth.
+    let protectedRoot: String
     let pool = WorkPool<CoverageUnit>(workers: Inventory.workers)
     private let lock = NSLock()
     private var result = CoverageResult()
     private var links = Set<DiskKey>()
     private var devices: [dev_t] = []
 
-    init(roots: [(String, Int, Bool)], known: Set<String>, patterns: [String: [String]], skipped: Set<String>) {
+    init(
+        roots: [(String, Int, Bool)], known: Set<String>, patterns: [String: [String]], skipped: Set<String>,
+        skippedExtensions: [String], protectedRoot: String
+    ) {
         self.roots = roots.map { (path: $0.0, areaDepth: $0.1, ownedOnly: $0.2) }
         self.known = known
         self.patterns = patterns
         self.skipped = skipped
+        self.skippedExtensions = skippedExtensions
+        self.protectedRoot = protectedRoot
         parents = Set(known.map { ($0 as NSString).deletingLastPathComponent })
     }
 
@@ -332,6 +412,14 @@ private final class CoverageWalk: @unchecked Sendable {
         }
         /// Records a denied folder as its ancestor at area depth, so one checkout or container stands for its insides.
         func denied(_ path: String) {
+            // Kept whole: one protected folder inside a daemon's temporary folder doesn't make all of it unreadable.
+            if root.path == protectedRoot,
+                StorageLocation.systemProtected.contains((path as NSString).lastPathComponent)
+            {
+                local.unreadable.insert(path)
+                local.systemProtected.insert(path)
+                return
+            }
             let parts = path.split(separator: "/", omittingEmptySubsequences: false)
             local.unreadable.insert(parts.prefix(rootDepth + 1 + root.areaDepth).joined(separator: "/"))
         }
@@ -385,8 +473,8 @@ private final class CoverageWalk: @unchecked Sendable {
                     continue
                 }
                 let path = folder.path + "/" + name
-                if skipped.contains(path) {
-                    local.unreadable.insert(path)
+                if skipped.contains(path) || skippedExtensions.contains(where: name.hasSuffix) {
+                    denied(path)
                     continue
                 }
                 let fd = openat(folder.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -428,6 +516,7 @@ private final class CoverageWalk: @unchecked Sendable {
                 result.total.add(found)
             }
             result.unreadable.formUnion(local.unreadable)
+            result.systemProtected.formUnion(local.systemProtected)
             result.deep = result.deep || local.deep
         }
     }

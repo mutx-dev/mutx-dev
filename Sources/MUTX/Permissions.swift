@@ -1,34 +1,14 @@
 import AppKit
 import Foundation
+import MUTXCore
 import Observation
 import ServiceManagement
 import UserNotifications
 
-enum Access: Equatable, Sendable { case granted, denied, unknown }
+typealias Access = DiskAccess
 
 enum FullDiskAccess {
-    /// Files only Full Disk Access can read. Opening them fails silently without it. Other apps' containers are
-    /// avoided on purpose: touching those shows an "access data from other apps" prompt.
-    static func probes(home: URL) -> [String] {
-        [
-            home.appending(path: "Library/Safari/Bookmarks.plist").path,
-            home.appending(path: "Library/Messages/chat.db").path,
-            "/Library/Application Support/com.apple.TCC/TCC.db",
-        ]
-    }
-
-    /// The first probe that exists decides. A missing probe says nothing, so the next one is tried.
-    static func check(_ paths: [String]) -> Access {
-        for path in paths {
-            let fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
-            if fd >= 0 {
-                close(fd)
-                return .granted
-            }
-            if errno == EPERM || errno == EACCES { return .denied }
-        }
-        return .unknown
-    }
+    static func check(_ paths: [String]) -> Access { DiskAccess.check(paths) }
 
     static func openSettings() {
         let pane = "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles"
@@ -53,8 +33,7 @@ final class Permissions {
     var notificationsAllowed: Bool { notifications == .authorized || notifications == .provisional }
 
     func refresh() async {
-        let paths = FullDiskAccess.probes(home: FileManager.default.homeDirectoryForCurrentUser)
-        fullDisk = await Task.detached(priority: .utility) { FullDiskAccess.check(paths) }.value
+        fullDisk = await Task.detached(priority: .utility) { DiskAccess.current() }.value
         notifications = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
         // Each status read is a synchronous XPC call; polling them on the main actor would stutter the UI.
         (background, login) = await Task.detached(priority: .utility) {
@@ -74,8 +53,10 @@ final class Permissions {
     func requestNotifications() async -> Bool {
         let center = UNUserNotificationCenter.current()
         let allowed = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+        // `id` opens this app's own page in Notifications settings.
+        let pane = "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id="
         if !allowed, notifications == .denied,
-            let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+            let url = URL(string: pane + (Bundle.main.bundleIdentifier ?? ""))
         {
             NSWorkspace.shared.open(url)
         }

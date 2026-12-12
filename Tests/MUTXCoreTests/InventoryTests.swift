@@ -3,6 +3,43 @@ import Foundation
 import MUTXCore
 import Testing
 
+/// Fixture folders for the storage tests, all inside `$TMPDIR/mutx-tests`. Each fixture removes its own folder when
+/// released, which also happens when a test fails. A run that crashes or is killed can't, so every new fixture first
+/// removes folders there that are more than a day old, unlocking any a test made unreadable.
+enum TestScratch {
+    static func folder() throws -> URL {
+        let physical = try #require(realpath(FileManager.default.temporaryDirectory.path, nil))
+        defer { free(physical) }
+        let parent = URL(fileURLWithPath: String(cString: physical), isDirectory: true)
+            .appendingPathComponent("mutx-tests", isDirectory: true)
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+        let stale = Date().addingTimeInterval(-86_400)
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: parent.path)) ?? [] {
+            let url = parent.appendingPathComponent(name)
+            let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                .contentModificationDate
+            if let modified, modified < stale { remove(url) }
+        }
+        let folder = parent.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        return folder
+    }
+
+    /// Restores owner access to every folder a test locked, then removes the tree.
+    static func remove(_ url: URL) {
+        var pending = [url.path]
+        while let path = pending.popLast() {
+            var info = stat()
+            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { continue }
+            chmod(path, 0o700)
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? [] {
+                pending.append(path + "/" + name)
+            }
+        }
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
 private final class InventoryFixture {
     let directory: URL
     let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -10,14 +47,10 @@ private final class InventoryFixture {
     private let manager = FileManager.default
 
     init() throws {
-        let physical = try #require(realpath(manager.temporaryDirectory.path, nil))
-        defer { free(physical) }
-        let base = URL(fileURLWithPath: String(cString: physical), isDirectory: true)
-        directory = base.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+        directory = try TestScratch.folder()
     }
 
-    deinit { try? manager.removeItem(at: directory) }
+    deinit { TestScratch.remove(directory) }
 
     func folder(_ path: String) throws -> URL {
         let url = directory.appendingPathComponent(path, isDirectory: true)
@@ -465,6 +498,82 @@ private func descriptors(in folder: URL) -> Int {
     #expect(throws: POSIXError.self) { try Inventory.validate(shot, now: f.now) }
 }
 
+@Test func inventoryListsSystemProtectedChildrenApartFromIssues() throws {
+    let f = try InventoryFixture()
+    try f.file("T/TemporaryItems/hidden", size: 5_000)
+    try f.file("T/visible", size: 100)
+    let locked = try f.folder("T/TemporaryItems")
+    try #require(chmod(locked.path, 0) == 0)
+    let url = try f.folder("T")
+    let protected = InventoryRoot(id: "t", url: url, families: true, protectedNames: ["TemporaryItems"])
+    let summary = try #require(Inventory.scan([protected]).first)
+    #expect(summary.isComplete)
+    #expect(summary.protected == [locked.path])
+    #expect(summary.fileCount == 1)
+    let plain = try #require(Inventory.scan([InventoryRoot(id: "t", url: url)]).first)
+    #expect(!plain.isComplete && plain.protected.isEmpty)
+    // The name is recognized at any depth, as in `$TMPDIR/com.apple.replayd/TemporaryItems`.
+    try f.file("U/com.apple.example/TemporaryItems/x")
+    let deeper = try f.folder("U/com.apple.example/TemporaryItems")
+    try #require(chmod(deeper.path, 0) == 0)
+    let nested = try #require(
+        Inventory.scan([InventoryRoot(id: "u", url: f.folder("U"), protectedNames: ["TemporaryItems"])]).first)
+    #expect(nested.isComplete && nested.protected == [deeper.path])
+}
+
+@Test func inventoryFindsFamilyMembersByName() throws {
+    let f = try InventoryFixture()
+    for name in ["archon-queue-17/a", "archon-queue-9/b", "node-compile-cache/v1/c", "receipt.zJchUa", "notes"]
+    {
+        try f.file("tmp/" + name)
+    }
+    let folder = try f.folder("tmp")
+    let summary = try #require(
+        Inventory.scan([InventoryRoot(id: "tmp", url: folder, families: true)]).first)
+    let archon = try #require(summary.families.first { $0.name == "archon-queue-*" })
+    #expect(archon.members == 2)
+    #expect(
+        Inventory.members(of: archon, in: folder).map(\.lastPathComponent) == [
+            "archon-queue-17", "archon-queue-9",
+        ])
+    #expect(Inventory.members(of: archon, in: folder, limit: 1).count == 1)
+    let cache = try #require(summary.families.first { $0.name == "node-compile-cache" })
+    #expect(Inventory.members(of: cache, in: folder).map(\.lastPathComponent) == ["node-compile-cache"])
+    TestScratch.remove(folder.appendingPathComponent("node-compile-cache"))
+    #expect(Inventory.members(of: cache, in: folder).isEmpty)
+}
+
+@Test func inventoryStoredSummaryKeepsWhatTheAppShows() throws {
+    let f = try InventoryFixture()
+    let recent = f.now.addingTimeInterval(-3_600)
+    let old = f.now.addingTimeInterval(-20 * 86_400 - 5 * 3_600)
+    try f.file("tmp/a/one", size: 9_000, time: recent)
+    try f.file("tmp/b/two", size: 4_000, time: old)
+    try f.file("tmp/b/three", size: 4_000, time: old.addingTimeInterval(3_600))
+    try f.file("tmp/TemporaryItems/x")
+    try #require(chmod(f.folder("tmp/TemporaryItems").path, 0) == 0)
+    let root = InventoryRoot(
+        id: "tmp", url: try f.folder("tmp"), families: true, protectedNames: ["TemporaryItems"])
+    let summary = try #require(Inventory.scan([root], now: f.now).first)
+    let stored = summary.stored(limit: 1, now: f.now)
+    let data = try PropertyListEncoder().encode(stored)
+    let restored = InventorySummary(
+        root: root, stored: try PropertyListDecoder().decode(InventorySummary.Stored.self, from: data))
+    #expect(restored.bytes == summary.bytes && restored.fileCount == summary.fileCount)
+    #expect(restored.lastModified == summary.lastModified)
+    #expect(restored.children.map(\.url) == summary.children.prefix(1).map(\.url))
+    #expect(restored.childrenTruncated)
+    #expect(restored.families == Array(summary.families.prefix(1)) && summary.families.count == 2)
+    #expect(restored.protected == summary.protected && restored.protected.count == 1)
+    #expect(restored.isComplete && restored.candidates.isEmpty)
+    #expect(restored.buckets.values.reduce(0, +) == summary.buckets.values.reduce(0, +))
+    // The last week stays hourly; older hours fold into their UTC day.
+    let hour = Date(timeIntervalSince1970: (recent.timeIntervalSince1970 / 3_600).rounded(.down) * 3_600)
+    #expect(restored.buckets[hour] == summary.buckets[hour])
+    let day = Date(timeIntervalSince1970: (old.timeIntervalSince1970 / 86_400).rounded(.down) * 86_400)
+    #expect(restored.buckets.count == 2 && restored.buckets[day] != nil)
+}
+
 /// Timing only. `MUTX_BENCH=1 swift test --filter inventoryBenchmark` builds 200,000 files and also reads (never writes)
 /// the real `~/.codex` and `$TMPDIR`.
 @Test(.enabled(if: ProcessInfo.processInfo.environment["MUTX_BENCH"] != nil))
@@ -504,5 +613,31 @@ func inventoryBenchmark() throws {
                     + " \(result.fileCount) files, \(result.bytes) bytes, complete \(result.isComplete)"
                     + " \(result.issues)")
         }
+    }
+}
+
+/// Timing only, read-only: `MUTX_BENCH=real swift test --filter storageStreamingBenchmark` measures the default storage
+/// locations of this Mac and reports when the first and last rows arrive.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MUTX_BENCH"] == "real"))
+func storageStreamingBenchmark() throws {
+    let locations = StorageLocation.locations(
+        for: [.codex, .claude, .captures, .temporary, .builds],
+        temporary: StorageLocation.physical(FileManager.default.temporaryDirectory))
+    let start = Date()
+    var arrivals = [(TimeInterval, StorageRow)]()
+    let snapshot = try StorageSnapshot(
+        at: start, locations: locations, completed: { arrivals.append((Date().timeIntervalSince(start), $0)) })
+    let total = Date().timeIntervalSince(start)
+    let shown = arrivals.filter { $0.1.summary.fileCount > 0 }
+    print(
+        "STORAGE \(locations.count) locations, first row \(String(format: "%.2f", arrivals.first?.0 ?? 0)) s,"
+            + " first non-empty row \(String(format: "%.2f", shown.first?.0 ?? 0)) s,"
+            + " all \(String(format: "%.2f", total)) s, \(snapshot.rows.count) rows")
+    for (time, row) in arrivals where row.summary.fileCount > 0 || !row.summary.isComplete {
+        print(
+            "STORAGE", String(format: "%6.2f s", time), row.id, row.bytes, row.summary.fileCount,
+            row.summary.isComplete ? "complete" : "incomplete \(row.summary.issues)",
+            row.summary.protected.isEmpty ? "" : "protected \(row.summary.protected)",
+            row.summary.families.prefix(5).map { "\($0.name)=\($0.bytes)/\($0.members)" })
     }
 }

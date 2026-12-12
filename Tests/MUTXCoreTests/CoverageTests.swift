@@ -30,20 +30,13 @@ private final class CoverageFixture {
     }
 
     init() throws {
-        let physical = try #require(realpath(FileManager.default.temporaryDirectory.path, nil))
-        defer { free(physical) }
-        base = URL(filePath: String(cString: physical)).appending(path: UUID().uuidString)
+        base = try TestScratch.folder()
         for folder in [home, temporary, shared] {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
     }
 
-    deinit {
-        for path in ["Secret", "Library/Mail", "Library/Mail b", "Data/x/y/z/w"] {
-            chmod(home.appending(path: path).path, 0o700)
-        }
-        try? FileManager.default.removeItem(at: base)
-    }
+    deinit { TestScratch.remove(base) }
 
     @discardableResult
     func file(_ path: String, size: Int) throws -> Int64 {
@@ -143,6 +136,92 @@ struct CoverageTests {
         #expect(granted.unreadable == [home + "/Library/Mail", home + "/Library/Mail b", home + "/Data/x/y/z"])
     }
 
+    @Test func skipsContactsCalendarsAndPhotosLibrariesWithoutFullDiskAccess() async throws {
+        let f = try CoverageFixture()
+        let open = try f.file("home/Pictures/Screenshots/s.png", size: 1_000)
+        try f.file("home/Library/Application Support/AddressBook/a", size: 10)
+        try f.file("home/Library/Calendars/c", size: 10)
+        try f.file("home/Pictures/Photos Library.photoslibrary/database/p", size: 10)
+        try f.file("home/Pictures/Old/Archive.photoslibrary/p", size: 10)
+        let report = try await CoverageReport.measure(
+            f.context, rules: [], shared: f.shared, fullDiskAccess: false)
+        #expect(report.measured == open)
+        let home = f.home.path
+        for path in [
+            "/Library/Application Support/AddressBook", "/Library/Calendars",
+            "/Pictures/Photos Library.photoslibrary",
+            "/Pictures/Old/Archive.photoslibrary",
+        ] {
+            #expect(report.unreadable.contains(home + path))
+        }
+    }
+
+    @Test func listsSystemProtectedFoldersAndTheMostUnexplainedAreas() async throws {
+        let f = try CoverageFixture()
+        let tool = try f.file("T/TemporaryDirectory.abc/x", size: 30_000)
+        try f.file("T/TemporaryItems/hidden", size: 10)
+        try #require(chmod(f.temporary.appending(path: "TemporaryItems").path, 0) == 0)
+        try f.file("T/com.apple.daemon/TemporaryItems/hidden", size: 10)
+        let daemon = try f.file("T/com.apple.daemon/state", size: 2_000)
+        try #require(chmod(f.temporary.appending(path: "com.apple.daemon/TemporaryItems").path, 0) == 0)
+        let big = try f.file("home/Big/data", size: 200_000)
+        let mostly = try f.file("home/Mixed/loose", size: 60_000)
+        let covered = try f.file("home/Mixed/cache/c", size: 100_000)
+        let rules = [
+            TerritoryRule(id: "tmp", paths: [f.temporary]),
+            TerritoryRule(id: "mixed-cache", paths: [f.home.appending(path: "Mixed/cache")]),
+        ]
+        let report = try await CoverageReport.measure(
+            f.context, rules: rules, shared: f.shared, fullDiskAccess: true)
+        let protected = [
+            f.temporary.appending(path: "TemporaryItems").path,
+            f.temporary.appending(path: "com.apple.daemon/TemporaryItems").path,
+        ]
+        #expect(Set(report.unreadable) == Set(protected))
+        #expect(report.systemProtected == protected.sorted())
+        #expect(report.explained == tool + covered + daemon)
+        #expect(report.unexplained.first?.path == f.home.appending(path: "Big").path)
+        #expect(report.unexplained.first?.bytes == big)
+        #expect(report.unexplained.dropFirst().first?.path == f.home.appending(path: "Mixed").path)
+        #expect(report.unexplained.dropFirst().first.map { $0.bytes - $0.explained } == mostly)
+        #expect(report.unexplained.allSatisfy { $0.bytes > $0.explained })
+        #expect(!report.unexplained.contains { $0.path == f.temporary.path })
+        #expect(
+            report.unexplained.map(\.bytes).reduce(0, +) - report.unexplained.map(\.explained).reduce(0, +)
+                == report.measured - report.explained)
+    }
+
+    @Test func namesTheRulesThatLookAfterAPath() throws {
+        let f = try CoverageFixture()
+        let rules = [
+            TerritoryRule(id: "all-temp", paths: [f.temporary]),
+            TerritoryRule(id: "node", paths: [f.temporary.appending(path: "node-compile-cache")]),
+            TerritoryRule(id: "inside", paths: [f.temporary.appending(path: "node-compile-cache/v22")]),
+            TerritoryRule(id: "elsewhere", paths: [f.home.appending(path: "Library/Caches")]),
+            TerritoryRule(id: "sibling", paths: [f.temporary.appending(path: "node-compile-cache-old")]),
+        ]
+        let found = CoverageReport.rules(
+            covering: f.temporary.appending(path: "node-compile-cache").path, in: f.context, rules: rules)
+        #expect(found.map(\.id) == ["node", "inside"])
+        let other = CoverageReport.rules(
+            covering: f.temporary.appending(path: "com.example").path, in: f.context, rules: rules)
+        #expect(other.map(\.id) == ["all-temp"])
+        #expect(
+            CoverageReport.rules(covering: f.base.appending(path: "x").path, in: f.context, rules: rules)
+                .isEmpty)
+    }
+
+    @Test func fullDiskAccessProbesNeverUseTheMissingPerUserDatabase() throws {
+        let f = try CoverageFixture()
+        let probes = DiskAccess.probes(home: f.home)
+        #expect(!probes.contains { $0.hasPrefix(f.home.path + "/Library/Application Support/com.apple.TCC") })
+        #expect(probes.contains("/Library/Application Support/com.apple.TCC/TCC.db"))
+        // No probe exists in a fresh home except the system one, which decides on its own.
+        let result = DiskAccess.check(probes)
+        #expect(result == DiskAccess.check(["/Library/Application Support/com.apple.TCC/TCC.db"]))
+        #expect(CoverageReport.hasFullDiskAccess(home: f.home) == (result == .granted))
+    }
+
     @Test func marksTheReportIncompleteBelowTheDepthLimit() async throws {
         let f = try CoverageFixture()
         try f.file("home/" + String(repeating: "d/", count: 258) + "leaf", size: 10)
@@ -173,7 +252,7 @@ struct CoverageTests {
             liveness: Liveness(holders: [], programs: [], complete: true), policy: TidyPolicy(),
             projectFolders: [])
         let start = Date()
-        let report = try await CoverageReport.measure(context, rules: [])
+        let report = try await CoverageReport.measure(context, rules: TidyEngine.rules)
         print("COVERAGE full disk access \(report.fullDiskAccess), complete \(report.complete)")
         let gib = { (bytes: Int64) in String(format: "%.1f GiB", Double(bytes) / 1_073_741_824) }
         print(
@@ -184,7 +263,11 @@ struct CoverageTests {
         for area in report.areas {
             print("COVERAGE area", gib(area.bytes), "explained", gib(area.explained), area.rules, area.path)
         }
+        for area in report.unexplained {
+            print("COVERAGE unexplained", gib(area.bytes - area.explained), "of", gib(area.bytes), area.path)
+        }
         for path in report.unreadable { print("COVERAGE unreadable", path) }
+        print("COVERAGE system protected \(report.systemProtected)")
         print("COVERAGE unreadable omitted \(report.unreadableOmitted)")
     }
 }

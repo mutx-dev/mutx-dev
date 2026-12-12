@@ -10,8 +10,10 @@ struct Onboarding: View {
     @Environment(Monitor.self) private var monitor
     @Environment(TidyModel.self) private var tidy
     @Environment(Permissions.self) private var permissions
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("tidy.onboarded") private var onboarded = false
-    @State private var step = 0
+    /// Saved, so onboarding resumes at Access when System Settings quits and reopens MUTX for Full Disk Access.
+    @AppStorage("onboarding.step") private var step = 0
     @State private var began = false
     @State private var discovery: Discovery?
     @State private var folders: [URL] = []
@@ -91,13 +93,14 @@ struct Onboarding: View {
         let overview = tidy.overview
         return VStack(alignment: .leading, spacing: 9) {
             liveRow("Free on this Mac", tidy.free.map(Readout.size), busy: tidy.free == nil)
-            liveRow(
-                "Agent data", agentBytes.map(Readout.size),
-                busy: agentBytes == nil && monitor.active)
+            liveRow("Agent data", measured([.codex, .claude]), busy: monitor.active)
+            liveRow("Temporary files", measured([.temporary]), busy: monitor.active)
             liveRow(
                 "Ready to tidy", tidy.survey == nil ? nil : Readout.size(overview.total), busy: tidy.busy)
             if let phase = monitor.phase ?? tidy.phase {
-                Text(phase + "…").font(.system(size: 11)).foregroundStyle(.white.opacity(0.55)).lineLimit(1)
+                let count = monitor.progress.map { " · \($0.finished) of \($0.total)" } ?? ""
+                Text(phase + "…" + count).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
+                    .lineLimit(1).truncationMode(.middle).monospacedDigit()
             }
         }
         .padding(16).frame(maxWidth: 340, alignment: .leading)
@@ -111,6 +114,7 @@ struct Onboarding: View {
             Spacer()
             if let value {
                 Text(value).monospacedDigit().fontWeight(.medium).contentTransition(.numericText())
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: value)
             } else if busy {
                 ProgressView().controlSize(.mini).tint(.white)
             } else {
@@ -119,9 +123,12 @@ struct Onboarding: View {
         }.font(.system(size: 13))
     }
 
-    private var agentBytes: Int64? {
+    /// Bytes measured so far in `groups`, growing as each location finishes. Nil until one has.
+    private func measured(_ groups: Set<StorageGroup>) -> String? {
         guard let storage = monitor.storage else { return nil }
-        return storage.rows.filter { $0.group == .codex || $0.group == .claude }.reduce(0) { $0 + $1.bytes }
+        let rows = storage.rows.filter { groups.contains($0.group) && !storage.pending.contains($0.id) }
+        if rows.isEmpty && groups.contains(where: storage.isPending) { return nil }
+        return Readout.size(rows.reduce(Int64.zero) { $0 + $1.bytes })
     }
 
     // MARK: Step 1
@@ -202,20 +209,26 @@ struct Onboarding: View {
             harness.name == "Codex" ? .codex : harness.name == "Claude Code" ? .claude : nil
         guard let group else { return "Found" }
         guard let storage = monitor.storage else { return monitor.active ? "Measuring…" : "Found" }
-        return Readout.size(storage.rows.filter { $0.group == group }.reduce(Int64.zero) { $0 + $1.bytes })
+        let rows = storage.rows.filter { $0.group == group && !storage.pending.contains($0.id) }
+        let bytes = Readout.size(rows.reduce(Int64.zero) { $0 + $1.bytes })
+        guard storage.isPending(group) else { return bytes }
+        return rows.isEmpty ? "Measuring…" : bytes + "…"
     }
 
     // MARK: Step 2
 
     private var access: some View {
         VStack(alignment: .leading, spacing: 26) {
-            heading("Let MUTX see everything", "Grant these once. MUTX notices the change on its own.")
+            heading(
+                "Let MUTX see everything",
+                "Grant these once. MUTX notices each change. If macOS offers to quit and reopen MUTX, accept and you’ll be back here."
+            )
             VStack(spacing: 0) {
                 PermissionRow(
                     icon: "externaldrive.badge.checkmark", title: "Full Disk Access",
                     detail:
-                        "Measures Docker, Mail and other apps’ caches, and lets scheduled tidying run without prompts.",
-                    without: "Without it, those areas count as unreadable.",
+                        "Lets Coverage measure all of your home folder, including Desktop, Documents and other apps’ data, without a prompt for each.",
+                    without: "Without it, MUTX skips those folders and lists them as unreadable.",
                     state: permissions.fullDisk == .granted ? .done("Allowed") : .action("Open Settings")
                 ) { FullDiskAccess.openSettings() }
                 Line()
@@ -355,9 +368,9 @@ struct Onboarding: View {
             if step > 0 {
                 Button("Back") { step -= 1 }.buttonStyle(.plain).foregroundStyle(Ink.muted)
             }
-            Button(step == 2 ? "Start MUTX" : "Continue") {
+            Button(step >= 2 ? "Start MUTX" : "Continue") {
                 if step == 1 { Task { await applyBackground() } }
-                if step == 2 { finish() } else { step += 1 }
+                if step >= 2 { finish() } else { step += 1 }
             }
             .buttonStyle(PrimaryAction(emphasized: true)).keyboardShortcut(.defaultAction)
         }
@@ -412,6 +425,7 @@ struct Onboarding: View {
             studio.catalog.configure(folders, github: studio.catalog.connected)
         }
         studio.section = .tidy
+        step = 0
         onboarded = true
     }
 
