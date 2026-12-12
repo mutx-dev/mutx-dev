@@ -42,7 +42,7 @@ enum FullDiskAccess {
 @Observable @MainActor
 final class Permissions {
     /// The hourly LaunchAgent that runs `MUTX --tidy --trigger scheduled`.
-    static let agent = SMAppService.agent(plistName: "dev.mutx.desktop.tidy.plist")
+    nonisolated static var agent: SMAppService { SMAppService.agent(plistName: "dev.mutx.desktop.tidy.plist") }
 
     private(set) var fullDisk = Access.unknown
     private(set) var notifications = UNAuthorizationStatus.notDetermined
@@ -56,8 +56,10 @@ final class Permissions {
         let paths = FullDiskAccess.probes(home: FileManager.default.homeDirectoryForCurrentUser)
         fullDisk = await Task.detached(priority: .utility) { FullDiskAccess.check(paths) }.value
         notifications = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
-        background = Self.agent.status
-        login = SMAppService.mainApp.status
+        // Each status read is a synchronous XPC call; polling them on the main actor would stutter the UI.
+        (background, login) = await Task.detached(priority: .utility) {
+            (Self.agent.status, SMAppService.mainApp.status)
+        }.value
     }
 
     /// Re-reads every 2 seconds for as long as the calling view's task lives.

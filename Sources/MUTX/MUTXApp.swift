@@ -174,6 +174,7 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
         tidy.projectFolders = { [studio] in studio.catalog.roots }
         tidy.bollard = { [monitor] in monitor.options?.bollard == true }
         tidy.minutes = { [monitor] in monitor.options?.minutes ?? 30 }
+        tidy.alerts = { [monitor] in monitor.options?.alerts == true }
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -191,8 +192,9 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
         if monitor.menuBarEnabled,
             event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
         {
+            // Matched by role, not identifier: the status item's window can't become main, the app window can.
             DispatchQueue.main.async {
-                NSApp.windows.filter { $0.identifier?.rawValue == "main" }.forEach { $0.close() }
+                NSApp.windows.filter { $0.canBecomeMain && !($0 is NSPanel) }.forEach { $0.close() }
             }
         }
     }

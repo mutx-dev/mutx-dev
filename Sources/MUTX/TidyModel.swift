@@ -1,6 +1,36 @@
 import Foundation
 import MUTXCore
 import Observation
+import UserNotifications
+
+extension TidyPolicy {
+    /// Re-reads the saved policy, applies `change` and saves it while holding `policy.lock`, so edits from the app,
+    /// the CLI and MCP never overwrite each other. A file that exists but can't be decoded is left alone: saving
+    /// defaults over it would drop its protections.
+    @discardableResult
+    static func update(at file: URL = TidyPolicy.file, _ change: (inout TidyPolicy) -> Void) throws
+        -> TidyPolicy
+    {
+        let folder = file.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let fd = open(
+            folder.appending(path: "policy.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        guard flock(fd, LOCK_EX) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var policy = TidyPolicy()
+        do {
+            policy = try JSONDecoder().decode(TidyPolicy.self, from: Data(contentsOf: file))
+        } catch CocoaError.fileReadNoSuchFile {
+        } catch is DecodingError {
+            throw Failure("\(file.path) isn’t valid JSON. Fix or remove it, then try again.")
+        }
+        let before = policy
+        change(&policy)
+        if policy != before { try policy.save(to: file) }
+        return policy
+    }
+}
 
 /// Free space at one moment, kept hourly so the overview can chart it.
 struct SpaceSample: Codable, Equatable, Sendable {
@@ -49,6 +79,25 @@ struct TidyOverview {
         }
         automatic = self.rules.filter { $0.mode == .automatic }.reduce(0) { $0 &+ $1.bytes }
         review = self.rules.filter { $0.mode == .review }.reduce(0) { $0 &+ $1.bytes }
+    }
+
+    /// Rules that would run unattended by default but the person has never seen as automatic. Pinned to review
+    /// until they choose, so a rule added in an update never runs on its own unannounced.
+    static func unannounced(_ rules: [any TidyRule], policy: TidyPolicy, known: Set<String>) -> [any TidyRule] {
+        rules.filter {
+            policy.modes[$0.id] == nil && policy.mode(for: $0) == .automatic && !known.contains($0.id)
+        }
+    }
+
+    /// What unattended runs finished after `date` reclaimed, for one notification. Nil when nothing new.
+    static func announcement(_ runs: [TidyRun], after date: Date) -> (bytes: Int64, items: Int, latest: Date)? {
+        let fresh = runs.filter { run in
+            run.trigger != .manual && run.finished.map { $0 > date } == true
+        }
+        guard let latest = fresh.compactMap(\.finished).max() else { return nil }
+        return (
+            fresh.reduce(0) { $0 &+ reclaimed($1) }, fresh.reduce(0) { $0 + $1.entries.count }, latest
+        )
     }
 
     var total: Int64 { automatic &+ review }
@@ -118,14 +167,18 @@ final class TidyModel {
     @ObservationIgnored var projectFolders: @MainActor () -> [URL] = { [] }
     @ObservationIgnored var bollard: @MainActor () -> Bool = { false }
     @ObservationIgnored var minutes: @MainActor () -> Int = { 30 }
+    @ObservationIgnored var alerts: @MainActor () -> Bool = { false }
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let policyFile: URL
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var timer: Task<Void, Never>?
+    @ObservationIgnored private var watcher: (any DispatchSourceFileSystemObject)?
     @ObservationIgnored private var ticket = 0
 
-    init(defaults: UserDefaults = .standard) {
+    init(defaults: UserDefaults = .standard, policyFile: URL = TidyPolicy.file) {
         self.defaults = defaults
-        policy = TidyPolicy.load()
+        self.policyFile = policyFile
+        policy = TidyPolicy.load(from: policyFile)
         space =
             defaults.data(forKey: "tidy.space").flatMap {
                 try? JSONDecoder().decode([SpaceSample].self, from: $0)
@@ -135,7 +188,7 @@ final class TidyModel {
 
     var overview: TidyOverview { TidyOverview(rules: TidyEngine.rules, policy: policy, survey: survey) }
     var busy: Bool { phase != nil || applying }
-    var lastRun: TidyRun? { runs.first { $0.finished != nil && !$0.entries.isEmpty } }
+    var lastRun: TidyRun? { runs.first { $0.finished != nil } }
     /// The schedule runs hourly, so the next run is an hour after the last scheduled one.
     var nextScheduled: Date? {
         guard let last = runs.first(where: { $0.trigger == .scheduled }) else { return nil }
@@ -156,6 +209,7 @@ final class TidyModel {
             var first = true
             while !Task.isCancelled {
                 guard let self else { return }
+                self.watchPolicy()
                 self.sampleSpace()
                 let minutes = self.minutes()
                 if elapsed == 0 && (first || minutes > 0) && !self.busy { self.refresh() }
@@ -170,19 +224,22 @@ final class TidyModel {
     func stop() {
         timer?.cancel()
         timer = nil
+        watcher?.cancel()
+        watcher = nil
         task?.cancel()
         ticket += 1
         phase = nil
     }
 
-    /// Survey every enabled rule and reload the journal. A newer request replaces an older one.
-    func refresh() {
+    /// Survey every enabled rule and reload the journal. A newer request replaces an older one. Onboarding passes
+    /// the folders it suggests so the first survey can include them before anything is saved.
+    func refresh(projectFolders override: [URL]? = nil) {
         guard !applying else { return }
         ticket += 1
         let id = ticket
         task?.cancel()
         phase = "Checking rules"
-        let folders = projectFolders()
+        let folders = override ?? projectFolders()
         let bollard = bollard()
         task = Task(priority: .utility) {
             let context = await TidyEngine.context(bollard: bollard, projectFolders: folders)
@@ -190,6 +247,7 @@ final class TidyModel {
             guard !Task.isCancelled, id == ticket else { return }
             survey = result
             policy = context.policy
+            holdNewRules()
             await reloadJournal()
             if id == ticket { phase = nil }
         }
@@ -223,20 +281,70 @@ final class TidyModel {
 
     // MARK: Policy
 
-    func update(_ change: (inout TidyPolicy) -> Void) {
-        var next = policy
-        change(&next)
-        guard next != policy else { return }
+    /// Applies `change` to the policy on disk, never to the copy in memory, so edits made by the CLI or MCP since
+    /// the last read survive. Returns true when the change is on disk.
+    @discardableResult
+    func update(_ change: (inout TidyPolicy) -> Void) -> Bool {
         do {
-            try next.save()
+            let next = try TidyPolicy.update(at: policyFile, change)
+            guard next != policy else { return true }
             policy = next
             refresh()
+            return true
         } catch {
             notice = "Couldn’t save tidy settings. \(error.localizedDescription)"
+            return false
         }
     }
 
+    /// Picks up edits made outside the app. Atomic saves replace the file, so the folder is watched, not the file.
+    private func watchPolicy() {
+        guard watcher == nil else { return }
+        let fd = open(policyFile.deletingLastPathComponent().path, O_EVTONLY | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd, eventMask: .write, queue: .main)
+        source.setEventHandler { [weak self] in Task { @MainActor in self?.reloadPolicy() } }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        watcher = source
+    }
+
+    func reloadPolicy() {
+        let next = TidyPolicy.load(from: policyFile)
+        guard next != policy else { return }
+        policy = next
+        if !busy { refresh() }
+    }
+
+    /// Rule ids the person has seen as automatic, in onboarding, the rule list or the master switch.
+    private var known: Set<String> { Set(defaults.stringArray(forKey: "tidy.consented") ?? []) }
+
+    func acknowledge(_ rules: [any TidyRule]) {
+        let ids = known.union(rules.map(\.id))
+        defaults.set(ids.sorted(), forKey: "tidy.consented")
+    }
+
+    private func holdNewRules() {
+        guard defaults.bool(forKey: "tidy.onboarded") else { return }
+        let new = TidyOverview.unannounced(TidyEngine.rules, policy: policy, known: known)
+        guard !new.isEmpty else { return }
+        // The survey that called this already reflects the new modes, so there is nothing to re-check.
+        do {
+            policy = try TidyPolicy.update(at: policyFile) { policy in
+                for rule in new { policy.modes[rule.id] = .review }
+            }
+        } catch {
+            notice = "Couldn’t save tidy settings. \(error.localizedDescription)"
+            return
+        }
+        acknowledge(new)
+        let names = new.map(\.title).formatted(.list(type: .and))
+        notice = "New: \(names). \(new.count == 1 ? "It suggests" : "They suggest") until you set Automatic."
+    }
+
     func setMode(_ mode: TidyMode, for rule: any TidyRule) {
+        if mode == .automatic { acknowledge([rule]) }
         update { $0.modes[rule.id] = mode == rule.defaultMode ? nil : mode }
     }
 
@@ -314,5 +422,23 @@ final class TidyModel {
         let journal = TidyJournal.shared
         runs = await journal.runs().sorted { $0.started > $1.started }
         reclaimedWeek = await journal.reclaimed(since: .now.addingTimeInterval(-7 * 86_400))
+        await announce()
+    }
+
+    /// One notification for unattended runs that finished since the last one, so a scheduled tidy isn't silent.
+    private func announce() async {
+        guard let seen = defaults.object(forKey: "tidy.announced") as? Date else {
+            defaults.set(Date.now, forKey: "tidy.announced")
+            return
+        }
+        guard let news = TidyOverview.announcement(runs, after: seen) else { return }
+        defaults.set(news.latest, forKey: "tidy.announced")
+        guard news.bytes > 0, alerts() else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "MUTX reclaimed \(Readout.size(news.bytes))"
+        content.body =
+            "Scheduled tidying moved \(news.items) \(news.items == 1 ? "item" : "items"). Open Activity to put anything back."
+        try? await UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "tidy-reclaimed", content: content, trigger: nil))
     }
 }

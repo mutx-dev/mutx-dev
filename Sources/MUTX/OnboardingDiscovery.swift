@@ -46,20 +46,22 @@ struct Discovery: Sendable, Equatable {
         return chosen
     }
 
-    /// True when `folder` or a real directory up to `depth` levels below it has a `.git` entry.
+    /// True when `folder` or a real directory up to `depth` levels below it has a `.git` entry. A whole level is
+    /// checked before any of it is listed, so one huge folder can't spend the budget before its siblings are seen.
     static func containsRepository(_ folder: URL, depth: Int, budget: Int = 4000) -> Bool {
         var remaining = budget
         var level = [folder]
         for current in 0...depth {
+            if level.contains(where: { exists($0.appending(path: ".git")) }) { return true }
+            guard current < depth else { break }
             var next = [URL]()
             for directory in level {
-                if exists(directory.appending(path: ".git")) { return true }
-                guard current < depth,
-                    let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path)
-                else { continue }
+                guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else {
+                    continue
+                }
                 for name in names where !name.hasPrefix(".") && !ProjectDiscovery.isIgnoredDirectory(name) {
                     remaining -= 1
-                    guard remaining > 0 else { return false }
+                    guard remaining > 0 else { return next.contains { exists($0.appending(path: ".git")) } }
                     let child = directory.appending(path: name, directoryHint: .isDirectory)
                     if isDirectory(child) { next.append(child) }
                 }
@@ -67,6 +69,18 @@ struct Discovery: Sendable, Equatable {
             level = next
         }
         return false
+    }
+
+    /// Device and inode, so `~/developer` and `~/Developer` on a case-insensitive volume count as one folder.
+    static func identity(_ url: URL) -> String {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return url.standardizedFileURL.path }
+        return "\(st.st_dev):\(st.st_ino)"
+    }
+
+    static func contains(_ folders: [URL], _ url: URL) -> Bool {
+        let id = identity(url)
+        return folders.contains { identity($0) == id }
     }
 
     private static func exists(_ url: URL) -> Bool {

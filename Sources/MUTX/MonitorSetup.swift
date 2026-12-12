@@ -59,6 +59,8 @@ private struct UsagePermission: View {
 
 struct MonitorPreferences: View {
     @Environment(Monitor.self) private var monitor
+    @Environment(TidyModel.self) private var tidy
+    @Environment(Permissions.self) private var permissions
     @Environment(\.dismiss) private var dismiss
     @State private var draft = MonitorOptions()
     @State private var confirmingReset = false
@@ -128,7 +130,7 @@ struct MonitorPreferences: View {
                 }
                 if monitor.options != nil {
                     Section {
-                        Button("Stop monitoring and clear local history…") { confirmingReset = true }
+                        Button("Stop MUTX and clear local history…") { confirmingReset = true }
                             .disabled(monitor.moving)
                     }
                 }
@@ -145,15 +147,20 @@ struct MonitorPreferences: View {
         }
         .onAppear { load() }
         .onChange(of: monitor.options) { _, _ in load() }
-        .alert("Clear monitoring data?", isPresented: $confirmingReset) {
+        .alert("Stop MUTX and clear local data?", isPresented: $confirmingReset) {
             Button("Cancel", role: .cancel) {}
             Button("Stop & Clear", role: .destructive) {
                 Task {
                     do {
-                        try await monitor.forget()
-                        if SMAppService.mainApp.status == .enabled {
-                            try await SMAppService.mainApp.unregister()
+                        // Stopping MUTX must stop unattended tidying first, not only the window's measurements.
+                        guard tidy.update({ $0.automatic = false }) else {
+                            throw Failure(tidy.notice ?? "Couldn’t turn off automatic tidying.")
                         }
+                        await permissions.setBackground(false)
+                        if let problem = permissions.problem { throw Failure(problem) }
+                        await permissions.setLogin(false)
+                        if let problem = permissions.problem { throw Failure(problem) }
+                        try await monitor.forget()
                         onboarded = false
                         load()
                         dismiss()
@@ -162,7 +169,7 @@ struct MonitorPreferences: View {
             }
         } message: {
             Text(
-                "Deletes MUTX’s local storage measurements, folder list and custom rates. This leaves your files, agent history and Git workspace alone."
+                "Turns off automatic and scheduled tidying and Open at Login, and deletes MUTX’s local storage measurements, folder list and custom rates. Your files, protected folders, tidy history with Undo, agent history and Git workspace stay."
             )
         }
     }
@@ -224,7 +231,7 @@ struct AccessPreferences: View {
                 ) { FullDiskAccess.openSettings() }
                 PermissionRow(
                     icon: "bell.badge", title: "Notifications",
-                    detail: "Low disk warnings and tidy results.",
+                    detail: "Low disk warnings and what a scheduled tidy reclaimed.",
                     without: "Without them, check the menu bar.",
                     state: permissions.notificationsAllowed
                         ? .done("Allowed")
@@ -233,7 +240,7 @@ struct AccessPreferences: View {
                 PermissionRow(
                     icon: "clock.arrow.circlepath", title: "Tidy every hour",
                     detail: "Runs the rules in the background, even when MUTX is closed.",
-                    without: "Without it, MUTX tidies only while it’s open.",
+                    without: "Without it, nothing is tidied unless you click Tidy Now.",
                     state: serviceState(permissions.background) { await permissions.setBackground($0) }
                 ) { SMAppService.openSystemSettingsLoginItems() }
                 PermissionRow(

@@ -145,7 +145,7 @@ private struct TidyOverviewPanel: View {
             Metric(
                 "Last tidy",
                 tidy.lastRun.map {
-                    "\(TidyFormat.relative($0.started)) · \(Readout.size(TidyOverview.reclaimed($0)))"
+                    "\(TidyFormat.relative($0.started)) · \(TidyFormat.reclaimed($0))"
                 } ?? "Never")
             Metric("Next run", tidy.nextRun(scheduled: permissions.background == .enabled))
             Metric(
@@ -198,21 +198,34 @@ private struct TidyOverviewPanel: View {
 /// The master switch for unattended runs, with the grace period it implies.
 struct AutomaticSwitch: View {
     @Environment(TidyModel.self) private var tidy
+    @Environment(Permissions.self) private var permissions
 
     var body: some View {
+        let scheduled = permissions.background == .enabled
         VStack(alignment: .leading, spacing: 4) {
             Toggle(
-                "Tidy automatically every hour",
-                isOn: Binding(get: { tidy.policy.automatic }, set: { on in tidy.update { $0.automatic = on } })
+                scheduled ? "Tidy automatically every hour" : "Tidy automatically",
+                isOn: Binding(
+                    get: { tidy.policy.automatic },
+                    set: { on in
+                        // Turning it on approves the automatic rules listed right below it.
+                        if on {
+                            tidy.acknowledge(tidy.overview.rules.filter { $0.mode == .automatic }.map(\.rule))
+                        }
+                        tidy.update { $0.automatic = on }
+                    })
             ).toggleStyle(.switch).controlSize(.small).font(.system(size: 13, weight: .medium))
-            Text(
-                tidy.policy.automatic
-                    ? (tidy.policy.graceHours == 0
-                        ? "Items stay in Trash until you empty it."
-                        : "Items stay in Trash for \(TidyFormat.hours(tidy.policy.graceHours)).")
-                    : "Paused. Rules only suggest."
-            ).font(.system(size: 12)).foregroundStyle(Ink.muted)
+            Text(caption(scheduled: scheduled)).font(.system(size: 12)).foregroundStyle(Ink.muted)
+                .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private func caption(scheduled: Bool) -> String {
+        guard tidy.policy.automatic else { return "Paused. Rules only suggest." }
+        guard scheduled else { return "No hourly schedule is on. Automatic rules run when you click Tidy Now." }
+        return tidy.policy.graceHours == 0
+            ? "Items stay in Trash until you empty it."
+            : "Items stay in Trash for \(TidyFormat.hours(tidy.policy.graceHours))."
     }
 }
 
@@ -297,7 +310,7 @@ private struct RuleRow: View {
             Button("Turn On") { tidy.setMode(.automatic, for: rule) }
         } message: {
             Text(
-                "These items can be rebuilt from Git, a registry or a download, but that takes time. MUTX will move them to Trash on its own every hour."
+                "These items can be rebuilt from Git, a registry or a download, but that takes time. Whenever automatic tidying runs, MUTX will move them to Trash without asking."
             )
         }
     }
@@ -610,7 +623,8 @@ private struct CoveragePanel: View {
                 }.frame(maxWidth: .infinity, minHeight: 380)
             }
         }
-        .task { if tidy.coverage == nil { tidy.measureCoverage() } }
+        // Without Full Disk Access a walk of home could reach folders that raise privacy prompts, so it waits for a click.
+        .task { if tidy.coverage == nil && permissions.fullDisk == .granted { tidy.measureCoverage() } }
     }
 
     @ViewBuilder private func content(_ report: CoverageReport) -> some View {
@@ -699,7 +713,7 @@ private struct CoveragePanel: View {
                 } else {
                     Button("Protect — Never Tidy This") { tidy.protect(area.path) }
                 }
-                if area.rules.isEmpty && !studio.catalog.roots.contains(url) {
+                if area.rules.isEmpty && !Discovery.contains(studio.catalog.roots, url) {
                     Button("Add as Project Folder") {
                         studio.catalog.configure(studio.catalog.roots + [url], github: studio.catalog.connected)
                         tidy.refresh()
@@ -841,6 +855,11 @@ enum TidyFormat {
         case let h where h % 24 == 0: h == 24 ? "1 day" : "\(h / 24) days"
         default: hours == 1 ? "1 hour" : "\(hours) hours"
         }
+    }
+
+    static func reclaimed(_ run: TidyRun) -> String {
+        let bytes = TidyOverview.reclaimed(run)
+        return bytes > 0 ? Readout.size(bytes) : "Nothing to tidy"
     }
 
     static func relative(_ date: Date) -> String {

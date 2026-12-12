@@ -12,6 +12,7 @@ struct Onboarding: View {
     @Environment(Permissions.self) private var permissions
     @AppStorage("tidy.onboarded") private var onboarded = false
     @State private var step = 0
+    @State private var began = false
     @State private var discovery: Discovery?
     @State private var folders: [URL] = []
     @State private var useBollard = true
@@ -31,7 +32,7 @@ struct Onboarding: View {
         ),
         (
             "Tidy on\nits own.",
-            "Rules act only on what they can prove is safe to remove. Everything goes through Trash and can be put back."
+            "Rules act only on what they can prove is safe to remove. Files go to Trash and can be put back. Clean worktrees are removed with Git, which keeps their branches."
         ),
     ]
 
@@ -220,7 +221,7 @@ struct Onboarding: View {
                 Line()
                 PermissionRow(
                     icon: "bell.badge", title: "Notifications",
-                    detail: "Tells you when the disk runs low and how much a tidy reclaimed.",
+                    detail: "Tells you when the disk runs low and what a scheduled tidy reclaimed.",
                     without: "Without them, you’ll only see this in the menu bar.",
                     state: permissions.notificationsAllowed
                         ? .done("Allowed")
@@ -230,7 +231,7 @@ struct Onboarding: View {
                 PermissionRow(
                     icon: "clock.arrow.circlepath", title: "Tidy every hour",
                     detail: "A small background task runs the rules even when MUTX is closed.",
-                    without: "Without it, MUTX tidies only while it’s open.",
+                    without: "Without it, nothing is tidied unless you click Tidy Now.",
                     state: permissions.background == .notFound
                         ? .unavailable("Not in this build")
                         : permissions.background == .requiresApproval
@@ -263,18 +264,22 @@ struct Onboarding: View {
 
     private var automation: some View {
         let rules = TidyEngine.rules
-        let automaticRules = rules.filter { tidy.policy.mode(for: $0) == .automatic }
+        let automaticRules = automaticRules
+        let scheduled = background && permissions.background != .notFound
         return VStack(alignment: .leading, spacing: 24) {
             heading(
                 "Tidy automatically",
-                "Every hour MUTX runs these rules and moves what qualifies to Trash. It skips anything in use, protected or changed since it was checked."
+                (scheduled
+                    ? "Every hour MUTX runs these rules and moves what qualifies to Trash."
+                    : "No hourly schedule is on, so these rules run only when you click Tidy Now or an agent runs mutx --tidy.")
+                    + " It skips anything in use, protected or changed since it was checked."
             )
             Toggle(isOn: $automatic) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Tidy automatically").font(.system(size: 14, weight: .semibold))
                     Text(
                         automatic
-                            ? "On. You can pause it any time from the menu bar." : "Off. MUTX only suggests."
+                            ? "On. You can pause it any time in the Tidy section." : "Off. MUTX only suggests."
                     )
                     .font(.system(size: 12)).foregroundStyle(Ink.muted)
                 }.frame(maxWidth: .infinity, alignment: .leading)
@@ -283,8 +288,10 @@ struct Onboarding: View {
             VStack(alignment: .leading, spacing: 10) {
                 SectionLabel("RULES THAT RUN ON THEIR OWN")
                 if automaticRules.isEmpty {
-                    Text("None in this build yet. New rules that qualify will show up in the Tidy section.")
-                        .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+                    Text(
+                        "None in this build yet. Rules added later only suggest until you set them to Automatic."
+                    )
+                    .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
                 } else {
                     VStack(spacing: 0) {
                         ForEach(automaticRules, id: \.id) { rule in
@@ -358,7 +365,14 @@ struct Onboarding: View {
 
     // MARK: Actions
 
+    private var automaticRules: [any TidyRule] {
+        TidyEngine.rules.filter { tidy.policy.mode(for: $0) == .automatic }
+    }
+
+    /// Detects everything once. Suggested folders are only surveyed here; they're saved when the person finishes.
     private func begin() {
+        guard !began else { return }
+        began = true
         let home = FileManager.default.homeDirectoryForCurrentUser
         Task { await permissions.refresh() }
         Task {
@@ -366,16 +380,15 @@ struct Onboarding: View {
             discovery = found
             useBollard = found.bollard
             var seen = Set<String>()
-            folders = (studio.catalog.roots + found.projectFolders).filter { seen.insert($0.path).inserted }
-            if !studio.catalog.configured && !folders.isEmpty {
-                studio.catalog.configure(folders, github: false)
+            folders = (studio.catalog.roots + found.projectFolders).filter {
+                seen.insert(Discovery.identity($0)).inserted
             }
             if monitor.options == nil {
                 var options = MonitorOptions()
                 options.bollard = found.bollard
                 monitor.configure(options)
             }
-            tidy.refresh()
+            tidy.refresh(projectFolders: folders)
         }
     }
 
@@ -385,6 +398,7 @@ struct Onboarding: View {
     }
 
     private func finish() {
+        tidy.acknowledge(automaticRules)
         tidy.update {
             $0.automatic = automatic
             $0.graceHours = grace
@@ -409,7 +423,7 @@ struct Onboarding: View {
         panel.prompt = "Add"
         guard panel.runModal() == .OK else { return }
         let home = FileManager.default.homeDirectoryForCurrentUser
-        for url in panel.urls where !folders.contains(url) {
+        for url in panel.urls where !Discovery.contains(folders, url) {
             guard url.pathComponents.count > 2, !home.pathComponents.starts(with: url.pathComponents) else {
                 continue
             }

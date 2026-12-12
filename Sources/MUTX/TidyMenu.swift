@@ -52,7 +52,7 @@ struct StatusPanel: View {
                 Divider().opacity(0.5)
                 row(
                     "Last tidy",
-                    tidy.lastRun.map { Readout.size(TidyOverview.reclaimed($0)) } ?? "Never",
+                    tidy.lastRun.map(TidyFormat.reclaimed) ?? "Never",
                     detail: tidy.lastRun.map { TidyFormat.relative($0.started) }
                 ) { show(.activity) }
                 Divider().opacity(0.5)
@@ -61,6 +61,21 @@ struct StatusPanel: View {
                     tidy.nextRun(scheduled: permissions.background == .enabled),
                     detail: nil
                 ) { show(.overview) }
+                if let usage = monitor.usage {
+                    let today = Calendar.current.startOfDay(for: .now)
+                    let tokens = usage.samples.lazy.filter { $0.hour >= today }.reduce(into: TokenCounts()) {
+                        $0 += $1.tokens
+                    }
+                    Divider().opacity(0.5)
+                    row("Tokens today", Readout.tokens(tokens.total), detail: nil) { show(.usage) }
+                    if let limit = usage.codexLimits.first(where: { $0.isCurrent(at: .now) }) {
+                        Divider().opacity(0.5)
+                        row(
+                            "Codex \(limit.label) limit", Readout.percent(limit.usedPercent, of: 100),
+                            detail: "used"
+                        ) { show(.usage) }
+                    }
+                }
             }.card(padding: 6)
             let top = overview.findings.sorted { $0.bytes > $1.bytes }.prefix(3)
             if !top.isEmpty {
@@ -158,9 +173,13 @@ struct StatusPanel: View {
     }
 
     private func show(_ tab: TidyTab) {
-        dismiss()
-        studio.section = .tidy
         tidy.tab = tab
+        show(.tidy)
+    }
+
+    private func show(_ section: AppSection) {
+        dismiss()
+        studio.section = section
         openWindow(id: "main")
         NSApp.activate()
     }

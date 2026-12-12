@@ -96,6 +96,63 @@ struct DiscoveryTests {
         #expect(!Discovery.containsRepository(root, depth: 3, budget: 1))
         #expect(!Discovery.containsRepository(root.appending(path: "node_modules"), depth: 0))
     }
+
+    @Test func aHugeFirstFolderCantHideARepositoryBesideIt() throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = FileManager.default
+        for index in 0..<30 {
+            try manager.createDirectory(
+                at: root.appending(path: "a-huge/\(index)"), withIntermediateDirectories: true)
+        }
+        try manager.createDirectory(at: root.appending(path: "z-repo/.git"), withIntermediateDirectories: true)
+        #expect(Discovery.containsRepository(root, depth: 3, budget: 10))
+    }
+
+    @Test func foldersMatchByIdentityNotSpelling() throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let developer = root.appending(path: "Developer")
+        try FileManager.default.createDirectory(at: developer, withIntermediateDirectories: true)
+        let respelled = root.appending(path: "developer/")
+        let insensitive =
+            try root.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+            .volumeSupportsCaseSensitiveNames == false
+        #expect(Discovery.contains([developer], respelled) == insensitive)
+        #expect(Discovery.contains([developer], root.appending(path: "Developer/")))
+        #expect(!Discovery.contains([developer], root))
+    }
+}
+
+struct PolicyUpdateTests {
+    @Test func anUpdateKeepsEditsMadeElsewhereSinceTheLastRead() throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "MUTX/policy.json")
+        try TidyPolicy.update(at: file) { $0.hours["scratch"] = 12 }
+        // Another process, such as `mutx --protect`, saves without the app knowing.
+        var outside = TidyPolicy.load(from: file)
+        outside.protected.append("/private/tmp/keep")
+        outside.automatic = true
+        try outside.save(to: file)
+
+        let saved = try TidyPolicy.update(at: file) { $0.hours["scratch"] = 48 }
+
+        #expect(saved.protected == ["/private/tmp/keep"])
+        #expect(saved.automatic)
+        #expect(TidyPolicy.load(from: file).hours == ["scratch": 48])
+    }
+
+    @Test func anUnreadablePolicyIsNeverReplacedWithDefaults() throws {
+        let root = try folder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "policy.json")
+        let broken = Data(#"{"protected": ["/private/tmp/keep"],"#.utf8)
+        try broken.write(to: file)
+
+        #expect(throws: Failure.self) { try TidyPolicy.update(at: file) { $0.automatic = true } }
+        #expect(try Data(contentsOf: file) == broken)
+    }
 }
 
 struct TidyOverviewTests {
@@ -157,6 +214,48 @@ struct TidyOverviewTests {
         #expect(bins.unattended.suffix(2) == [3, 100])
         #expect(bins.manual.last == 7)
         #expect(bins.unattended.compactMap(\.self).reduce(0, +) == 103)
+    }
+
+    @Test func onlyUnseenDefaultAutomaticRulesAreHeldForReview() {
+        let rules: [any TidyRule] = [
+            FakeRule(id: "seen"), FakeRule(id: "new"), FakeRule(id: "chosen"),
+            FakeRule(id: "deps", safety: .recoverable),
+        ]
+        var policy = TidyPolicy()
+        policy.modes = ["chosen": .automatic]
+
+        let held = TidyOverview.unannounced(rules, policy: policy, known: ["seen"])
+
+        #expect(held.map(\.id) == ["new"])
+    }
+
+    @Test func announcesOnlyUnattendedRunsFinishedSinceTheLastNotice() {
+        let since = Date(timeIntervalSince1970: 1_800_000_000)
+        func run(_ trigger: TidyTrigger, finished: Date?, bytes: Int64) -> TidyRun {
+            var run = TidyRun(id: UUID().uuidString, trigger: trigger, started: since.addingTimeInterval(-60))
+            run.finished = finished
+            run.entries = [
+                TidyEntry(
+                    id: UUID().uuidString, run: run.id, rule: "r", original: "/x", trashed: nil, bytes: bytes,
+                    date: since, state: .trashed, restore: nil)
+            ]
+            return run
+        }
+        let later = since.addingTimeInterval(600)
+        let runs = [
+            run(.scheduled, finished: since.addingTimeInterval(60), bytes: 100),
+            run(.hook, finished: later, bytes: 20),
+            run(.manual, finished: later, bytes: 5000),
+            run(.scheduled, finished: since, bytes: 7),
+            run(.scheduled, finished: nil, bytes: 9),
+        ]
+
+        let news = TidyOverview.announcement(runs, after: since)
+
+        #expect(news?.bytes == 120)
+        #expect(news?.items == 2)
+        #expect(news?.latest == later)
+        #expect(TidyOverview.announcement(runs, after: later) == nil)
     }
 
     @Test func freeSpaceKeepsTheLatestSamplePerHourAndBin() throws {
