@@ -1,24 +1,47 @@
 import Foundation
 import Security
 
-/// Bollard can identify running workloads in a project. No command, PID or listener details are retained.
+/// Bollard can identify running workloads in a project. Only each workload's PID, name and folders are retained.
 package struct BollardActivity: Sendable {
-    private struct Workload: Decodable { let directory: String }
+    /// A running workload and every folder it works in: its root's working directory, the project root and each
+    /// member's working directory when Bollard reports them.
+    package struct Workload: Sendable, Hashable {
+        package let pid: Int32
+        package let name: String
+        package let directories: [String]
+    }
+
+    private struct Entry: Decodable {
+        let directory: String
+        let pid: Int32?
+        let name: String?
+        let projectDirectory: String?
+        let directories: [String]?
+    }
+
     private let folders: Set<String>
+    package let workloads: [Workload]
     package var count: Int { folders.count }
     package static let app = URL(filePath: "/Applications/Bollard.app", directoryHint: .isDirectory)
 
     init(data: Data) throws {
-        let workloads = try JSONDecoder().decode([Workload].self, from: data)
-        folders = Set(
-            workloads.compactMap { workload -> String? in
-                let path = workload.directory
-                guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
-                let url = StorageLocation.physical(
-                    URL(filePath: path, directoryHint: .isDirectory).standardizedFileURL)
-                guard url.pathComponents.count > 2, url.path != NSHomeDirectory() else { return nil }
-                return url.path.lowercased()
-            })
+        let entries = try JSONDecoder().decode([Entry].self, from: data)
+        workloads = entries.map { entry in
+            let paths =
+                [entry.directory] + (entry.projectDirectory.map { [$0] } ?? []) + (entry.directories ?? [])
+            return Workload(
+                pid: entry.pid ?? -1, name: entry.name ?? "Bollard workload",
+                directories: Array(Set(paths.compactMap(Self.folder))).sorted())
+        }
+        folders = Set(workloads.flatMap(\.directories).map { $0.lowercased() })
+    }
+
+    /// The physical path of a usable workload folder. The root and home are too broad to mean anything.
+    private static func folder(_ path: String) -> String? {
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+        let url = StorageLocation.physical(URL(filePath: path, directoryHint: .isDirectory).standardizedFileURL)
+        guard url.pathComponents.count > 2, url.path != NSHomeDirectory() else { return nil }
+        return url.path
     }
 
     package func touches(_ url: URL) -> Bool {

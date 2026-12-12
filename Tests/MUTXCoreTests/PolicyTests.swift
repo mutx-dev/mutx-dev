@@ -1,0 +1,99 @@
+import Foundation
+import Testing
+
+@testable import MUTXCore
+
+struct PolicyTests {
+    @Test func builtInsProtectPersonalSyncedAndSecretPlaces() throws {
+        let fixture = try TidyFixture()
+        let policy = fixture.policy
+        let home = fixture.home.path
+        for path in [
+            "Desktop/report.pdf", "documents/notes", "Library/Mobile Documents/com~apple~CloudDocs/a",
+            "Library/CloudStorage/Dropbox", ".ssh", ".gnupg/keys", "Library/Keychains/login.keychain-db",
+            "Library", "Developer/Archives-Offline/2025", "Developer/UNREAD-papers/a.pdf",
+            "Library/Application Support/MUTX/journal.jsonl",
+        ] {
+            #expect(policy.protects(URL(filePath: home + "/" + path)), "\(path)")
+        }
+        #expect(policy.protects(fixture.home))
+        #expect(policy.protects(fixture.root))
+        #expect(policy.protects(URL(filePath: "/")))
+        #expect(policy.protects(URL(filePath: "/Volumes/Backup/Backups.backupdb/Mac")))
+        #expect(policy.protects(URL(filePath: "/private/tmp/../etc")))
+        #expect(!policy.protects(URL(filePath: home + "/Developer/app/node_modules")))
+        #expect(!policy.protects(URL(filePath: home + "/Desktop-old")))
+        #expect(!policy.protects(URL(filePath: home + "/Developer/unreadable-name")))
+    }
+
+    @Test func aKeepMarkerProtectsItsFolderAndEverythingBelow() throws {
+        let fixture = try TidyFixture()
+        let kept = try fixture.folder("home/Developer/kept/deep")
+        let sibling = try fixture.folder("home/Developer/other")
+        let policy = fixture.policy
+        #expect(!policy.protects(kept))
+        try Data().write(to: fixture.home.appending(path: "Developer/kept/.mutx-keep"))
+        // One survey remembers its lookups; acting starts fresh so a marker added since still counts.
+        #expect(!policy.protects(kept))
+        let fresh = policy.fresh()
+        #expect(fresh.protects(kept))
+        #expect(fresh.protects(kept.deletingLastPathComponent()))
+        #expect(!fresh.protects(sibling))
+    }
+
+    @Test func protectAddsOnceAndCoversInside() throws {
+        let fixture = try TidyFixture()
+        var policy = fixture.policy
+        let folder = fixture.home.appending(path: "Developer/research")
+        policy.protect(folder)
+        policy.protect(folder.appending(path: "inside"))
+        #expect(policy.protected == [folder.path])
+        #expect(policy.protects(folder.appending(path: "inside/a.txt")))
+        #expect(policy.protects(fixture.home.appending(path: "Developer")))
+        #expect(!policy.protects(fixture.home.appending(path: "Developer/research-2")))
+    }
+
+    @Test func loadingKeepsUnknownRulesDropsInvalidModesAndClamps() throws {
+        let fixture = try TidyFixture()
+        let file = fixture.root.appending(path: "policy.json")
+        try Data(
+            """
+            {"automatic": true, "modes": {"future-rule": "automatic", "pytest": "sometimes"},
+             "hours": {"future-rule": 0, "pytest": 999999}, "graceHours": 99999,
+             "protected": ["/tmp/keep", "relative/path", "/a/../b"]}
+            """.utf8
+        ).write(to: file)
+        let (policy, problem) = TidyPolicy.read(from: file)
+        #expect(problem == nil)
+        #expect(policy.automatic)
+        #expect(policy.modes == ["future-rule": .automatic])
+        #expect(policy.hours == ["future-rule": 1, "pytest": 24 * 365])
+        #expect(policy.graceHours == 24 * 30)
+        #expect(policy.protected == ["/private/tmp/keep"])
+
+        try policy.save(to: file)
+        #expect(TidyPolicy.load(from: file) == policy)
+
+        let missing = TidyPolicy.read(from: fixture.root.appending(path: "missing.json"))
+        #expect(missing.problem == nil && missing.policy == TidyPolicy())
+
+        try Data("{ not json".utf8).write(to: file)
+        let corrupt = TidyPolicy.read(from: file)
+        #expect(corrupt.problem != nil && corrupt.policy == TidyPolicy())
+        #expect(try String(contentsOf: file, encoding: .utf8) == "{ not json")
+    }
+
+    @Test func safetyCapsTheMode() {
+        var policy = TidyPolicy()
+        let history = StubRule(id: "history", safety: .irreplaceable)
+        let cache = StubRule(id: "cache", safety: .regenerable)
+        let worktree = StubRule(id: "worktree", safety: .recoverable)
+        #expect(policy.mode(for: history) == .review)
+        #expect(policy.mode(for: cache) == .automatic)
+        #expect(policy.mode(for: worktree) == .review)
+        policy.modes = ["history": .automatic, "cache": .off, "worktree": .automatic]
+        #expect(policy.mode(for: history) == .review)
+        #expect(policy.mode(for: cache) == .off)
+        #expect(policy.mode(for: worktree) == .automatic)
+    }
+}
