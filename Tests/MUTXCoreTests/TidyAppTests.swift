@@ -155,6 +155,122 @@ struct PolicyUpdateTests {
     }
 }
 
+@MainActor
+struct TidyModelTests {
+    /// A model whose engine acts on the fixture, with a stand-in Trash and journal, and defaults of its own.
+    private func model(_ fixture: TidyFixture, rules: [any TidyRule], defaults: UserDefaults) -> TidyModel {
+        let executor = fixture.executor(rules)
+        let journal = TidyJournal(directory: fixture.support)
+        let actions = TidyActions(
+            context: { _, _ in fixture.context() },
+            survey: { TidySurvey(date: $0.now, outcomes: [], liveness: $0.liveness.summary) },
+            apply: { await executor.apply($0, trigger: .manual, context: $1) },
+            restore: { await executor.restore($0) }, redo: { await executor.redo($0, context: $1) },
+            reconcile: { await executor.reconcile() }, journal: journal)
+        return TidyModel(
+            defaults: defaults, policyFile: fixture.support.appending(path: "policy.json"), actions: actions)
+    }
+
+    @Test func consentMovesFromTheAppsDefaultsIntoThePolicyOnce() throws {
+        let fixture = try TidyFixture()
+        let file = fixture.support.appending(path: "policy.json")
+        try TidyPolicy.update(at: file) { $0.consented = ["kept"] }
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["scratch", "pytest"], forKey: "tidy.consented")
+
+        let model = TidyModel(defaults: defaults, policyFile: file)
+
+        #expect(model.policy.consented == ["kept", "pytest", "scratch"])
+        #expect(TidyPolicy.load(from: file).consented == ["kept", "pytest", "scratch"])
+        #expect(defaults.object(forKey: "tidy.consented") == nil)
+    }
+
+    @Test func anUnreadablePolicyIsShownAndKeptUntilReset() throws {
+        let fixture = try TidyFixture()
+        let file = fixture.support.appending(path: "policy.json")
+        try Data(#"{"protected": "/Users/me"}"#.utf8).write(to: file)
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(["scratch"], forKey: "tidy.consented")
+
+        let model = TidyModel(defaults: defaults, policyFile: file)
+        #expect(model.policyProblem != nil)
+        #expect(!model.update { $0.automatic = true })
+        #expect(defaults.stringArray(forKey: "tidy.consented") == ["scratch"])
+        #expect(try String(contentsOf: file, encoding: .utf8) == #"{"protected": "/Users/me"}"#)
+
+        model.resetPolicy()
+        #expect(model.policyProblem == nil)
+        #expect(model.update { $0.automatic = true })
+        #expect(TidyPolicy.load(from: file).automatic)
+    }
+
+    @Test func undoAndRedoGoThroughTheWindowsUndoManager() async throws {
+        let fixture = try TidyFixture()
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = model(fixture, rules: [StubRule(id: "scratch")], defaults: defaults)
+        let first = try fixture.file("home/scratch/first.log", "first")
+        let second = try fixture.file("home/scratch/second.log", "second")
+        let manager = UndoManager()
+        manager.groupsByEvent = false
+        model.undoManager = manager
+
+        manager.beginUndoGrouping()
+        let run = try #require(
+            await model.apply(
+                [try fixture.finding(first, rule: "scratch"), try fixture.finding(second, rule: "scratch")],
+                report: true))
+        manager.endUndoGrouping()
+        #expect(run.entries.count == 2)
+        #expect(model.banner?.text == "Moved 2 items to Trash")
+        #expect(model.report?.removed.count == 2 && model.report?.failures.isEmpty == true)
+        #expect(manager.canUndo && manager.undoActionName == "Move 2 Items to Trash")
+        #expect(!FileManager.default.fileExists(atPath: first.path))
+
+        manager.undo()
+        await model.settled()
+        #expect(try String(contentsOf: first, encoding: .utf8) == "first")
+        #expect(try String(contentsOf: second, encoding: .utf8) == "second")
+        #expect(manager.canRedo && manager.redoActionName == "Move 2 Items to Trash")
+
+        manager.redo()
+        await model.settled()
+        #expect(!FileManager.default.fileExists(atPath: first.path))
+        #expect(manager.canUndo)
+
+        // Undo follows what redo moved, then redo goes away once an item is no longer the one put back.
+        manager.undo()
+        await model.settled()
+        #expect(FileManager.default.fileExists(atPath: first.path) && manager.canRedo)
+        try FileManager.default.removeItem(at: second)
+        try Data("someone else's".utf8).write(to: second)
+        await model.reloadJournal()
+        #expect(!manager.canRedo)
+        #expect(try String(contentsOf: second, encoding: .utf8) == "someone else's")
+    }
+
+    @Test func theBannersUndoPutsEverythingBack() async throws {
+        let fixture = try TidyFixture()
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = model(fixture, rules: [StubRule(id: "scratch")], defaults: defaults)
+        let item = try fixture.file("home/scratch/a.log", "a")
+        await model.apply([try fixture.finding(item, rule: "scratch")], report: false)
+        #expect(model.report == nil && model.banner != nil)
+
+        model.undoBanner()
+        await model.settled()
+        #expect(model.banner == nil)
+        #expect(try String(contentsOf: item, encoding: .utf8) == "a")
+    }
+}
+
 struct TidyOverviewTests {
     @Test func splitsAutomaticAndReviewAndIgnoresRulesThatAreOff() {
         let rules: [any TidyRule] = [
@@ -223,8 +339,9 @@ struct TidyOverviewTests {
         ]
         var policy = TidyPolicy()
         policy.modes = ["chosen": .automatic]
+        policy.consented = ["seen"]
 
-        let held = TidyOverview.unannounced(rules, policy: policy, known: ["seen"])
+        let held = TidyOverview.unannounced(rules, policy: policy)
 
         #expect(held.map(\.id) == ["new"])
     }

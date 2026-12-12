@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -19,6 +20,11 @@ struct TidyExecutor: Sendable {
         try FileManager.default.trashItem(at: url, resultingItemURL: &result)
         return result as URL?
     }
+    /// The Trash folder an item from `folder` goes to. Used to find items moved just before a crash.
+    var trashFolder: @Sendable (_ folder: URL) -> URL? = { folder in
+        try? FileManager.default.url(
+            for: .trashDirectory, in: .userDomainMask, appropriateFor: folder, create: false)
+    }
     /// The time idle checks and plan age compare against.
     var clock: @Sendable () -> Date = { Date() }
 
@@ -28,6 +34,8 @@ struct TidyExecutor: Sendable {
     static let censusSeconds: TimeInterval = 30
     /// Time allowed to re-walk one target before acting on it.
     static let walkSeconds: TimeInterval = 120
+    /// A worktree folder younger than this may still be in the middle of being set up.
+    static let youngSeconds: TimeInterval = 3600
 
     init(rules: [any TidyRule] = TidyEngine.rules, directory: URL = TidyJournal.directory) {
         self.rules = rules
@@ -47,11 +55,13 @@ struct TidyExecutor: Sendable {
                 return (survey, run)
             }
             defer { withExtendedLifetime(lock) {} }
+            _ = await journal.reconcile(trash: trashFolder)
             if context.policy.automatic {
                 _ = await journal.purge(graceHours: context.policy.graceHours, now: clock())
                 let automatic = survey.findings.filter { finding in
-                    rules.first { $0.id == finding.rule }.map { context.policy.mode(for: $0) == .automatic }
-                        == true
+                    rules.first { $0.id == finding.rule }.map {
+                        context.policy.unattendedMode(for: $0) == .automatic
+                    } == true
                 }
                 run = await act(
                     TidyPlan(findings: automatic, created: context.now), run, attended: false, context)
@@ -80,6 +90,7 @@ struct TidyExecutor: Sendable {
                 return run
             }
             defer { withExtendedLifetime(lock) {} }
+            _ = await journal.reconcile(trash: trashFolder)
             let attended =
                 trigger == .manual || ([.cli, .mcp].contains(trigger) && consumeApproval(of: plan.id))
             run = await act(plan, run, attended: attended, context)
@@ -124,7 +135,7 @@ struct TidyExecutor: Sendable {
     }
 
     /// Must hold the lock. Re-checks every item immediately before acting, against a census at most
-    /// `censusSeconds` old. Writes an intent line before each action and stops if the journal can't be written.
+    /// `censusSeconds` old. Writes an intent line right before each action and stops if the journal can't be written.
     private func act(_ plan: TidyPlan, _ started: TidyRun, attended: Bool, _ context: TidyContext) async
         -> TidyRun
     {
@@ -159,24 +170,23 @@ struct TidyExecutor: Sendable {
                     ))
                 continue
             }
+            if Task.isCancelled { return stop(findings[index...], "Stopped before this item.") }
             let id = Self.newID()
             do {
-                try Task.checkCancellation()
-                try await journal.intend(id, run: run.id, finding: finding.id)
-            } catch is CancellationError {
-                return stop(findings[index...], "Stopped before this item.")
-            } catch {
-                return stop(findings[index...], journalFailure)
-            }
-            do {
-                let (entry, identity) = try await act(
+                let (entry, identity, admin) = try await act(
                     finding, id: id, run: run.id, attended: attended, planned: plan.created, fresh)
                 run.entries.append(entry)
                 do {
-                    try await journal.record(entry, identity: identity, unattended: !attended)
+                    try await journal.record(entry, identity: identity, unattended: !attended, admin: admin)
                 } catch {
                     return stop(findings[(index + 1)...], journalFailure)
                 }
+            } catch is JournalFailure {
+                return stop(findings[index...], journalFailure)
+            } catch let error as Attempted {
+                let reason = error.underlying.localizedDescription
+                run.skipped.append(.init(finding: finding.id, reason: reason))
+                try? await journal.settle(id, reason: reason, failed: true)
             } catch {
                 run.skipped.append(.init(finding: finding.id, reason: error.localizedDescription))
             }
@@ -186,9 +196,17 @@ struct TidyExecutor: Sendable {
         return run
     }
 
+    /// The journal couldn't record an intent, so nothing was done and the run must stop.
+    private struct JournalFailure: Error {}
+    /// The action was started after its intent was recorded, then failed. Anything else is a refusal.
+    private struct Attempted: Error {
+        let underlying: any Error
+    }
+
+    /// Checks everything, records the intent, then acts. Errors thrown after the intent are wrapped in `Attempted`.
     private func act(
         _ finding: TidyFinding, id: String, run: String, attended: Bool, planned: Date, _ context: TidyContext
-    ) async throws -> (TidyEntry, TidyJournal.Identity?) {
+    ) async throws -> (TidyEntry, TidyJournal.Identity?, TidyJournal.Admin?) {
         guard let rule = rules.first(where: { $0.id == finding.rule }) else {
             throw Failure("MUTX doesn’t know the rule \(finding.rule).")
         }
@@ -196,7 +214,9 @@ struct TidyExecutor: Sendable {
         guard mode != .off else { throw Failure("The rule is off.") }
         if !attended {
             guard context.policy.automatic else { throw Failure("Automatic tidying is off.") }
-            guard mode == .automatic else { throw Failure("This rule needs a person to review it.") }
+            guard context.policy.unattendedMode(for: rule) == .automatic else {
+                throw Failure("This rule needs a person to review it.")
+            }
         }
         let kind = finding.action.kind
         guard kind != .report else { throw Failure("Shown for coverage only. Nothing to do.") }
@@ -210,10 +230,15 @@ struct TidyExecutor: Sendable {
                     throw Failure("It’s outside the folders the rule \(rule.id) looks after.")
                 }
             }
+            if kind == .removeWorktree || (kind == .trash && rule.group == .worktrees),
+                Self.young(url, now: clock())
+            {
+                throw Failure("It was created less than an hour ago.")
+            }
         } else if kind != .command && kind != .pruneWorktrees {
             throw Failure("The finding has no path.")
         }
-        try await rule.revalidate(finding, in: context)
+        try await rule.revalidate(WorktreeState.stripped(finding), in: context)
 
         func entry(_ state: TidyEntry.State, original: String, trashed: String? = nil, restore: String? = nil)
             -> TidyEntry
@@ -222,34 +247,27 @@ struct TidyExecutor: Sendable {
                 id: id, run: run, rule: finding.rule, original: original, trashed: trashed,
                 bytes: finding.bytes, date: Date(), state: state, restore: restore)
         }
+        func intend(
+            target: TidyJournal.Spot? = nil, admin: TidyJournal.Spot? = nil, common: URL? = nil,
+            restore: String? = nil
+        ) async throws {
+            let intent = TidyJournal.Intent(
+                id: id, run: run, finding: finding.id, rule: finding.rule, bytes: finding.bytes,
+                unattended: !attended, target: target, admin: admin, common: common?.path, restore: restore)
+            do { try await journal.intend(intent) } catch { throw JournalFailure() }
+        }
         let hours = context.hours(for: rule)
         switch kind {
         case .trash:
             guard let url = finding.url else { throw Failure("The finding has no path.") }
             try Fingerprint.verify(url, finding.fingerprint)
             try settled(url, hours: hours, planned: planned)
-            let (fd, parent) = try openRoot(url.deletingLastPathComponent())
-            defer { close(fd) }
-            guard let target = try trash(url) else { return (entry(.trashed, original: url.path), nil) }
-            let (folder, bin) = try openRoot(target.deletingLastPathComponent())
-            defer { close(folder) }
-            var info = stat()
-            guard fstatat(folder, target.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                return (entry(.trashed, original: url.path), nil)
-            }
-            // Something may have replaced the item between the checks and the move.
-            guard finding.fingerprint.hasPrefix("\(info.st_dev):\(info.st_ino):") else {
-                guard
-                    renameatx_np(
-                        folder, target.lastPathComponent, fd, url.lastPathComponent, UInt32(RENAME_EXCL)) == 0
-                else { throw Failure("It changed while MUTX moved it. It’s in Trash at \(target.path).") }
-                throw Failure("It changed while MUTX moved it, so MUTX put it back.")
-            }
-            let identity = TidyJournal.Identity(
-                device: Int64(info.st_dev), inode: UInt64(info.st_ino), parentDevice: Int64(parent.device),
-                parentInode: UInt64(parent.inode), trashDevice: Int64(bin.device), trashInode: UInt64(bin.inode)
-            )
-            return (entry(.trashed, original: url.path, trashed: target.path), identity)
+            guard let spot = TidyJournal.Spot(url) else { throw Failure("It changed after MUTX found it.") }
+            try await intend(target: spot)
+            do {
+                let (target, identity) = try moveToTrash(url, spot)
+                return (entry(.trashed, original: url.path, trashed: target?.path), identity, nil)
+            } catch { throw Attempted(underlying: error) }
         case .removeWorktree:
             guard let url = finding.url, let common = Self.directory(finding.action.arguments.first) else {
                 throw Failure("The worktree finding is incomplete.")
@@ -260,35 +278,56 @@ struct TidyExecutor: Sendable {
             guard try await Self.commonDirectory(checkout) == StorageLocation.physical(common).path else {
                 throw Failure("The worktree belongs to a different repository than the plan says.")
             }
+            guard let state = WorktreeState.planned(finding) else {
+                throw Failure(
+                    "MUTX didn’t record this worktree’s Git state when it found it. Check again first.")
+            }
+            let lock = try RepositoryLock(common, in: directory)
+            defer { withExtendedLifetime(lock) {} }
+            guard let admin = Self.admin(of: url, common: common) else {
+                throw Failure("Its Git link doesn’t point into the repository the plan names.")
+            }
+            var info = stat()
+            if lstat(admin.appending(path: "index.lock").path, &info) == 0 {
+                throw Failure("Git is working in it right now.")
+            }
+            guard try await WorktreeState.capture(url) == state else { throw Failure("Changed since review.") }
             try await Self.requireOnlyRegenerableIgnoredFiles(checkout)
             let head = Self.line(try await checkout.run(["rev-parse", "--verify", "HEAD"], timeout: 30).out)
             let branch = (try? await checkout.run(["symbolic-ref", "-q", "--short", "HEAD"], timeout: 30))
                 .flatMap { Self.line($0.out) }
             guard let head, !head.isEmpty else { throw Failure("MUTX couldn’t record the worktree’s commit.") }
-            let repository = Git(at: common)
-            var start = head
-            if let branch, !branch.isEmpty {
-                start = branch
-            } else {
-                // A detached HEAD's commits live only in the worktree's reflog, which removal deletes. Pin them so
-                // garbage collection keeps them and the restore line keeps working.
-                _ = try await repository.run(["update-ref", "refs/mutx/" + id, head], timeout: 30)
+            guard let spot = TidyJournal.Spot(url), let adminSpot = TidyJournal.Spot(admin) else {
+                throw Failure("It changed after MUTX found it.")
             }
-            // No --force: Git refuses worktrees with changes, untracked files or a lock. Not cancellable and no
-            // time limit, because stopping Git halfway leaves a partly deleted worktree.
-            _ = try await Task.detached {
-                try await repository.run(["worktree", "remove", url.path], timeout: .infinity)
-            }.value
+            let start = branch.flatMap { $0.isEmpty ? nil : $0 } ?? head
             let restore = ["git", "-C", common.path, "worktree", "add", url.path, start].map(Self.quoted)
                 .joined(separator: " ")
-            return (entry(.removed, original: url.path, restore: restore), nil)
+            try await intend(target: spot, admin: adminSpot, common: common, restore: restore)
+            do {
+                if start == head {
+                    // A detached HEAD's commits live only in the worktree's Git folder, which Trash may later
+                    // empty. Pin them so garbage collection keeps them and the restore line keeps working.
+                    _ = try await Git(at: common).run(["update-ref", "refs/mutx/" + id, head], timeout: 30)
+                }
+                // Trash first, so a failed move leaves Git's records untouched. Git can't delete anything here.
+                let (target, identity) = try moveToTrash(url, spot)
+                let record = try await trashAdmin(admin, spot: adminSpot, common: common)
+                return (
+                    entry(.trashed, original: url.path, trashed: target?.path, restore: restore), identity,
+                    record
+                )
+            } catch { throw Attempted(underlying: error) }
         case .pruneWorktrees:
             guard let common = Self.directory(finding.action.arguments.first),
                 try await Self.commonDirectory(Git(at: common)) == StorageLocation.physical(common).path
             else { throw Failure("The prune finding doesn’t name a repository’s Git folder.") }
-            _ = try await Git(at: common).run(
-                ["worktree", "prune", "--expire", "\(hours).hours.ago"], timeout: 120)
-            return (entry(.removed, original: Self.original(finding)), nil)
+            try await intend(common: common)
+            do {
+                _ = try await Git(at: common).run(
+                    ["worktree", "prune", "--expire", "\(hours).hours.ago"], timeout: 120)
+            } catch { throw Attempted(underlying: error) }
+            return (entry(.removed, original: Self.original(finding)), nil, nil)
         case .command:
             let arguments = finding.action.arguments
             guard Self.allowed(arguments, home: context.home.path) else {
@@ -297,17 +336,97 @@ struct TidyExecutor: Sendable {
             if arguments.count == 4, arguments[1] == "simctl", UUID(uuidString: arguments[3]) != nil {
                 try await Self.requireShutDown(arguments[3], home: context.home)
             }
-            let result = try await Command.run(
-                arguments[0], Array(arguments.dropFirst()), in: URL(filePath: "/"),
-                environment: Self.environment(context.home), timeout: 900, limit: 1024 * 1024)
-            guard result.status == 0 else {
-                throw Failure(
-                    "\(URL(filePath: arguments[0]).lastPathComponent) exited with status \(result.status).")
-            }
-            return (entry(.removed, original: Self.original(finding)), nil)
+            try await intend()
+            do {
+                let result = try await Command.run(
+                    arguments[0], Array(arguments.dropFirst()), in: URL(filePath: "/"),
+                    environment: Self.environment(context.home), timeout: 900, limit: 1024 * 1024)
+                guard result.status == 0 else {
+                    throw Failure(
+                        "\(URL(filePath: arguments[0]).lastPathComponent) exited with status \(result.status).")
+                }
+            } catch { throw Attempted(underlying: error) }
+            return (entry(.removed, original: Self.original(finding)), nil, nil)
         case .report:
             throw Failure("Shown for coverage only. Nothing to do.")
         }
+    }
+
+    /// Moves `url` to Trash and returns where it went, with the identity Undo and purge check. If something else
+    /// took its place between the checks and the move, it is put back and the move refused.
+    private func moveToTrash(_ url: URL, _ spot: TidyJournal.Spot) throws -> (URL?, TidyJournal.Identity?) {
+        let (fd, parent) = try openRoot(url.deletingLastPathComponent())
+        defer { close(fd) }
+        guard Int64(parent.device) == spot.parentDevice, UInt64(parent.inode) == spot.parentInode else {
+            throw Failure("Its folder changed after MUTX checked it.")
+        }
+        guard let target = try trash(url) else { return (nil, nil) }
+        let (folder, bin) = try openRoot(target.deletingLastPathComponent())
+        defer { close(folder) }
+        var info = stat()
+        guard fstatat(folder, target.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return (nil, nil)
+        }
+        guard Int64(info.st_dev) == spot.device, UInt64(info.st_ino) == spot.inode else {
+            guard
+                renameatx_np(folder, target.lastPathComponent, fd, url.lastPathComponent, UInt32(RENAME_EXCL))
+                    == 0
+            else { throw Failure("It changed while MUTX moved it. It’s in Trash at \(target.path).") }
+            throw Failure("It changed while MUTX moved it, so MUTX put it back.")
+        }
+        return (
+            target,
+            TidyJournal.Identity(
+                device: spot.device, inode: spot.inode, parentDevice: spot.parentDevice,
+                parentInode: spot.parentInode, trashDevice: Int64(bin.device), trashInode: UInt64(bin.inode))
+        )
+    }
+
+    /// After its worktree went to Trash, moves the worktree's Git folder there too: exactly what
+    /// `git worktree prune` would delete for it, but recoverable. Only when a dry-run prune confirms Git now sees
+    /// this entry as stale; other stale entries are never touched. Leaves the folder alone when unsure, so the
+    /// "Missing worktrees" rule can prune it later.
+    private func trashAdmin(_ admin: URL, spot: TidyJournal.Spot, common: URL) async throws -> TidyJournal.Admin
+    {
+        var record = TidyJournal.Admin(common: common.path, original: admin.path, trashed: nil, identity: nil)
+        let dryRun = try? await Git(at: common).run(
+            ["worktree", "prune", "--dry-run", "--verbose", "--expire=now"], timeout: 60)
+        guard let dryRun else { return record }
+        let output = String(decoding: dryRun.out + dryRun.err, as: UTF8.self)
+        let entry = "Removing worktrees/\(admin.lastPathComponent):"
+        guard output.split(separator: "\n").contains(where: { $0.hasPrefix(entry) }),
+            let (target, identity) = try? moveToTrash(admin, spot), let target, let identity
+        else { return record }
+        record = .init(common: common.path, original: admin.path, trashed: target.path, identity: identity)
+        return record
+    }
+
+    /// `<common>/worktrees/<name>` for the linked worktree at `url`, when its `.git` file and the folder's
+    /// `gitdir` file point at each other. Nil otherwise.
+    static func admin(of url: URL, common: URL) -> URL? {
+        guard let link = try? String(contentsOf: url.appending(path: ".git"), encoding: .utf8),
+            link.hasPrefix("gitdir: ")
+        else { return nil }
+        let path = link.dropFirst("gitdir: ".count).trimmingCharacters(in: .whitespacesAndNewlines)
+        let admin = StorageLocation.physical(URL(filePath: path, directoryHint: .isDirectory))
+        let worktrees = StorageLocation.physical(common).appending(path: "worktrees").path
+        guard admin.deletingLastPathComponent().path == worktrees,
+            let back = try? String(contentsOf: admin.appending(path: "gitdir"), encoding: .utf8),
+            StorageLocation.physical(
+                URL(filePath: back.trimmingCharacters(in: .whitespacesAndNewlines)).deletingLastPathComponent()
+            ).path == StorageLocation.physical(url).path
+        else { return nil }
+        return admin
+    }
+
+    /// True when `url` was created within `youngSeconds` of `now`.
+    static func young(_ url: URL, now: Date) -> Bool {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return false }
+        let born = Date(
+            timeIntervalSince1970: TimeInterval(info.st_birthtimespec.tv_sec)
+                + TimeInterval(info.st_birthtimespec.tv_nsec) / 1e9)
+        return now.timeIntervalSince(born) < youngSeconds
     }
 
     /// Throws unless everything inside `url` is readable, unprotected and untouched for `hours` and since the plan.
@@ -322,7 +441,8 @@ struct TidyExecutor: Sendable {
         }
     }
 
-    /// Ignored files are deleted by `git worktree remove` with no way back. Only regenerable ones may be.
+    /// A worktree may go to Trash only if it is clean and its ignored files rebuild themselves: Trash is emptied after
+    /// the grace period, and nothing else in it should be lost then.
     private static func requireOnlyRegenerableIgnoredFiles(_ checkout: Git) async throws {
         let status = try await checkout.run(
             ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all"], timeout: 120)
@@ -333,7 +453,8 @@ struct TidyExecutor: Sendable {
             let parts = line.dropFirst(3).split(separator: "/")
             guard parts.contains(where: { regenerable.contains($0.lowercased()) }) || parts.last == ".DS_Store"
             else {
-                throw Failure("The worktree has ignored files Git would delete for good: \(line.dropFirst(3)).")
+                throw Failure(
+                    "The worktree has ignored files that don’t rebuild themselves: \(line.dropFirst(3)).")
             }
         }
     }
@@ -443,6 +564,198 @@ struct TidyExecutor: Sendable {
     }
 
     static func newID() -> String { UUID().uuidString.lowercased() }
+
+    /// Completes intents a crash left without an outcome, if no other tidy is running.
+    func reconcile() async {
+        guard let lock = try? TidyLock(in: directory) else { return }
+        _ = await journal.reconcile(trash: trashFolder)
+        withExtendedLifetime(lock) {}
+    }
+
+    /// Put trashed entries back, holding the tidy lock so no run acts meanwhile. Returns why each failure happened,
+    /// by entry id.
+    func restore(_ entries: [TidyEntry]) async -> [String: String] {
+        let lock: TidyLock?
+        do { lock = try TidyLock(in: directory) } catch {
+            return Dictionary(uniqueKeysWithValues: entries.map { ($0.id, error.localizedDescription) })
+        }
+        guard let lock else {
+            return Dictionary(uniqueKeysWithValues: entries.map { ($0.id, "Another tidy is running.") })
+        }
+        defer { withExtendedLifetime(lock) {} }
+        var failures: [String: String] = [:]
+        for entry in entries {
+            do { try await journal.restore(entry) } catch { failures[entry.id] = error.localizedDescription }
+        }
+        return failures
+    }
+
+    /// Move put-back entries to Trash again, as a new run a person started. Each must still be the exact item that
+    /// was put back, in the same folder, unprotected and not in use; a worktree must still be clean.
+    func redo(_ entries: [TidyEntry], context: TidyContext) async -> TidyRun {
+        var run = TidyRun(id: Self.newID(), trigger: .manual, started: Date())
+        do {
+            guard let lock = try TidyLock(in: directory) else {
+                run.skipped = [.init(finding: "", reason: "Another tidy is running.")]
+                run.finished = Date()
+                return run
+            }
+            defer { withExtendedLifetime(lock) {} }
+            try await journal.begin(run)
+            let bollard = context.liveness.summary.bollard || context.liveness.summary.bollardProblem != nil
+            let fresh = TidyContext(
+                home: context.home, temporary: context.temporary, now: clock(), liveness: await census(bollard),
+                policy: context.policy.fresh(), projectFolders: context.projectFolders)
+            for entry in entries {
+                let id = Self.newID()
+                do {
+                    let (moved, identity, admin) = try await redo(entry, id: id, run: run.id, fresh)
+                    run.entries.append(moved)
+                    try await journal.record(moved, identity: identity, unattended: false, admin: admin)
+                } catch let error as Attempted {
+                    let reason = error.underlying.localizedDescription
+                    run.skipped.append(.init(finding: entry.original, reason: reason))
+                    try? await journal.settle(id, reason: reason, failed: true)
+                } catch {
+                    run.skipped.append(.init(finding: entry.original, reason: error.localizedDescription))
+                }
+            }
+        } catch {
+            run.skipped.append(.init(finding: "", reason: error.localizedDescription))
+        }
+        run.finished = Date()
+        try? await journal.finish(run)
+        await publish(run: run, context: context)
+        return run
+    }
+
+    private func redo(_ entry: TidyEntry, id: String, run: String, _ context: TidyContext) async throws
+        -> (TidyEntry, TidyJournal.Identity?, TidyJournal.Admin?)
+    {
+        guard let (saved, identity, admin) = await journal.restored(entry.id) else {
+            throw Failure("It isn’t back in its place any more.")
+        }
+        let url = URL(filePath: saved.original)
+        guard let spot = TidyJournal.Spot(url), spot.device == identity.device, spot.inode == identity.inode,
+            spot.parentDevice == identity.parentDevice, spot.parentInode == identity.parentInode
+        else { throw Failure("It changed after it was put back.") }
+        guard context.liveness.summary.complete else {
+            throw Failure("MUTX couldn’t check every process, so it changed nothing.")
+        }
+        if let reason = context.blocker(for: url) { throw Failure(reason) }
+        var common: URL?
+        var adminSpot: TidyJournal.Spot?
+        var adminURL: URL?
+        if let admin {
+            let repository = URL(filePath: admin.common, directoryHint: .isDirectory)
+            try await Self.requireOnlyRegenerableIgnoredFiles(Git(at: url))
+            guard let folder = Self.admin(of: url, common: repository), let spot = TidyJournal.Spot(folder)
+            else {
+                throw Failure("Its Git link changed after it was put back.")
+            }
+            (common, adminURL, adminSpot) = (repository, folder, spot)
+        }
+        let intent = TidyJournal.Intent(
+            id: id, run: run, finding: saved.original, rule: saved.rule, bytes: saved.bytes, unattended: false,
+            target: spot, admin: adminSpot, common: common?.path, restore: saved.restore)
+        do { try await journal.intend(intent) } catch { throw JournalFailure() }
+        do {
+            let (target, moved) = try moveToTrash(url, spot)
+            var record: TidyJournal.Admin?
+            if let common, let adminURL, let adminSpot {
+                record = try await trashAdmin(adminURL, spot: adminSpot, common: common)
+            }
+            return (
+                TidyEntry(
+                    id: id, run: run, rule: saved.rule, original: saved.original, trashed: target?.path,
+                    bytes: saved.bytes, date: Date(), state: .trashed, restore: saved.restore),
+                moved, record
+            )
+        } catch { throw Attempted(underlying: error) }
+    }
+}
+
+/// A linked worktree's Git state: HEAD, its branch and a hash of `git status`. Captured when a removal is planned,
+/// carried as the last argument of the finding's action, and compared again under the repository's lock right
+/// before acting, so a commit, checkout, edit or new file in between refuses the removal.
+package enum WorktreeState {
+    static let prefix = "state:"
+
+    /// Throws when Git can't describe the worktree completely.
+    package static func capture(_ worktree: URL) async throws -> String {
+        var git = Git(at: worktree)
+        git.settings = ["--git-dir=.git"]
+        let head = try await git.run(["rev-parse", "--verify", "HEAD"], timeout: 30)
+        let branch = try await git.run(["symbolic-ref", "-q", "HEAD"], accepting: [0, 1], timeout: 30)
+        let status = try await git.run(
+            ["status", "--porcelain=v2", "-z", "--untracked-files=normal", "--ignore-submodules=none"],
+            limit: 64 << 20, timeout: 120)
+        guard !status.truncated else { throw Failure("MUTX couldn’t read the worktree’s status.") }
+        var hasher = SHA256()
+        for part in [head.out, branch.out, status.out] {
+            hasher.update(data: part)
+            hasher.update(data: Data([0]))
+        }
+        return prefix + hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The state a removal was planned with, if the finding carries one.
+    static func planned(_ finding: TidyFinding) -> String? {
+        guard finding.action.kind == .removeWorktree, let last = finding.action.arguments.last,
+            last.hasPrefix(prefix)
+        else { return nil }
+        return last
+    }
+
+    /// `finding` as its rule produced it, without the planned state.
+    static func stripped(_ finding: TidyFinding) -> TidyFinding {
+        guard planned(finding) != nil else { return finding }
+        return finding.with(arguments: Array(finding.action.arguments.dropLast()))
+    }
+
+    /// `finding` with its worktree's current state attached. Unchanged when it already has one or Git fails, in
+    /// which case acting refuses it.
+    static func attached(_ finding: TidyFinding) async -> TidyFinding {
+        guard finding.action.kind == .removeWorktree, planned(finding) == nil, let url = finding.url,
+            let state = try? await capture(url)
+        else { return finding }
+        return finding.with(arguments: finding.action.arguments + [state])
+    }
+}
+
+extension TidyFinding {
+    fileprivate func with(arguments: [String]) -> TidyFinding {
+        TidyFinding(
+            rule: rule, path: path, title: title, detail: detail, bytes: bytes, lastActivity: lastActivity,
+            owner: owner, action: TidyAction(action.kind, arguments), fingerprint: fingerprint)
+    }
+}
+
+/// An exclusive lock per repository, held while its worktree's state is compared and the worktree moved.
+final class RepositoryLock: Sendable {
+    private let fd: Int32
+
+    init(_ common: URL, in directory: URL) throws {
+        let folder = directory.appending(path: "locks")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let name = SHA256.hash(data: Data(StorageLocation.physical(common).path.utf8)).prefix(8)
+            .map { String(format: "%02x", $0) }.joined()
+        let fd = open(
+            folder.appending(path: name + ".lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else {
+                close(fd)
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        self.fd = fd
+    }
+
+    deinit {
+        flock(fd, LOCK_UN)
+        close(fd)
+    }
 }
 
 /// An exclusive, cross-process lock on `tidy.lock`, so the LaunchAgent, CLI and app never act at the same time.
@@ -564,8 +877,9 @@ extension TidyExecutor {
             for finding in pending.findings {
                 let automatic =
                     context.policy.automatic
-                    && rules.first { $0.id == finding.rule }.map { context.policy.mode(for: $0) == .automatic }
-                        == true
+                    && rules.first { $0.id == finding.rule }.map {
+                        context.policy.unattendedMode(for: $0) == .automatic
+                    } == true
                 if automatic {
                     totals.automaticBytes &+= finding.bytes
                 } else {

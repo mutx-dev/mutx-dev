@@ -53,6 +53,13 @@ struct StatusPanel: View {
                 }.buttonStyle(.plain).help("Settings")
             }
             space.card()
+            if let banner = tidy.banner {
+                HStack {
+                    Label(banner.text, systemImage: "trash").lineLimit(1)
+                    Spacer()
+                    Button("Undo") { tidy.undoBanner() }
+                }
+            }
             VStack(spacing: 0) {
                 row(
                     "Ready to tidy",
@@ -121,7 +128,7 @@ struct StatusPanel: View {
             }
             HStack(spacing: 8) {
                 Button {
-                    Task { await tidy.tidyNow() }
+                    Task { await tidy.tidyNow(report: false) }
                 } label: {
                     Text(overview.automatic > 0 ? "Tidy \(Readout.size(overview.automatic))" : "Tidy Now")
                 }
