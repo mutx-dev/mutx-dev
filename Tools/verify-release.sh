@@ -10,7 +10,14 @@ zip="$dest/$name.zip"
 work=$(mktemp -d)
 mounted=false
 cleanup() {
-  if $mounted; then hdiutil detach "$work/volume" -quiet || return 1; fi
+  if $mounted; then
+    # Gatekeeper can hold the mounted app open briefly after assessment.
+    for delay in 1 1 2 3; do
+      if hdiutil detach "$work/volume" -quiet; then mounted=false; break; fi
+      sleep "$delay"
+    done
+    if $mounted; then hdiutil detach "$work/volume" || return 1; fi
+  fi
   rm -r "$work"
 }
 trap cleanup EXIT
@@ -48,4 +55,6 @@ mounted=true
 [[ $(readlink "$work/volume/Applications") == /Applications ]]
 verify_app "$work/volume/MUTX.app"
 diff -qr "$work/unpacked/MUTX.app" "$work/volume/MUTX.app"
+trap - EXIT
+cleanup
 echo "Verified both $name packages."
