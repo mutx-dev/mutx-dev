@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 extension TidyEngine {
@@ -10,7 +11,27 @@ extension TidyEngine {
 }
 
 private func territory(_ context: TidyContext) -> [URL] {
-    WorktreeCensus.harnessRoots(home: context.home).map(\.0)
+    WorktreeCensus.harnessRoots(home: context.home).map(\.0) + localClaudeWorktrees(context.projectFolders)
+}
+
+/// `.claude/worktrees` folders of checkouts in the project folders, as deep as the census looks (three levels).
+/// Directory listings only; a checkout's insides aren't searched.
+func localClaudeWorktrees(_ folders: [URL]) -> [URL] {
+    var found = [URL]()
+    func visit(_ url: URL, _ level: Int) {
+        let entries = Toolchain.list(url) { name, type in type == DT_DIR || name == ".git" }
+        if entries.contains(where: { $0.name == ".git" }) {
+            let local = url.appending(path: ".claude/worktrees", directoryHint: .isDirectory)
+            if Toolchain.isDirectory(local) { found.append(local) }
+            return
+        }
+        guard level < 3 else { return }
+        for entry in entries where entry.isDirectory && !entry.name.hasPrefix(".") {
+            visit(entry.url, level + 1)
+        }
+    }
+    for folder in folders { visit(StorageLocation.physical(folder.resolvingSymlinksInPath()), 0) }
+    return found
 }
 
 /// "5 hours" or "3 days".
@@ -26,7 +47,9 @@ private func title(_ record: WorktreeRecord) -> String {
 
 /// Everything that keeps `record`, strongest first: a process or protection, what the checkout itself holds (see
 /// `WorktreeRecord.holds`), then where it lives and whether MUTX could measure it.
-func worktreeHolds(_ record: WorktreeRecord, _ context: TidyContext) -> [WorktreeRecord.Hold] {
+func worktreeHolds(
+    _ record: WorktreeRecord, _ context: TidyContext, shared: URL = WorktreeCensus.sharedTemporary
+) -> [WorktreeRecord.Hold] {
     var holds = [WorktreeRecord.Hold]()
     if let holder = context.liveness.holder(of: record.path) {
         holds.append(
@@ -37,6 +60,18 @@ func worktreeHolds(_ record: WorktreeRecord, _ context: TidyContext) -> [Worktre
         holds.append(.init(.protected, blocker == "It’s protected." ? "Protected" : String(blocker.dropLast())))
     }
     holds += record.holds
+    if let place = volatileLocation(record.path, context, shared: shared) {
+        if record.dirty {
+            holds.append(.init(.volatile, "In \(place): uncommitted work is lost when macOS clears it"))
+        } else if record.unpushed > 0 && !record.landed
+            && volatileLocation(record.commonDir, context, shared: shared) != nil
+        {
+            holds.append(
+                .init(
+                    .volatile, "In \(place) with its repository: unpushed commits are lost when macOS clears it"
+                ))
+        }
+    }
     if WorktreeCensus.synced(record.path, home: context.home)
         || WorktreeCensus.synced(record.commonDir, home: context.home)
     {
@@ -46,6 +81,17 @@ func worktreeHolds(_ record: WorktreeRecord, _ context: TidyContext) -> [Worktre
         holds.append(.init(.unmeasured, "Couldn’t measure all of it"))
     }
     return holds
+}
+
+/// The temporary folder `url` is in, named for people, or nil. macOS empties `/private/tmp` and `$TMPDIR` at startup,
+/// and deletes files in `/private/tmp` that nobody read or changed for three days (see docs/tidy.md, Coverage).
+func volatileLocation(_ url: URL, _ context: TidyContext, shared: URL) -> String? {
+    let path = StorageLocation.physical(url).path
+    if CoverageReport.contains(StorageLocation.physical(shared).path, path) { return "/private/tmp" }
+    if CoverageReport.contains(StorageLocation.physical(context.temporary).path, path) {
+        return "the temporary folder ($TMPDIR)"
+    }
+    return nil
 }
 
 /// Which default branch landing was checked against, and how old the remote-tracking copy is. MUTX never fetches.
@@ -159,7 +205,7 @@ struct AgentWorktreeRule: TidyRule {
     /// Why `record` doesn't qualify, or nil when it does.
     func refusal(_ record: WorktreeRecord, _ context: TidyContext) -> String? {
         if record.harness == .human { return "A person made this worktree." }
-        if let hold = worktreeHolds(record, context).first { return hold.text + "." }
+        if let hold = worktreeHolds(record, context, shared: shared).first { return hold.text + "." }
         let quiet = context.now.timeIntervalSince(record.lastActivity ?? context.now)
         if quiet < TimeInterval(context.hours(for: self)) * 3600 { return "Used \(idle(quiet)) ago." }
         switch kind {
@@ -264,7 +310,7 @@ struct WorktreeReportRule: TidyRule {
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
         try await WorktreeCensus.survey(context, shared: shared).records.compactMap { record in
             guard record.harness != .human, let fingerprint = record.fingerprint else { return nil }
-            let holds = worktreeHolds(record, context)
+            let holds = worktreeHolds(record, context, shared: shared)
             guard !holds.isEmpty else { return nil }
             var kinds = [String]()
             for hold in holds where !kinds.contains(hold.kind.rawValue) { kinds.append(hold.kind.rawValue) }

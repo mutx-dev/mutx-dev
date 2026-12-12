@@ -43,8 +43,8 @@ extension AgentRule {
     static let temporaryToolFolders = AgentRule(
         id: "temporary-tool-folders", title: "Tool scratch in temporary storage",
         summary:
-            "Scratch folders and files that Foundation, Python, mktemp, Playwright, Puppeteer, uv, Swift and "
-            + "xcrun create directly in the user’s temporary folder.",
+            "Scratch folders and files that Foundation, Python, mktemp, Playwright, Puppeteer, uv, Swift, "
+            + "xcrun, Instruments and tsx create directly in the user’s temporary folder.",
         group: .temporary, safety: .regenerable, hours: 24, refusesCheckouts: true, roots: { [$0.temporary] },
         scan: { context in children(of: context.temporary) { toolOwner($0) != nil } },
         evidence: { url, context in
@@ -64,6 +64,8 @@ extension AgentRule {
         ("uv-?*", "uv"),
         ("swift-?*", "Swift"),
         ("xcrun_db*", "xcrun"),
+        ("instruments*.ktrace", "Instruments"),
+        ("tsx-[0-9]*", "tsx"),
     ]
 
     static func toolOwner(_ name: String) -> String? {

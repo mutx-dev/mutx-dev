@@ -75,6 +75,8 @@ package struct WorktreeRecord: Sendable, Identifiable, Hashable {
             case hidden = "hidden-changes", precious = "precious-ignored", detached, unpushed, submodule
             case nested = "nested-repository", t3Active = "t3-active", t3Managed = "t3-managed"
             case t3Unknown = "t3-unknown"
+            /// In a temporary folder macOS clears, with work found nowhere else. Flagged only.
+            case volatile
         }
         package let kind: Kind
         package let text: String

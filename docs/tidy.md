@@ -65,7 +65,7 @@ A finding qualifies only if all of these hold:
 - **Menu bar:** free space, reclaimed today, the next run and the last run's result.
 - **Schedule:** a LaunchAgent (`SMAppService.agent`) runs `MUTX --tidy --trigger scheduled` hourly, even when the app is closed. It has no UI and makes no network calls.
 - **CLI** (bundle executable, symlinked as `mutx` by the user):
-  - `--status`, `--plan`, `--apply <plan-id>`, `--tidy`, `--undo <run-id>`, `--protect <path>`, `--explain <path>`
+  - `--status`, `--plan`, `--apply <plan-id>`, `--tidy`, `--undo <run-id>`, `--protect <path>`, `--explain <path>`, `--coverage`
   - `--json` everywhere
   - Exit codes: 0 done, 2 refused or partial, 3 nothing to do, 1 error
 - **MCP** (`MUTX --mcp`, stdio):
@@ -76,15 +76,29 @@ A finding qualifies only if all of these hold:
 
 ## Coverage
 
-The Coverage view measures home (one file system, physical blocks, hard links once), `$TMPDIR` and `/private/tmp`. It attributes each large area to the rules whose territory contains it, and counts bytes inside a rule's territory or a storage location as explained. The report gives:
+The Coverage view measures home (one file system, physical blocks, hard links once), `$TMPDIR` and `/private/tmp`. It attributes each large area to the rules whose territory contains it, and counts bytes inside a rule's territory or a storage location as explained. Bytes inside a Git checkout (a folder with a `.git` folder or file) or a bare repository (`HEAD`, `objects` and `refs`) that no rule explains count as **known project work**: MUTX understands them as a person's work but has no rule to act on them. Dependency and build folders inside checkouts stay with their rules. A walk root is never a checkout itself, so a dotfiles repository in home doesn't claim all of home. The report gives:
 
-- the explained percentage of the measured bytes
-- the largest areas, explained or not, and separately the areas with the most unexplained bytes
+- the percentage explained by rules and, apart from it, the percentage that is known project work
+- the largest areas, explained or not, and separately the areas with the most bytes neither accounts for
 - every unreadable folder, cut to area depth, so the percentage never overstates what MUTX knows
 
 Without Full Disk Access the walk never opens folders whose reading would show a privacy prompt: Desktop, Documents, Downloads, iCloud Drive (`Library/Mobile Documents`), `Library/CloudStorage`, other apps' containers, Contacts, Calendars, Reminders and any `.photoslibrary`. They're listed as unreadable instead. Mail, Messages, Safari and similar folders fail without a prompt and are listed the same way.
 
 Some folders macOS denies to every app, such as `$TMPDIR/TemporaryItems`. Granting access can't change them. Storage lists them as not measured (protected by macOS) without marking the whole location incomplete, and Coverage lists them under unreadable and in `systemProtected`.
+
+`mutx --coverage [--json]` prints the same report. It reads metadata only.
+
+Rules that explain without acting (`.report` findings) list what they keep with its size: `local-models` (LM Studio, Ollama, Hugging Face, PyTorch, Whisper), `vm-disks` (Claude's VM bundle, OrbStack, Colima, Lima, Tart), `installed-toolchains` (rustup toolchains other than the default, uv, pipx, pnpm, Go modules, editor extensions, agent runtimes) and `agent-app-data` (agent histories and app profiles). Each names the vendor's own way to shrink it. Reports never count toward pending bytes. `app-caches` (browser-engine and compiler caches of agent and editor apps, a week idle with the app closed), `download-caches` (pip, Bun, Deno, Yarn, CocoaPods, Cargo, Gradle and app update downloads, a month idle) and `agent-app-logs` (the Codex and Claude apps' logs) act.
+
+### Temporary folders on macOS
+
+Verified on macOS 27.2.1 (26B131) on 2026-12-12:
+
+- **Daily, `/private/tmp`:** `/System/Library/LaunchDaemons/com.apple.tmp_cleaner.plist` runs `/usr/libexec/tmp_cleaner` every day in the midnight hour (`StartCalendarInterval` `Hour 0`). The script deletes, on the local volume, every regular file under `/tmp` whose access, modification and change times are all more than three days old, then every empty folder older than three days. Only X11 lock files and quota files are exempt. A checkout there loses single files nobody opened for three days, even while it's in use. `launchctl print system/com.apple.tmp_cleaner` showed three runs in three days of uptime. `/etc/periodic`, where `110.clean-tmps` used to do this, no longer exists.
+- **Daily, `$TMPDIR`:** `/System/Library/LaunchDaemons/com.apple.bsd.dirhelper.plist` runs `/usr/libexec/dirhelper` at 03:35 with `CLEAN_FILES_OLDER_THAN_DAYS=3`. The binary's strings name `/var/folders/`, `/tmp/` and "Cleaning %s older than %ld days". `man dirhelper` describes only folder creation, so the exact selection is inferred, not documented.
+- **At startup:** dirhelper also has a `-machineBoot` mode ("Cleanup At Startup"). After a restart at 15:56, nothing in `/private/tmp` or `$TMPDIR` was created before 15:59, while `$TMPDIR/../C` (compiler and app caches) kept entries from 2025. Both temporary folders are emptied on restart; `C` survives.
+
+So the worktree report adds the keep reason `volatile` to kept worktrees in `/private/tmp` or `$TMPDIR` with uncommitted or untracked files, or with unpushed commits when their repository is there too, for example "In /private/tmp: uncommitted work is lost when macOS clears it". It only flags them; MUTX never moves work out of a temporary folder.
 
 Storage shows the largest name families in temporary folders, such as `pytest-of-*`, `node-compile-cache`, `archon-*` mktemp workspaces and `claude-<uid>`. **Explain** names the rules whose territory holds a family, closest first, and what the latest survey found there.
 

@@ -697,4 +697,39 @@ struct WorktreeRulesTests {
             try await fixture.findings(fixture.report, managed).first?.detail
                 == "Kept: T3’s own cleanup manages it. Created by T3 Code.")
     }
+
+    @Test func dirtyWorktreesInTemporaryFoldersAreFlaggedVolatile() async throws {
+        let fixture = try await Fixture()
+        let scratch = try await fixture.worktree("T/agent/app", branch: "scratch")
+        try fixture.write("draft\n", to: "draft", in: scratch)
+        let shared = try await fixture.worktree("tmp/agent/app", branch: "shared")
+        try fixture.write("draft\n", to: "draft", in: shared)
+        let clean = try await fixture.worktree("tmp/clean/app", branch: "clean")
+        let harness = try await fixture.worktree("home/.codex/worktrees/four/app", branch: "codex/four")
+        try fixture.write("draft\n", to: "draft", in: harness)
+
+        let report = try await fixture.findings(fixture.report, fixture.context())
+        let found = Dictionary(
+            uniqueKeysWithValues: report.compactMap { finding in finding.path.map { ($0, finding) } })
+        #expect(found[scratch.path]?.action.arguments == ["dirty", "volatile"])
+        #expect(
+            found[scratch.path]?.detail.contains(
+                "In the temporary folder ($TMPDIR): uncommitted work is lost when macOS clears it") == true)
+        #expect(
+            found[shared.path]?.detail.contains(
+                "In /private/tmp: uncommitted work is lost when macOS clears it")
+                == true)
+        #expect(found[harness.path]?.action.arguments == ["dirty"])
+        #expect(found[clean.path] == nil)
+    }
+
+    @Test func claudeWorktreesInsideCheckoutsAreWorktreeTerritory() async throws {
+        let fixture = try await Fixture()
+        let local = fixture.main.appending(path: ".claude/worktrees", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: local, withIntermediateDirectories: true)
+        let territory = fixture.report.territory(in: fixture.context()).map {
+            StorageLocation.physical($0).path
+        }
+        #expect(territory.contains(StorageLocation.physical(local).path))
+    }
 }

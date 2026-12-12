@@ -203,7 +203,8 @@ struct Tidier: Sendable {
         return listing(survey, policy: context.policy, empty: "No worktree findings.")
     }
 
-    /// Measures home and temporary storage and lists areas by unexplained bytes. Changes nothing on disk.
+    /// Measures home and temporary storage: what rules explain, what is known project work, and the largest areas
+    /// neither accounts for. Changes nothing on disk.
     func coverage() async -> HeadlessReport {
         let context = await environment.context()
         let report: CoverageReport
@@ -212,38 +213,36 @@ struct Tidier: Sendable {
         } catch {
             return .failure("Couldn’t measure coverage. \(error.localizedDescription)")
         }
-        let areas = report.areas.sorted {
-            ($0.bytes - $0.explained, $1.path) > ($1.bytes - $1.explained, $0.path)
+        let describe = { (area: CoverageReport.Area) -> [String: Any] in
+            [
+                "path": area.path, "bytes": area.bytes, "explained": area.explained, "project": area.project,
+                "unexplained": area.unexplained, "rules": area.rules,
+            ]
         }
         let object: [String: Any] = [
             "date": Self.stamp(report.date), "used": report.used, "free": report.free,
             "measured": report.measured, "explained": report.explained, "ratio": report.ratio,
+            "project": report.project, "projectRatio": report.projectRatio,
             "fullDiskAccess": report.fullDiskAccess, "complete": report.complete,
-            "areas": areas.map { area -> [String: Any] in
-                [
-                    "path": area.path, "bytes": area.bytes, "explained": area.explained,
-                    "unexplained": area.bytes - area.explained, "rules": area.rules,
-                ]
-            },
+            "areas": report.areas.map(describe), "unexplained": report.unexplained.map(describe),
             "unreadable": report.unreadable, "unreadableOmitted": report.unreadableOmitted,
+            "systemProtected": report.systemProtected,
         ]
+        let percent = { (ratio: Double) in "\(Int((ratio * 1000).rounded()) / 10)%" }
         var lines = [
-            "Explained\t\(Int((report.ratio * 1000).rounded()) / 10)% · \(Self.size(report.explained)) of "
-                + "\(Self.size(report.measured)) measured",
-            "Volume\t\(Self.size(report.used)) used · \(Self.size(report.free)) free",
+            "Explained by rules\t\(percent(report.ratio)) · \(Self.size(report.explained))",
+            "Known project work\t\(percent(report.projectRatio)) · \(Self.size(report.project))",
+            "Measured\t\(Self.size(report.measured)) · volume \(Self.size(report.used)) used, "
+                + "\(Self.size(report.free)) free",
         ]
         if !report.fullDiskAccess { lines.append("Without Full Disk Access some folders were skipped.") }
         if !report.complete { lines.append("Some folders were too deep to measure.") }
-        lines += areas.map { area in
-            [
-                Self.size(area.bytes - area.explained) + " unexplained", Self.size(area.bytes), area.path,
-                area.rules.joined(separator: ","),
-            ].joined(separator: "\t")
-        }
+        lines.append("Largest unexplained areas")
+        lines += report.unexplained.map { "  \(Self.size($0.unexplained))\t\($0.path)" }
         if !report.unreadable.isEmpty {
             lines.append("Unreadable")
-            lines += report.unreadable
-            if report.unreadableOmitted > 0 { lines.append("and \(report.unreadableOmitted) more") }
+            lines += report.unreadable.map { "  " + $0 }
+            if report.unreadableOmitted > 0 { lines.append("  and \(report.unreadableOmitted) more") }
         }
         return HeadlessReport(code: HeadlessReport.done, object: object, text: lines.joined(separator: "\n"))
     }
@@ -491,7 +490,9 @@ struct Tidier: Sendable {
         var status = TidyStatusFile(
             updated: survey.date, automatic: 0, review: 0, findings: 0, census: survey.liveness.complete)
         let rules = environment.rules()
-        for finding in survey.findings where !acted.contains(finding.path ?? "") {
+        // Report findings only explain held space; nothing would act on them.
+        for finding in survey.findings
+        where finding.action.kind != .report && !acted.contains(finding.path ?? "") {
             guard let rule = rules.first(where: { $0.id == finding.rule }) else { continue }
             status.findings += 1
             if policy.mode(for: rule) == .automatic {

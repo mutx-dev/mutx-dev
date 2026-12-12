@@ -1,0 +1,470 @@
+import Darwin
+import Foundation
+
+extension TidyEngine {
+    /// Rules for places agents and dev tools fill that no other rule owns: caches they rebuild or fetch again, and
+    /// models, virtual machines, toolchains and app data that MUTX explains but keeps.
+    static var areaRules: [any TidyRule] {
+        [
+            IdleCacheRule.appCaches, IdleCacheRule.downloadCaches, AgentRule.agentAppLogs,
+            AreaReportRule.localModels,
+            AreaReportRule.virtualMachines, AreaReportRule.toolchains, AreaReportRule.agentData,
+        ]
+    }
+}
+
+/// A folder in home that a known tool owns.
+struct KnownArea: Sendable {
+    /// Relative to home.
+    let path: String
+    let owner: String
+    /// One sentence for findings: why it's kept, or how the tool itself reclaims it.
+    let note: String
+    /// Report each entry this many levels below `path`, such as one finding per model. 0 reports the folder.
+    var depth = 0
+    /// False when other rules already list what's inside, so the area only counts toward coverage.
+    var report = true
+    /// Entries at `depth` to leave out, such as the toolchain in use.
+    var skip: (@Sendable (URL) -> Bool)?
+
+    func url(_ home: URL) -> URL { home.appending(path: path, directoryHint: .isDirectory) }
+}
+
+/// Explained but kept: each present area with its size, so held space is never a mystery. Never acts.
+struct AreaReportRule: TidyRule {
+    let id: String
+    let title: String
+    let summary: String
+    let group: TidyGroup
+    let safety: TidySafety
+    let defaultHours = 0
+    let areas: [KnownArea]
+    /// Smaller entries aren't worth a line.
+    static let minimum: Int64 = 1 << 20
+
+    func territory(in context: TidyContext) -> [URL] { areas.map { $0.url(context.home) } }
+
+    func findings(in context: TidyContext) async throws -> [TidyFinding] {
+        var findings = [TidyFinding]()
+        for area in areas where area.report {
+            for url in entries(area.url(context.home), depth: area.depth) where area.skip?(url) != true {
+                try Task.checkCancellation()
+                let stats = TreeStats.measure(url, deadline: Date().addingTimeInterval(20))
+                guard stats.bytes >= Self.minimum, let fingerprint = try? Fingerprint.of(url) else { continue }
+                let relative = url.path.dropFirst(area.url(context.home).path.count + 1)
+                findings.append(
+                    TidyFinding(
+                        rule: id, path: url.path,
+                        title: relative.isEmpty
+                            ? "\(area.owner): ~/\(area.path)" : "\(area.owner): \(relative)",
+                        detail: area.note + (stats.complete ? "" : " MUTX couldn’t measure all of it."),
+                        bytes: stats.bytes, lastActivity: stats.newest, owner: area.owner, action: .report,
+                        fingerprint: fingerprint))
+            }
+        }
+        return findings
+    }
+
+    func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
+        throw Failure("MUTX only reports this; it never acts on it.")
+    }
+
+    /// Entries `depth` levels below `url`, without following links. Hidden names are left out below the area.
+    func entries(_ url: URL, depth: Int) -> [URL] {
+        guard depth > 0 else {
+            guard let info = Toolchain.info(url), info.st_mode & S_IFMT != S_IFLNK else { return [] }
+            return [url]
+        }
+        return Toolchain.list(url).filter { !$0.name.hasPrefix(".") && !$0.isLink }.flatMap {
+            $0.isDirectory ? entries($0.url, depth: depth - 1) : depth == 1 ? [$0.url] : []
+        }
+    }
+}
+
+extension AreaReportRule {
+    static let localModels = AreaReportRule(
+        id: "local-models", title: "Local AI models",
+        summary:
+            "Models that LM Studio, Ollama, Hugging Face, PyTorch and Whisper downloaded. Listed for their size.",
+        group: .caches, safety: .irreplaceable,
+        areas: [
+            KnownArea(
+                path: ".lmstudio/models", owner: "LM Studio",
+                note:
+                    "A model someone chose to download. Remove it in LM Studio’s My Models if it’s no longer used.",
+                depth: 2),
+            KnownArea(
+                path: ".ollama/models", owner: "Ollama",
+                note: "Ollama’s models share layers. Remove one with ollama rm <model>."),
+            KnownArea(
+                path: ".cache/huggingface", owner: "Hugging Face",
+                note:
+                    "Downloaded models and datasets. Review them with hf cache scan and remove them with hf cache delete.",
+                depth: 2),
+            KnownArea(
+                path: ".cache/torch", owner: "PyTorch",
+                note: "Model weights from torch.hub, downloaded again on use."),
+            KnownArea(
+                path: ".cache/whisper", owner: "Whisper",
+                note: "Whisper’s speech models, downloaded again on use."),
+        ])
+
+    static let virtualMachines = AreaReportRule(
+        id: "vm-disks", title: "Virtual machine disks",
+        summary: "Disk images of agent sandboxes and container VMs, with each vendor’s own way to shrink them.",
+        group: .system, safety: .irreplaceable,
+        areas: [
+            KnownArea(
+                path: "Library/Application Support/Claude/vm_bundles", owner: "Claude",
+                note: "The Linux VM Claude runs agent tasks in. It may hold session data; Claude manages it.",
+                depth: 1),
+            KnownArea(
+                path: ".orbstack", owner: "OrbStack",
+                note: "OrbStack’s machines and containers. Shrink it with docker system prune or orb delete."),
+            KnownArea(
+                path: ".colima", owner: "Colima",
+                note: "Colima’s VM disks. Reclaim space inside with colima prune or docker system prune."),
+            KnownArea(
+                path: ".lima", owner: "Lima",
+                note:
+                    "Lima’s VM disks. Remove a stopped VM with limactl delete and old images with limactl prune."
+            ),
+            KnownArea(path: ".tart", owner: "Tart", note: "Tart’s VM images. Remove old ones with tart prune."),
+        ])
+
+    static let toolchains = AreaReportRule(
+        id: "installed-toolchains", title: "Installed toolchains",
+        summary: "Language runtimes, CLI tools, editor extensions and agent runtimes. Listed for their size.",
+        group: .caches, safety: .recoverable,
+        areas: [
+            KnownArea(
+                path: ".rustup/toolchains", owner: "rustup",
+                note:
+                    "A Rust toolchain other than the default. Remove it with rustup toolchain uninstall <name>.",
+                depth: 1, skip: { $0.lastPathComponent == rustDefault($0) }),
+            KnownArea(path: ".rustup", owner: "rustup", note: "", report: false),
+            KnownArea(
+                path: ".local/share/uv", owner: "uv",
+                note: "Python versions and tools uv installed. See uv python list and uv tool list.", depth: 1),
+            KnownArea(
+                path: ".local/pipx", owner: "pipx",
+                note: "Tools pipx installed. Remove one with pipx uninstall <name>."),
+            KnownArea(
+                path: ".vscode/extensions", owner: "VS Code",
+                note: "Editor extensions. VS Code removes old versions itself after an update."),
+            KnownArea(
+                path: ".cursor/extensions", owner: "Cursor",
+                note: "Editor extensions. Cursor removes old versions itself after an update."),
+            KnownArea(
+                path: ".local/share/claude", owner: "Claude Code",
+                note: "Claude Code’s installed versions. Claude Code keeps and removes them itself."),
+            KnownArea(
+                path: ".cache/codex-runtimes", owner: "Codex", note: "Runtimes Codex downloaded for its tools."),
+            KnownArea(
+                path: ".codex/packages", owner: "Codex",
+                note: "Codex’s app server and releases. Old releases are listed under Old Codex releases.",
+                depth: 1),
+            KnownArea(path: ".t3/tools", owner: "T3 Code", note: "Tools T3 Code installed for its agents."),
+            KnownArea(path: ".t3/runtime", owner: "T3 Code", note: "T3 Code’s runtime."),
+            KnownArea(
+                path: ".lmstudio/extensions", owner: "LM Studio",
+                note: "LM Studio’s inference engines. Manage them in LM Studio’s runtime settings."),
+            KnownArea(path: ".gemini/antigravity", owner: "Antigravity", note: "Antigravity’s agent runtime."),
+            KnownArea(
+                path: ".gemini/antigravity-ide", owner: "Antigravity", note: "Antigravity’s editor runtime."),
+            KnownArea(path: ".mintlify", owner: "Mintlify", note: "The Mintlify CLI’s local preview runtime."),
+            KnownArea(
+                path: "go/pkg/mod", owner: "Go",
+                note: "Go’s module cache. go clean -modcache empties it; builds download modules again."),
+            KnownArea(
+                path: ".local/store", owner: "pnpm",
+                note: "pnpm’s content store. pnpm store prune removes packages no project uses."),
+            KnownArea(path: ".local/share/pnpm", owner: "pnpm", note: "pnpm and its global packages."),
+            KnownArea(path: ".local/bin", owner: "Local tools", note: "Programs installed for this user."),
+            KnownArea(
+                path: "Library/pnpm", owner: "pnpm",
+                note:
+                    "pnpm’s global packages and content store. pnpm store prune removes packages no project uses."
+            ),
+            KnownArea(path: ".bun", owner: "Bun", note: "Bun and its global packages."),
+            KnownArea(
+                path: ".nvm", owner: "nvm", note: "Node versions. Remove one with nvm uninstall <version>.",
+                depth: 2),
+            KnownArea(path: ".volta", owner: "Volta", note: "Node versions and tools Volta installed."),
+            KnownArea(
+                path: ".pyenv", owner: "pyenv",
+                note: "Python versions. Remove one with pyenv uninstall <version>."),
+            KnownArea(path: ".cargo", owner: "Cargo", note: "", report: false),
+            KnownArea(path: ".sdkman", owner: "SDKMAN!", note: "JDKs and JVM tools SDKMAN! installed."),
+            KnownArea(path: "Library/Java", owner: "Java", note: "JDKs installed for this user.", depth: 2),
+            KnownArea(path: "Library/Python", owner: "pip", note: "Packages pip installed with --user."),
+            KnownArea(
+                path: ".gradle", owner: "Gradle", note: "Gradle’s caches and wrappers, downloaded again on use."
+            ),
+            KnownArea(
+                path: ".m2/repository", owner: "Maven",
+                note: "Maven’s local repository, downloaded again on use."),
+        ])
+
+    /// The `default_toolchain` named in rustup's settings beside `toolchain`'s parent, or nil.
+    static func rustDefault(_ toolchain: URL) -> String? {
+        let settings = toolchain.deletingLastPathComponent().deletingLastPathComponent().appending(
+            path: "settings.toml")
+        guard let info = Toolchain.info(settings), info.st_mode & S_IFMT == S_IFREG, info.st_size < 65_536,
+            let text = try? String(contentsOf: settings, encoding: .utf8)
+        else { return nil }
+        return text.split(separator: "\n").lazy.compactMap { line in
+            line.wholeMatch(of: /\s*default_toolchain\s*=\s*"([^"]+)"\s*/).map { String($0.1) }
+        }.first
+    }
+
+    static let agentData = AreaReportRule(
+        id: "agent-app-data", title: "Agent app data",
+        summary:
+            "History, state and plugin data of coding agents and their apps. Listed for their size; the apps manage them.",
+        group: .agents, safety: .irreplaceable,
+        areas: [
+            KnownArea(path: ".codex", owner: "Codex", note: "", report: false),
+            KnownArea(path: ".claude", owner: "Claude Code", note: "", report: false),
+            KnownArea(
+                path: ".codex/.tmp", owner: "Codex",
+                note: "Plugin marketplaces Codex keeps. Codex refreshes them itself.", depth: 1),
+            KnownArea(path: ".t3/userdata", owner: "T3 Code", note: "T3 Code’s threads, settings and logs."),
+            KnownArea(path: ".t3", owner: "T3 Code", note: "", report: false),
+            KnownArea(path: ".gemini", owner: "Gemini CLI", note: "", report: false),
+            KnownArea(
+                path: ".gemini/tmp", owner: "Gemini CLI", note: "Gemini CLI’s per-project chat checkpoints."),
+            KnownArea(path: ".cursor", owner: "Cursor", note: "", report: false),
+            KnownArea(path: ".windsurf", owner: "Windsurf", note: "Windsurf’s agent data."),
+            KnownArea(
+                path: ".codeium", owner: "Codeium", note: "Codeium’s and Windsurf’s language server and data."),
+            KnownArea(path: ".continue", owner: "Continue", note: "Continue’s sessions, index and settings."),
+            KnownArea(path: ".local/share/opencode", owner: "OpenCode", note: "OpenCode’s sessions and logs."),
+            KnownArea(path: ".cache/opencode", owner: "OpenCode", note: "OpenCode’s package cache."),
+            KnownArea(path: ".local/share/goose", owner: "Goose", note: "Goose’s sessions."),
+            KnownArea(path: ".config/goose", owner: "Goose", note: "Goose’s settings."),
+            KnownArea(path: ".copilot", owner: "Copilot CLI", note: "GitHub Copilot CLI’s sessions and logs."),
+            KnownArea(path: ".aider", owner: "Aider", note: "Aider’s caches."),
+            KnownArea(
+                path: "Library/Application Support/Claude", owner: "Claude",
+                note: "The Claude app’s state, including the Claude Code builds it runs.", report: false),
+            KnownArea(
+                path: "Library/Application Support/Claude/claude-code", owner: "Claude",
+                note: "Claude Code builds the Claude app runs. The app replaces them on update.", depth: 1),
+            KnownArea(
+                path: "Library/Application Support/Claude/claude-code-vm", owner: "Claude",
+                note: "Claude Code builds for the Claude app’s VM. The app replaces them on update.", depth: 1),
+            KnownArea(
+                path: "Library/Application Support/Codex", owner: "Codex",
+                note: "The Codex app’s browser profile and session artifacts."),
+            KnownArea(
+                path: "Library/Application Support/t3code-v2", owner: "T3 Code",
+                note: "The T3 Code app’s profile."),
+            KnownArea(
+                path: "Library/Application Support/Cursor", owner: "Cursor",
+                note: "Cursor’s profile and history."),
+            KnownArea(
+                path: "Library/Application Support/Windsurf", owner: "Windsurf",
+                note: "Windsurf’s profile and history."),
+            KnownArea(
+                path: "Library/Application Support/Code", owner: "VS Code",
+                note: "VS Code’s profile and history."),
+            KnownArea(
+                path: "Library/Application Support/Antigravity", owner: "Antigravity",
+                note: "Antigravity’s profile and history."),
+            KnownArea(
+                path: "Library/Application Support/Zed", owner: "Zed", note: "Zed’s profile and history."),
+        ])
+}
+
+/// A cache folder a tool owns whole, trashed when nothing used it for the rule's idle time and its app isn't running.
+struct CacheArea: Sendable {
+    /// Relative to home.
+    let path: String
+    let owner: String
+    /// Process names that use the cache while they run. Electron apps don't keep cache files open.
+    var apps: Set<String> = []
+    let detail: String
+}
+
+struct IdleCacheRule: TidyRule {
+    let id: String
+    let title: String
+    let summary: String
+    let group = TidyGroup.caches
+    let safety: TidySafety
+    let defaultHours: Int
+    let areas: [CacheArea]
+
+    func territory(in context: TidyContext) -> [URL] {
+        areas.map { context.home.appending(path: $0.path, directoryHint: .isDirectory) }
+    }
+
+    func findings(in context: TidyContext) async throws -> [TidyFinding] {
+        var findings = [TidyFinding]()
+        for area in areas {
+            try Task.checkCancellation()
+            let url = context.home.appending(path: area.path, directoryHint: .isDirectory)
+            guard Toolchain.isDirectory(url), let finding = try? evaluate(area, url, context) else { continue }
+            findings.append(finding)
+        }
+        return findings
+    }
+
+    func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
+        guard finding.rule == id, let url = finding.url,
+            let area = areas.first(where: { context.home.appending(path: $0.path).path == url.path })
+        else { throw Failure("This finding belongs to another rule.") }
+        try Toolchain.confirm(try evaluate(area, url, context), matches: finding)
+    }
+
+    func evaluate(_ area: CacheArea, _ url: URL, _ context: TidyContext) throws -> TidyFinding {
+        guard !context.liveness.running(area.apps) else { throw Failure("\(area.owner) is running.") }
+        let finding = try Toolchain.idleFolder(
+            url, rule: self, context: context, title: "\(area.owner): ~/\(area.path)", detail: area.detail,
+            owner: area.owner)
+        guard finding.bytes > 0 else { throw Failure("It’s empty.") }
+        return finding
+    }
+}
+
+extension IdleCacheRule {
+    /// Electron and Chromium cache folders inside an app's profile. Session data, cookies and storage stay.
+    static let chromiumCaches = [
+        "Cache", "Cache.noindex", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
+        "GraphiteDawnCache", "CachedData", "CachedExtensionVSIXs", "component_crx_cache",
+    ]
+
+    /// Agent and editor apps built on Electron, by profile folder and process name.
+    static let electronApps: [(folder: String, owner: String, apps: Set<String>)] = [
+        ("Codex", "Codex", ["Codex"]), ("Claude", "Claude", ["Claude"]), ("Cursor", "Cursor", ["Cursor"]),
+        ("Code", "VS Code", ["Code", "Electron"]), ("Windsurf", "Windsurf", ["Windsurf"]),
+        ("t3code-v2", "T3 Code", ["T3 Code", "T3 Code (Beta)"]),
+        ("Antigravity", "Antigravity", ["Antigravity"]),
+    ]
+
+    static let appCaches = IdleCacheRule(
+        id: "app-caches", title: "Agent app caches",
+        summary:
+            "Browser-engine caches of agent and editor apps, and compiler caches, that nothing used for a week while the app was closed.",
+        safety: .regenerable, defaultHours: 168,
+        areas: electronApps.flatMap { app in
+            chromiumCaches.map { name in
+                CacheArea(
+                    path: "Library/Application Support/\(app.folder)/\(name)", owner: app.owner, apps: app.apps,
+                    detail: "\(app.owner) rebuilds this cache the next time it opens.")
+            }
+        } + [
+            CacheArea(
+                path: "Library/Caches/Codex", owner: "Codex", apps: ["Codex"],
+                detail: "The Codex app’s web cache. Codex rebuilds it the next time it opens."),
+            CacheArea(
+                path: "Library/Caches/claude-cli-nodejs", owner: "Claude Code",
+                detail: "Claude Code’s MCP server logs by project. Claude Code writes new ones as servers run."),
+            CacheArea(
+                path: "Library/Caches/typescript", owner: "TypeScript",
+                detail: "Type definitions the TypeScript server fetched for editors. It fetches them again."),
+            CacheArea(
+                path: "Library/Caches/go-build", owner: "Go",
+                detail: "Go’s build cache. The next build rebuilds it."),
+            CacheArea(
+                path: "Library/Caches/ms-playwright-mcp", owner: "Playwright MCP",
+                detail: "Browser profiles of the Playwright MCP server. It creates new ones."),
+            CacheArea(
+                path: "Library/Caches/Zed", owner: "Zed", apps: ["zed"], detail: "Zed rebuilds this cache."),
+        ])
+
+    static let downloadCaches = IdleCacheRule(
+        id: "download-caches", title: "Unused download caches",
+        summary:
+            "Package, header and update downloads that no tool used for a month. Tools download them again when needed.",
+        safety: .recoverable, defaultHours: 720,
+        areas: [
+            CacheArea(
+                path: "Library/Caches/pip", owner: "pip",
+                detail: "pip downloads packages again when it needs them."),
+            CacheArea(
+                path: "Library/Caches/pipx", owner: "pipx",
+                detail: "pipx downloads packages again when it needs them."),
+            CacheArea(
+                path: "Library/Caches/virtualenv", owner: "virtualenv",
+                detail: "virtualenv downloads its seed packages again."),
+            CacheArea(
+                path: "Library/Caches/pip-audit", owner: "pip-audit",
+                detail: "pip-audit downloads vulnerability data again."),
+            CacheArea(
+                path: "Library/Caches/node-gyp", owner: "node-gyp",
+                detail: "node-gyp downloads Node headers again for the next native build."),
+            CacheArea(
+                path: "Library/Caches/bun", owner: "Bun",
+                detail: "Bun downloads packages again when it needs them."),
+            CacheArea(
+                path: ".bun/install/cache", owner: "Bun",
+                detail: "Bun downloads packages again when it needs them."),
+            CacheArea(
+                path: "Library/Caches/deno", owner: "Deno",
+                detail: "Deno downloads modules again when it needs them."),
+            CacheArea(
+                path: "Library/Caches/Yarn", owner: "Yarn",
+                detail: "Yarn downloads packages again when it needs them."),
+            CacheArea(
+                path: ".yarn/berry/cache", owner: "Yarn",
+                detail: "Yarn downloads packages again when it needs them."),
+            CacheArea(
+                path: "Library/Caches/CocoaPods", owner: "CocoaPods",
+                detail: "CocoaPods downloads specs and pods again on the next install."),
+            CacheArea(
+                path: "Library/Caches/org.carthage.CarthageKit", owner: "Carthage",
+                detail: "Carthage downloads dependencies again on the next bootstrap."),
+            CacheArea(
+                path: "Library/Caches/electron", owner: "Electron",
+                detail: "Electron builds downloaded for installs. Installs download them again."),
+            CacheArea(
+                path: ".cargo/registry/cache", owner: "Cargo",
+                detail: "Crate archives Cargo downloaded. Builds download them again."),
+            CacheArea(
+                path: ".cargo/git/db", owner: "Cargo",
+                detail: "Git dependencies Cargo cloned. Builds clone them again."),
+            CacheArea(
+                path: ".gradle/caches", owner: "Gradle",
+                detail: "Gradle downloads dependencies again on the next build."),
+            CacheArea(
+                path: "Library/Caches/com.anthropic.claudefordesktop.ShipIt", owner: "Claude",
+                apps: ["Claude", "ShipIt"],
+                detail: "A Claude app update download. The app downloads the current update again."),
+            CacheArea(
+                path: "Library/Caches/com.google.antigravity", owner: "Antigravity", apps: ["Antigravity"],
+                detail: "An Antigravity update download. The app downloads the current update again."),
+        ])
+}
+
+extension AgentRule {
+    /// Desktop app logs of Codex (dated folders) and Claude (flat and rotated log files).
+    static let agentAppLogs = AgentRule(
+        id: "agent-app-logs", title: "Agent app logs",
+        summary: "The Codex app’s dated log folders and the Claude app’s log files, untouched for two weeks.",
+        group: .agents, safety: .regenerable, hours: 336, roots: { appLogFolders($0) },
+        scan: { context in
+            let (codex, claude) = (appLogFolders(context)[0], appLogFolders(context)[1])
+            let days = children(of: codex) { isNumber($0, 4) }.flatMap { children(of: $0) { isNumber($0, 2) } }
+                .flatMap { children(of: $0) { isNumber($0, 2) } }
+            return days + children(of: claude) { !$0.hasPrefix(".") }
+        },
+        evidence: { url, context in
+            let (codex, claude) = (appLogFolders(context)[0], appLogFolders(context)[1])
+            guard let item = info(url) else { return nil }
+            let month = url.deletingLastPathComponent()
+            if isDirectory(item), isNumber(url.lastPathComponent, 2), isNumber(month.lastPathComponent, 2),
+                isNumber(month.deletingLastPathComponent().lastPathComponent, 4),
+                isChild(month.deletingLastPathComponent(), of: codex)
+            {
+                return AgentEvidence(owner: "Codex", reason: "A day of Codex app logs.")
+            }
+            guard isChild(url, of: claude), isFile(item), logEvidence(url) != nil else { return nil }
+            return AgentEvidence(owner: "Claude", reason: "A Claude app log or rotated log.")
+        })
+
+    static func appLogFolders(_ context: TidyContext) -> [URL] {
+        ["Library/Logs/com.openai.codex", "Library/Logs/Claude"].map { context.home.appending(path: $0) }
+    }
+}
