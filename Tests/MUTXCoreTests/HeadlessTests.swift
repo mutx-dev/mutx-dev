@@ -146,7 +146,11 @@ struct HeadlessTests {
                 })
         }
 
-        var tidier: Tidier { Tidier(environment: environment) }
+        var tidier: Tidier {
+            var environment = environment
+            environment.saved = { nil }
+            return Tidier(environment: environment)
+        }
     }
 
     private func object(_ report: HeadlessReport) throws -> [String: Any] {
@@ -163,6 +167,9 @@ struct HeadlessTests {
         #expect(
             try Headless.parse(["--plan", "--rule", "a", "--rule", "b", "--scope", "/x"])
                 == .plan(json: false, rules: ["a", "b"], scope: "/x"))
+        #expect(
+            try Headless.parse(["--plan", "--cached", "--json"])
+                == .plan(json: true, rules: [], scope: nil, cached: true))
         #expect(
             try Headless.parse(["--apply", "0123456789abcdef", "--json"])
                 == .apply("0123456789abcdef", json: true))
@@ -252,6 +259,35 @@ struct HeadlessTests {
         }
     }
 
+    @Test func aCachedPlanReadsTheLastSurveyWithoutSurveying() async throws {
+        let fixture = try Fixture()
+        var environment = fixture.environment
+        environment.saved = { nil }
+        let none = await Tidier(environment: environment).plan(
+            rules: [], scope: nil, creator: .cli, cached: true)
+        #expect(none.code == HeadlessReport.error)
+
+        let date = fixture.now.addingTimeInterval(-2 * 3600)
+        let findings = fixture.findings
+        environment.saved = {
+            TidySurvey(
+                date: date,
+                outcomes: ["scratch", "checkouts", "retired"].map { rule in
+                    .init(rule: rule, findings: findings.filter { $0.rule == rule }, problem: nil, seconds: 0)
+                }, liveness: Liveness(holders: [], programs: [], complete: true).summary)
+        }
+        let report = await Tidier(environment: environment).plan(
+            rules: ["scratch"], scope: nil, creator: .cli, cached: true)
+        #expect(fixture.calls.surveyed.isEmpty)
+        let json = try object(report)
+        #expect(json["cached"] as? Bool == true)
+        let groups = try #require(json["rules"] as? [[String: Any]])
+        #expect(groups.map { $0["id"] as? String } == ["scratch"])
+        // A plan is as old as the survey it came from, so an old one can't be applied.
+        #expect(json["created"] as? String == json["surveyed"] as? String)
+        #expect(report.text.contains("can’t be applied"))
+    }
+
     @Test func planGroupsByRuleAndHasOneShape() async throws {
         let fixture = try Fixture()
         let scoped = await fixture.tidier.plan(
@@ -259,7 +295,8 @@ struct HeadlessTests {
         #expect(scoped.code == HeadlessReport.done)
         let json = try object(scoped)
         let keys: Set<String> = [
-            "plan", "created", "expires", "creator", "bytes", "census", "rules", "problems",
+            "plan", "created", "expires", "creator", "bytes", "census", "rules", "problems", "surveyed",
+            "cached",
         ]
         #expect(Set(json.keys) == keys)
         let groups = try #require(json["rules"] as? [[String: Any]])

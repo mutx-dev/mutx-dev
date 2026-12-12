@@ -38,7 +38,8 @@ final class SurveyMemo<Value: Sendable>: Sendable {
             if let current = entry, current.key == key, current.made.duration(to: .now) < .seconds(120) {
                 return current.task
             }
-            let task = Task.detached { try await make() }
+            let cache = SurveyCache.current
+            let task = Task.detached { try await SurveyCache.$current.withValue(cache) { try await make() } }
             entry = Entry(key: key, made: .now, task: task)
             return task
         }

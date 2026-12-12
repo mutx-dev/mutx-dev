@@ -228,12 +228,16 @@ private struct TidyOverviewPanel: View {
                     "\(TidyFormat.relative($0.started)) · \(TidyFormat.reclaimed($0))"
                 } ?? pending ?? "Never")
             Metric("Next run", tidy.nextRun(scheduled: permissions.background == .enabled))
-            Metric(
-                "Checked",
-                tidy.survey.map { $0.date.formatted(date: .omitted, time: .shortened) } ?? pending ?? "—")
+            Metric("Checked", tidy.survey.map { checked($0.date) } ?? pending ?? "—")
             Metric("In use", tidy.survey.map { liveness($0.liveness) } ?? pending ?? "—")
         }.padding(.vertical, 4)
             .contentTransition(.numericText()).animation(figures, value: tidy.survey?.date)
+    }
+
+    /// While a survey runs over the last one's figures, say how old they are.
+    private func checked(_ date: Date) -> String {
+        tidy.phase == nil
+            ? date.formatted(date: .omitted, time: .shortened) : "\(TidyFormat.relative(date)) · Updating…"
     }
 
     private func liveness(_ summary: Liveness.Summary) -> String {

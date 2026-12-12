@@ -108,6 +108,8 @@ package struct TidyContext: Sendable {
     package let policy: TidyPolicy
     /// Folders the user chose for project discovery. Rules that look inside checkouts stay within them.
     package let projectFolders: [URL]
+    /// Where surveys keep what they measured for the next survey (`SurveyCache`). Nil surveys from scratch.
+    package var caches: URL?
 
     package init(
         home: URL, temporary: URL, now: Date, liveness: Liveness, policy: TidyPolicy, projectFolders: [URL]
@@ -151,8 +153,8 @@ extension TidyRule {
 }
 
 /// The result of running every enabled rule once.
-package struct TidySurvey: Sendable {
-    package struct Outcome: Sendable {
+package struct TidySurvey: Sendable, Codable {
+    package struct Outcome: Sendable, Codable {
         package let rule: String
         package let findings: [TidyFinding]
         /// Nil when the rule completed; otherwise why it stopped. Partial findings are discarded.
@@ -178,6 +180,21 @@ package struct TidySurvey: Sendable {
 
     package var findings: [TidyFinding] { outcomes.flatMap(\.findings) }
     package var bytes: Int64 { findings.reduce(0) { $0 &+ $1.bytes } }
+
+    static let fileName = "survey.json"
+
+    /// The last survey of every rule that the engine published, to show while a new one runs. Its findings are
+    /// what was true then: acting re-checks each one.
+    package static func saved(in directory: URL = TidyJournal.directory) -> TidySurvey? {
+        guard let data = try? Data(contentsOf: directory.appending(path: fileName)) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+
+    /// Dates keep full precision, so revalidation compares a saved finding's activity exactly.
+    func save(in directory: URL) {
+        guard let data = try? JSONEncoder().encode(self) else { return }
+        try? data.write(to: directory.appending(path: Self.fileName), options: .atomic)
+    }
 }
 
 /// An exact, ordered set of findings someone approved. The id changes if any finding or identity changes.

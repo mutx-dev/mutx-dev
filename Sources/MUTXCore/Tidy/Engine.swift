@@ -9,8 +9,9 @@ package enum TidyEngine {
 
     /// How long one rule may search before it is stopped and reported.
     static let ruleSeconds: Double = 120
-    /// Rules searching at the same time.
-    static let concurrentRules = 4
+    /// Rules searching at the same time. Worktree rules share one census and mostly wait on it, and with the survey
+    /// cache most rules finish in milliseconds, so more slots than cores' worth of walks keep the census from queueing.
+    static let concurrentRules = 8
 
     /// Run every rule whose mode is not `.off`, concurrently, each bounded and cancellable. A rule that throws or runs
     /// out of time contributes a problem and no findings. Overlapping findings are kept once, outermost first.
@@ -23,7 +24,34 @@ package enum TidyEngine {
         return result
     }
 
+    /// With `context.caches`, what earlier surveys measured is reused where FSEvents shows nothing changed.
     static func survey(_ context: TidyContext, rules: [any TidyRule], seconds: Double) async -> TidySurvey {
+        var cache: SurveyCache?
+        if let folder = context.caches {
+            // Reading the FSEvents history blocks, so it stays off the cooperative pool.
+            cache = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(returning: SurveyCache.begin(in: folder, home: context.home))
+                }
+            }
+        }
+        let result = await SurveyCache.$current.withValue(cache) {
+            await search(context, rules: rules, seconds: seconds)
+        }
+        cache?.end()
+        // The snapshot the app and `--plan --cached` show first: only a survey of every rule that's on.
+        if let folder = context.caches, !Task.isCancelled,
+            Set(rules.filter { context.policy.mode(for: $0) != .off }.map(\.id))
+                == Set(Self.rules.filter { context.policy.mode(for: $0) != .off }.map(\.id))
+        {
+            result.save(in: folder)
+        }
+        return result
+    }
+
+    private static func search(_ context: TidyContext, rules: [any TidyRule], seconds: Double) async
+        -> TidySurvey
+    {
         let active = rules.filter { context.policy.mode(for: $0) != .off }
         var outcomes = [TidySurvey.Outcome?](repeating: nil, count: active.count)
         await withTaskGroup(of: (Int, TidySurvey.Outcome).self) { group in
@@ -183,10 +211,12 @@ package enum TidyEngine {
     /// Build a context with a fresh liveness census and the saved policy.
     package static func context(bollard: Bool, projectFolders: [URL], now: Date = .now) async -> TidyContext {
         let home = URL(filePath: NSHomeDirectory(), directoryHint: .isDirectory)
-        return TidyContext(
+        var context = TidyContext(
             home: home, temporary: StorageLocation.physical(FileManager.default.temporaryDirectory), now: now,
             liveness: await Liveness.capture(bollard: bollard), policy: TidyPolicy.load(),
             projectFolders: projectFolders)
+        context.caches = TidyJournal.directory
+        return context
     }
 
     /// Re-check and act on each finding of a plan, recording every outcome in the journal.

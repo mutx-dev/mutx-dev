@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// A linked Git worktree: who made it, whether it holds work found nowhere else, and how much space it takes.
 package struct WorktreeRecord: Sendable, Identifiable, Hashable {
@@ -69,7 +70,7 @@ package struct WorktreeRecord: Sendable, Identifiable, Hashable {
     package var holder: Liveness.Holder?
 
     /// Why a worktree is kept. `kind` is a stable id the UI groups by; `text` is one short, specific phrase.
-    package struct Hold: Sendable, Hashable {
+    package struct Hold: Sendable, Hashable, Codable {
         package enum Kind: String, Sendable, Codable, CaseIterable {
             case inUse = "in-use", protected, synced = "icloud", unmeasured, locked, paused, dirty
             case hidden = "hidden-changes", precious = "precious-ignored", detached, unpushed, submodule
@@ -263,7 +264,7 @@ package enum WorktreeCensus {
 
     // MARK: - Scan
 
-    struct Entry: Sendable {
+    struct Entry: Sendable, Codable, Equatable {
         let path: URL
         var head: String?
         var branch: String?
@@ -374,7 +375,17 @@ package enum WorktreeCensus {
         let temporaries = temporaries(context, shared)
         let t3Roots = T3State.roots(home: context.home)
         let roots = roots(context, shared: shared)
-        let found = await offload { roots.flatMap { checkouts(under: $0.0, depth: $0.1) } }
+        let found = await offload {
+            let cache = SurveyCache.current
+            let lists = OSAllocatedUnfairLock(initialState: [[URL]](repeating: [], count: roots.count))
+            DispatchQueue.concurrentPerform(iterations: roots.count) { index in
+                let found = SurveyCache.$current.withValue(cache) {
+                    checkouts(under: roots[index].0, depth: roots[index].1)
+                }
+                lists.withLock { $0[index] = found }
+            }
+            return lists.withLock { $0.flatMap { $0 } }
+        }
         try Task.checkCancellation()
 
         var candidates = [String: URL]()
@@ -461,6 +472,8 @@ package enum WorktreeCensus {
     static func checkouts(under root: URL, depth: Int) -> [URL] {
         var top = stat()
         guard lstat(root.path, &top) == 0, (top.st_mode & S_IFMT) == S_IFDIR else { return [] }
+        // Paths below a physical root are physical, since only real folders are entered.
+        let cache = SurveyCache.current.flatMap { $0.place(root.path) == nil ? nil : $0 }
         var found = [URL]()
         var pending = [(root, 0)]
         while let (folder, level) = pending.popLast() {
@@ -471,21 +484,60 @@ package enum WorktreeCensus {
                 found.append(folder)
                 continue
             }
-            guard level < depth, let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path)
-            else { continue }
+            guard level < depth, let names = subfolders(of: folder, physical: true, cache) else { continue }
             for name in names where !ProjectDiscovery.isIgnoredDirectory(name) {
-                let child = folder.appending(path: name, directoryHint: .isDirectory)
-                var st = stat()
-                guard lstat(child.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR, st.st_dev == top.st_dev
-                else { continue }
-                pending.append((child, level + 1))
+                pending.append((folder.appending(path: name, directoryHint: .isDirectory), level + 1))
             }
         }
         return found
     }
 
-    /// The common Git directory of the checkout at `url`, without falling back to a parent repository.
+    /// Names of the folders directly in `folder` on its own device, kept in `cache` while `folder` is unchanged.
+    private static func subfolders(of folder: URL, physical: Bool, _ cache: SurveyCache?) -> [String]? {
+        let place = cache?.place(folder.path, physical: physical)
+        if let place, let kept = cache?.folder(place.key), kept.identity == place.identity {
+            return kept.children
+        }
+        var top = stat()
+        guard lstat(folder.path, &top) == 0,
+            let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path)
+        else { return nil }
+        let children = names.filter { name in
+            var st = stat()
+            return lstat(folder.appending(path: name).path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
+                && st.st_dev == top.st_dev
+        }
+        if let cache, let place, PathIdentity(top) == place.identity {
+            cache.remember(SurveyCache.Folder(identity: place.identity, children: children), at: place.key)
+        }
+        return children
+    }
+
+    /// The common Git directory of the checkout at `url`, without falling back to a parent repository. Kept in
+    /// the survey's cache while its `.git` entry and the Git directories it names are unchanged.
     private static func commonDir(of url: URL) async throws -> URL? {
+        let cache = SurveyCache.current
+        let key = "common\u{1F}" + url.path
+        let marker = PathIdentity.of(url.appending(path: ".git").path)
+        if let cache, let marker, let kept = cache.value(key, as: Resolved.self), kept.marker == marker {
+            return kept.common.map { URL(filePath: $0, directoryHint: .isDirectory) }
+        }
+        let common = try await resolveCommonDir(of: url)
+        if let cache, let marker, marker == PathIdentity.of(url.appending(path: ".git").path) {
+            let admin = gitdir(of: url) ?? url.appending(path: ".git", directoryHint: .isDirectory)
+            cache.remember(
+                Resolved(marker: marker, common: common?.path), at: key, subtrees: [],
+                folders: [admin] + (common.map { [$0] } ?? []))
+        }
+        return common
+    }
+
+    private struct Resolved: Codable {
+        let marker: PathIdentity
+        let common: String?
+    }
+
+    private static func resolveCommonDir(of url: URL) async throws -> URL? {
         var git = Git(at: url)
         git.settings = ["--git-dir=.git"]
         let result = try await git.run(
@@ -513,7 +565,51 @@ package enum WorktreeCensus {
             ids: entries.compactMap(\.id).sorted(), fingerprint: repo.fingerprint)
     }
 
+    /// A repository's worktree list and default-branch refs. During a survey, kept in its cache while nothing in
+    /// the common Git directory's own folder, refs or worktree records changed, the `worktrees` folder has the same
+    /// identity and each checkout's `.git` entry is where it was. Lock reasons aren't kept, since they are free text.
     static func load(_ common: URL) async throws -> Repo {
+        guard let cache = SurveyCache.current else { return try await read(common) }
+        let key = "repo\u{1F}" + common.path
+        let admin = common.appending(path: "worktrees", directoryHint: .isDirectory)
+        let fingerprint = try? Fingerprint.of(admin)
+        if let kept = cache.value(key, as: SavedRepo.self), kept.fingerprint == fingerprint,
+            kept.entries.map({ present($0.path) }) == kept.present
+        {
+            return Repo(
+                common: common, entries: kept.entries, fingerprint: kept.fingerprint,
+                bases: zip(kept.refs, kept.names).map { (ref: $0, name: $1) }, fetched: kept.fetched,
+                gone: Set(kept.gone))
+        }
+        let repo = try await read(common)
+        if repo.fingerprint == fingerprint, !repo.entries.contains(where: { $0.lockReason != nil }) {
+            cache.remember(
+                SavedRepo(
+                    entries: repo.entries, present: repo.entries.map { present($0.path) },
+                    fingerprint: repo.fingerprint, refs: repo.bases.map(\.ref), names: repo.bases.map(\.name),
+                    fetched: repo.fetched, gone: repo.gone.sorted()),
+                at: key, subtrees: [common.appending(path: "refs"), admin], folders: [common])
+        }
+        return repo
+    }
+
+    private struct SavedRepo: Codable {
+        let entries: [Entry]
+        let present: [Bool]
+        let fingerprint: String?
+        let refs: [String]
+        let names: [String]
+        let fetched: Date?
+        let gone: [String]
+    }
+
+    /// Whether the checkout's `.git` entry exists, which decides whether Git calls a worktree prunable.
+    private static func present(_ checkout: URL) -> Bool {
+        var st = stat()
+        return lstat(checkout.appending(path: ".git").path, &st) == 0
+    }
+
+    private static func read(_ common: URL) async throws -> Repo {
         let git = repository(common)
         let admin = common.appending(path: "worktrees", directoryHint: .isDirectory)
         let fingerprint = try? Fingerprint.of(admin)
@@ -587,6 +683,35 @@ package enum WorktreeCensus {
         return ["main", "master", "trunk"].flatMap(candidates)
     }
 
+    /// What inspecting a worktree found in Git and on disk. Lock state, T3 ownership, harness and holder come from
+    /// elsewhere and are added fresh every time.
+    private struct Inspection: Codable {
+        let fingerprint: String?
+        let stamp: String
+        let head: String
+        let branch: String?
+        let common: String
+        let bases: [String]
+        let changes: Int
+        let precious: [String]
+        let rebuildable: [String]
+        let unpushed: Int
+        let landedIn: String?
+        /// Holds found in the checkout, between a lock and T3's.
+        let holds: [WorktreeRecord.Hold]
+        let lastActivity: Date?
+        let bytes: Int64
+        let measured: Bool
+
+        /// Nothing in it depends on a deadline, so a later survey may reuse it.
+        var settled: Bool {
+            measured && !precious.contains("…") && !holds.contains { $0.text.hasPrefix("Couldn’t") }
+        }
+    }
+
+    /// During a survey, an inspection is reused while nothing changed in the checkout, its Git directory, the
+    /// repository's own folder, refs, info, submodules or the user's Git ignore and attribute files, and the
+    /// checkout and its HEAD and index have the same identities, HEAD and branch.
     private static func inspect(
         _ entry: Entry, _ repo: Repo, _ context: TidyContext, temporaries: [URL], t3: T3State, deadline: Date
     ) async throws -> WorktreeRecord? {
@@ -600,6 +725,63 @@ package enum WorktreeCensus {
         let stamp = ["HEAD", "index"].map { name in
             admin.flatMap { try? Fingerprint.of($0.appending(path: name)) } ?? "-"
         }.joined(separator: ",")
+        let cache = SurveyCache.current
+        let key = "worktree\u{1F}" + entry.path.path
+        var inspection = cache?.value(key, as: Inspection.self)
+        if let kept = inspection,
+            kept.fingerprint != fingerprint || kept.stamp != stamp || kept.head != head
+                || kept.branch != entry.branch || kept.common != repo.common.path
+                || kept.bases != repo.bases.map(\.ref)
+        {
+            inspection = nil
+        }
+        if inspection == nil {
+            let fresh = try await examine(
+                entry, repo, head: head, fingerprint: fingerprint, stamp: stamp, admin: admin,
+                deadline: deadline)
+            if let cache, let admin, fresh.settled {
+                cache.remember(
+                    fresh, at: key,
+                    subtrees: [
+                        entry.path, admin, repo.common.appending(path: "refs"),
+                        repo.common.appending(path: "info"),
+                        repo.common.appending(path: "modules"), context.home.appending(path: ".config/git"),
+                    ], folders: [repo.common])
+            }
+            inspection = fresh
+        }
+        guard let found = inspection else { return nil }
+
+        var holds = [WorktreeRecord.Hold]()
+        if entry.locked {
+            holds.append(.init(.locked, entry.lockReason.map { "Locked (\($0))" } ?? "Locked"))
+        }
+        holds += found.holds
+        let owner = t3.ownership(of: entry.path)
+        switch owner {
+        case .active(let title, let why)?: holds.append(.init(.t3Active, "T3 thread ‘\(title)’ is \(why)"))
+        case .managed?: holds.append(.init(.t3Managed, "T3’s own cleanup manages it"))
+        case .unknown?: holds.append(.init(.t3Unknown, "Couldn’t read T3’s thread state"))
+        case .settled?, nil: break
+        }
+        return WorktreeRecord(
+            path: entry.path, commonDir: repo.common, mainCheckout: repo.main,
+            branch: entry.branch.map { String($0.dropFirst("refs/heads/".count)) }, head: head,
+            harness: harness(of: entry.path, home: context.home, temporaries: temporaries, t3: t3.roots),
+            locked: entry.locked, lockReason: entry.lockReason, changes: found.changes,
+            precious: found.precious,
+            rebuildable: found.rebuildable, unpushed: found.unpushed,
+            base: found.landedIn ?? repo.bases.first?.name, landed: found.landedIn != nil,
+            fetched: repo.fetched,
+            upstreamGone: entry.branch.map(repo.gone.contains) ?? false, holds: holds, t3: owner,
+            lastActivity: found.lastActivity, bytes: found.bytes, measured: found.measured,
+            fingerprint: fingerprint, stamp: stamp, holder: context.liveness.holder(of: entry.path))
+    }
+
+    private static func examine(
+        _ entry: Entry, _ repo: Repo, head: String, fingerprint: String?, stamp: String, admin: URL?,
+        deadline: Date
+    ) async throws -> Inspection {
         var git = Git(at: entry.path)
         git.settings = ["--git-dir=.git"]
         // `git worktree remove` deletes ignored files without asking, so they are listed too.
@@ -624,9 +806,6 @@ package enum WorktreeCensus {
         let landed = landedIn != nil
 
         var holds = [WorktreeRecord.Hold]()
-        if entry.locked {
-            holds.append(.init(.locked, entry.lockReason.map { "Locked (\($0))" } ?? "Locked"))
-        }
         if let paused = try await pausedOperation(git) { holds.append(.init(.paused, paused)) }
         if changes > 0 {
             holds.append(.init(.dirty, changes == 1 ? "1 uncommitted file" : "\(changes) uncommitted files"))
@@ -664,33 +843,22 @@ package enum WorktreeCensus {
         case nil: holds.append(.init(.nested, "Couldn’t finish checking for nested repositories"))
         default: break
         }
-        let owner = t3.ownership(of: path)
-        switch owner {
-        case .active(let title, let why)?: holds.append(.init(.t3Active, "T3 thread ‘\(title)’ is \(why)"))
-        case .managed?: holds.append(.init(.t3Managed, "T3’s own cleanup manages it"))
-        case .unknown?: holds.append(.init(.t3Unknown, "Couldn’t read T3’s thread state"))
-        case .settled?, nil: break
-        }
 
         var newest: Date?
-        if let gitdir = gitdir(of: entry.path) {
-            for name in ["HEAD", "index", "logs/HEAD"] where lstat(gitdir.appending(path: name).path, &st) == 0
-            {
+        if let admin {
+            var st = stat()
+            for name in ["HEAD", "index", "logs/HEAD"] where lstat(admin.appending(path: name).path, &st) == 0 {
                 let date = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
                 newest = max(newest ?? date, date)
             }
         }
         let stats = await offload { TreeStats.measure(path, deadline: walk()) }
         if let tree = stats.newest { newest = max(newest ?? tree, tree) }
-        return WorktreeRecord(
-            path: entry.path, commonDir: repo.common, mainCheckout: repo.main,
-            branch: entry.branch.map { String($0.dropFirst("refs/heads/".count)) }, head: head,
-            harness: harness(of: entry.path, home: context.home, temporaries: temporaries, t3: t3.roots),
-            locked: entry.locked, lockReason: entry.lockReason, changes: changes, precious: precious,
-            rebuildable: sorted.rebuildable, unpushed: unpushed, base: landedIn ?? repo.bases.first?.name,
-            landed: landed, fetched: repo.fetched, upstreamGone: entry.branch.map(repo.gone.contains) ?? false,
-            holds: holds, t3: owner, lastActivity: newest, bytes: stats.bytes, measured: stats.complete,
-            fingerprint: fingerprint, stamp: stamp, holder: context.liveness.holder(of: entry.path))
+        return Inspection(
+            fingerprint: fingerprint, stamp: stamp, head: head, branch: entry.branch, common: repo.common.path,
+            bases: repo.bases.map(\.ref), changes: changes, precious: precious, rebuildable: sorted.rebuildable,
+            unpushed: unpushed, landedIn: landedIn, holds: holds, lastActivity: newest, bytes: stats.bytes,
+            measured: stats.complete)
     }
 
     /// Counts changed paths in `git status --porcelain=v1 -z` output and lists the ignored ones. A rename or copy
@@ -946,10 +1114,13 @@ package enum WorktreeCensus {
         return (results, skipped)
     }
 
-    /// File-system walks block, so keep them off the cooperative pool.
+    /// File-system walks block, so keep them off the cooperative pool. The survey's cache goes along.
     private static func offload<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async { continuation.resume(returning: work()) }
+        let cache = SurveyCache.current
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                continuation.resume(returning: SurveyCache.$current.withValue(cache) { work() })
+            }
         }
     }
 }
