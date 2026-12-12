@@ -38,8 +38,8 @@ struct Welcome: View {
                         launchOption("Open repository…", "folder", "⌘O", primary: false) {
                             studio.chooseFolder()
                         }
-                        launchOption("Storage and usage", "internaldrive", "", primary: false) {
-                            studio.section = .storage
+                        launchOption("Tidy and storage", "sparkles", "", primary: false) {
+                            studio.section = .tidy
                         }
                     }
                     if !studio.recent.isEmpty {

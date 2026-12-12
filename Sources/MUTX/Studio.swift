@@ -8,14 +8,16 @@ enum Sheet: String, Identifiable {
     var id: String { rawValue }
 }
 
-enum AppSection: String, CaseIterable { case storage = "Storage", usage = "Usage", projects = "Projects" }
+enum AppSection: String, CaseIterable {
+    case tidy = "Tidy", storage = "Storage", usage = "Usage", projects = "Projects"
+}
 
 enum Tab { case changes, checks }
 
 @Observable @MainActor
 final class Studio {
     let catalog: WorkspaceCatalog
-    var section: AppSection = .storage
+    var section: AppSection = .tidy
     var showingWorkspace = false
 
     init(catalog: WorkspaceCatalog = WorkspaceCatalog()) {

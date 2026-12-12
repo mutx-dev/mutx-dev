@@ -4,10 +4,12 @@ import SwiftUI
 
 @main
 struct MUTXApp: App {
-    @State private var studio = Studio()
-    @State private var monitor = Monitor()
     @AppStorage("appearance") private var theme = "system"
+    @AppStorage("menubar.free") private var freeInMenuBar = true
     @NSApplicationDelegateAdaptor(Lifecycle.self) private var lifecycle
+    private var studio: Studio { lifecycle.studio }
+    private var monitor: Monitor { lifecycle.monitor }
+    private var tidy: TidyModel { lifecycle.tidy }
 
     var colorScheme: ColorScheme? {
         switch theme {
@@ -19,21 +21,20 @@ struct MUTXApp: App {
 
     var body: some Scene {
         Window("MUTX", id: "main") {
-            Root().environment(studio).environment(monitor)
+            Root().environment(studio).environment(monitor).environment(tidy).environment(lifecycle.permissions)
                 .preferredColorScheme(colorScheme)
-                .onAppear {
-                    lifecycle.studio = studio; lifecycle.monitor = monitor
-                }
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1170, height: 760)
         .commands {
             CommandGroup(replacing: .newItem) {
-                Button("Storage") { studio.section = .storage }
+                Button("Tidy") { studio.section = .tidy }
                     .keyboardShortcut("1", modifiers: [.command, .option])
-                Button("Usage") { studio.section = .usage }
+                Button("Storage") { studio.section = .storage }
                     .keyboardShortcut("2", modifiers: [.command, .option])
+                Button("Usage") { studio.section = .usage }
+                    .keyboardShortcut("3", modifiers: [.command, .option])
                 Divider()
                 Button("Workspace") { studio.showWorkspace() }
                     .keyboardShortcut("l").disabled(studio.running || studio.opening)
@@ -64,6 +65,7 @@ struct MUTXApp: App {
                 Button("Refresh") {
                     if studio.section != .projects {
                         monitor.refresh()
+                        tidy.refresh()
                     } else if studio.showingWorkspace {
                         studio.catalog.refresh()
                     } else {
@@ -125,21 +127,31 @@ struct MUTXApp: App {
         Settings {
             TabView {
                 MonitorPreferences().tabItem { Label("Monitoring", systemImage: "internaldrive") }
+                AccessPreferences().tabItem { Label("Access", systemImage: "lock.shield") }
                 Preferences().tabItem { Label("General", systemImage: "gearshape") }
             }
             .frame(width: 550, height: 580)
-            .environment(studio).environment(monitor).preferredColorScheme(colorScheme)
+            .environment(studio).environment(monitor).environment(tidy).environment(lifecycle.permissions)
+            .preferredColorScheme(colorScheme)
         }
         MenuBarExtra(isInserted: Binding(get: { monitor.menuBarEnabled }, set: { monitor.setMenuBar($0) })) {
-            StatusPanel().environment(studio).environment(monitor).preferredColorScheme(colorScheme)
+            StatusPanel().environment(studio).environment(monitor).environment(tidy).environment(
+                lifecycle.permissions
+            )
+            .preferredColorScheme(colorScheme)
         } label: {
-            if let url = Bundle.main.url(forResource: "Mark", withExtension: "png"),
-                let icon = NSImage(contentsOf: url)
-            {
-                Image(nsImage: menuIcon(icon)).renderingMode(.template).accessibilityLabel("MUTX")
-            } else {
-                Label("MUTX", systemImage: "internaldrive")
-            }
+            HStack(spacing: 4) {
+                if let url = Bundle.main.url(forResource: "Mark", withExtension: "png"),
+                    let icon = NSImage(contentsOf: url)
+                {
+                    Image(nsImage: menuIcon(icon)).renderingMode(.template)
+                } else {
+                    Image(systemName: "internaldrive")
+                }
+                if freeInMenuBar, let free = tidy.free {
+                    Text(Readout.size(free)).monospacedDigit()
+                }
+            }.accessibilityLabel("MUTX")
         }.menuBarExtraStyle(.window)
     }
 
@@ -149,15 +161,49 @@ struct MUTXApp: App {
     }
 }
 
+/// Owns the app's state so monitoring starts at launch, even when MUTX opens at login without a window.
+@MainActor
 final class Lifecycle: NSObject, NSApplicationDelegate {
-    weak var studio: Studio?
-    weak var monitor: Monitor?
+    let studio = Studio()
+    let monitor = Monitor()
+    let tidy = TidyModel()
+    let permissions = Permissions()
+
+    override init() {
+        super.init()
+        tidy.projectFolders = { [studio] in studio.catalog.roots }
+        tidy.bollard = { [monitor] in monitor.options?.bollard == true }
+        tidy.minutes = { [monitor] in monitor.options?.minutes ?? 30 }
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        let dock = UserDefaults.standard.object(forKey: "app.dock") as? Bool ?? true
+        if !dock && monitor.menuBarEnabled { NSApp.setActivationPolicy(.accessory) }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        monitor.start()
+        tidy.start()
+        studio.catalog.start(live: studio.monitorEnabled)
+        Task { await permissions.refresh() }
+        // A login launch belongs in the menu bar; a window would interrupt the person signing in.
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        if monitor.menuBarEnabled,
+            event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        {
+            DispatchQueue.main.async {
+                NSApp.windows.filter { $0.identifier?.rawValue == "main" }.forEach { $0.close() }
+            }
+        }
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        monitor?.menuBarEnabled != true
+        !monitor.menuBarEnabled
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        monitor?.stop()
-        let tasks = studio?.prepareForExit() ?? []
+        monitor.stop()
+        tidy.stop()
+        let tasks = studio.prepareForExit()
         // AppKit runs a nested event loop after terminateLater. Don't enqueue
         // another main-actor task just to exit an idle application.
         guard !tasks.isEmpty else { return .terminateNow }
@@ -172,6 +218,7 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
 private struct Root: View {
     @Environment(Studio.self) private var studio
     @Environment(Monitor.self) private var monitor
+    @AppStorage("tidy.onboarded") private var onboarded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dropTarget = false
     @State private var started = false
@@ -180,7 +227,7 @@ private struct Root: View {
         @Bindable var studio = studio
         ZStack {
             if studio.section != .projects {
-                if monitor.options == nil { StartMonitoring() } else { Dashboard() }
+                if !onboarded || monitor.options == nil { Onboarding() } else { Dashboard() }
             } else if studio.showingWorkspace {
                 ProjectLibrary()
             } else if let repo = studio.repository {
@@ -265,8 +312,6 @@ private struct Root: View {
         .onAppear {
             guard !started else { return }
             started = true
-            monitor.start()
-            studio.catalog.start(live: studio.monitorEnabled)
             if CommandLine.arguments.contains("--sample") {
                 studio.open()
             } else if !studio.opening && studio.repository == nil {

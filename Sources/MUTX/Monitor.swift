@@ -153,14 +153,23 @@ final class Monitor {
         {
             pressure = StoragePressure()
         }
+        let rescan =
+            options == nil || clearBeforeScan || (next.usage && options?.usage != true)
+            || (next.bollard && options?.bollard != true)
         options = next
         defaults.set(try? JSONEncoder().encode(next), forKey: "monitor.options")
-        stop()
-        start()
+        // Settings that don't change what is measured shouldn't throw away a scan in progress.
+        if rescan || !started {
+            stop()
+            start()
+        } else {
+            schedule()
+        }
     }
 
     func setMenuBar(_ enabled: Bool) {
-        guard var current = options else { return }
+        // The menu bar extra writes back its current state; an unchanged write would re-render every scene.
+        guard var current = options, current.menuBar != enabled else { return }
         current.menuBar = enabled
         options = current
         defaults.set(try? JSONEncoder().encode(current), forKey: "monitor.options")

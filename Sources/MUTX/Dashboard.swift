@@ -7,14 +7,14 @@ struct DashboardReturn: View {
         HStack {
             Spacer()
             Button {
-                studio.section = .storage
+                studio.section = .tidy
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
                     Brand(size: 17)
                     Text("Overview").font(.system(size: 12, weight: .medium))
                 }.padding(.horizontal, 7).frame(height: 27).rowHover()
-            }.buttonStyle(.plain).help("Return to storage and usage")
+            }.buttonStyle(.plain).help("Return to Tidy")
         }
     }
 }
@@ -22,22 +22,33 @@ struct DashboardReturn: View {
 struct Dashboard: View {
     @Environment(Studio.self) private var studio
     @Environment(Monitor.self) private var monitor
+    @Environment(TidyModel.self) private var tidy
 
     var body: some View {
         @Bindable var studio = studio
         @Bindable var monitor = monitor
+        @Bindable var tidy = tidy
         VStack(spacing: 0) {
             HStack(spacing: 13) {
                 Brand(size: 24)
                 ChoiceStrip("View", AppSection.allCases, selected: $studio.section) { $0.rawValue }
                 Text("/").font(.system(size: 15)).foregroundStyle(Ink.faint)
-                sourcePicker
-                Spacer(minLength: 4)
-                ChoiceStrip("Time range", TimeRange.allCases, selected: $monitor.range) { $0.label }
-                if monitor.active {
-                    ProgressView().controlSize(.small).frame(width: 30).help(monitor.phase ?? "Working")
+                if studio.section == .tidy {
+                    ChoiceStrip("Tidy view", TidyTab.allCases, selected: $tidy.tab) { $0.rawValue }
                 } else {
-                    ToolButton("Refresh (⌘R)", "arrow.clockwise") { monitor.refresh() }
+                    sourcePicker
+                }
+                Spacer(minLength: 4)
+                if studio.section != .tidy || tidy.tab == .overview {
+                    ChoiceStrip("Time range", TimeRange.allCases, selected: $monitor.range) { $0.label }
+                }
+                if studio.section == .tidy ? tidy.busy : monitor.active {
+                    ProgressView().controlSize(.small).frame(width: 30)
+                        .help((studio.section == .tidy ? tidy.phase : monitor.phase) ?? "Working")
+                } else {
+                    ToolButton("Refresh (⌘R)", "arrow.clockwise") {
+                        if studio.section == .tidy { tidy.refresh() } else { monitor.refresh() }
+                    }
                 }
                 SettingsLink {
                     Image(systemName: "gearshape").font(.system(size: 15)).frame(width: 28, height: 28)
@@ -48,6 +59,17 @@ struct Dashboard: View {
             Line()
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
+                    if let notice = tidy.notice {
+                        HStack(spacing: 12) {
+                            Text(notice).fixedSize(horizontal: false, vertical: true)
+                            Spacer()
+                            if tidy.tab != .activity && tidy.lastRun != nil {
+                                Button("Show Activity") { tidy.tab = .activity }
+                            }
+                            ToolButton("Dismiss notice", "xmark") { tidy.notice = nil }
+                        }.padding(.horizontal, 15).padding(.vertical, 8)
+                            .background(Ink.panel, in: .rect(cornerRadius: 10))
+                    }
                     if let notice = monitor.notice {
                         HStack(spacing: 12) {
                             Text(notice).fixedSize(horizontal: false, vertical: true)
@@ -66,7 +88,9 @@ struct Dashboard: View {
                     if let error = monitor.bollardError {
                         ReportMessage(message: error, icon: "exclamationmark.triangle")
                     }
-                    if studio.section == .storage {
+                    if studio.section == .tidy {
+                        TidyView()
+                    } else if studio.section == .storage {
                         if let storage = monitor.storage {
                             StoragePanel(snapshot: storage)
                         } else {
@@ -84,11 +108,11 @@ struct Dashboard: View {
                 .frame(maxWidth: 1220, alignment: .leading)
                 .frame(maxWidth: .infinity)
             }
-            .id(studio.section)
+            .id(studio.section == .tidy ? tidy.tab.rawValue : studio.section.rawValue)
             Line()
             HStack(spacing: 10) {
                 Image(systemName: monitor.active ? "arrow.triangle.2.circlepath" : "clock")
-                if let phase = monitor.phase {
+                if let phase = tidy.phase ?? monitor.phase {
                     Text(phase).lineLimit(1)
                 } else if monitor.moving {
                     Text("Checking files")
@@ -100,15 +124,18 @@ struct Dashboard: View {
                 if let minutes = monitor.options?.minutes, minutes > 0 {
                     Text("·  Every \(minutes) min")
                 }
+                Text(tidy.policy.automatic ? "·  Automatic tidy on" : "·  Automatic tidy paused")
                 Spacer()
                 if monitor.notice == nil && !monitor.receipts.isEmpty {
                     Button("Undo last move") { Task { await monitor.restore() } }.disabled(monitor.active)
                 }
                 if let count = monitor.activity?.count {
                     Button {
-                        NSWorkspace.shared.open(BollardActivity.app)
+                        Bollard.open()
                     } label: {
-                        Label("Bollard · \(count) active folders", systemImage: "waveform.path.ecg")
+                        Label(
+                            "Bollard · \(count) active \(count == 1 ? "project" : "projects")",
+                            systemImage: "waveform.path.ecg")
                     }.buttonStyle(.plain).help("Open Bollard")
                 }
                 if studio.running {
@@ -117,7 +144,7 @@ struct Dashboard: View {
             }
             .font(.system(size: 12)).foregroundStyle(Ink.muted)
             .padding(.horizontal, 22).frame(height: 33)
-        }.background(Ink.dashboard)
+        }.background(Ink.dashboard).tint(Ink.orange)
     }
 
     private var loading: some View {
@@ -184,92 +211,6 @@ private struct UsageConsent: View {
             }
         }.font(.system(size: 14)).lineSpacing(3).frame(width: 435, alignment: .leading)
             .frame(maxWidth: .infinity, minHeight: 435)
-    }
-}
-
-struct StatusPanel: View {
-    @Environment(\.openWindow) private var openWindow
-    @Environment(\.dismiss) private var dismiss
-    @Environment(Monitor.self) private var monitor
-    @Environment(Studio.self) private var studio
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
-            HStack(spacing: 7) {
-                Brand(size: 19)
-                Text("MUTX").font(.system(size: 14, weight: .bold)).tracking(0.7)
-                Spacer()
-                if monitor.active {
-                    ProgressView().controlSize(.small)
-                } else {
-                    ToolButton("Refresh", "arrow.clockwise") { monitor.refresh() }
-                }
-                SettingsLink { Image(systemName: "gearshape").font(.system(size: 14)) }.buttonStyle(.plain)
-            }
-            if let storage = monitor.storage {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(monitor.freeBytes.map(Readout.size) ?? "—")
-                        .font(.system(size: 31, weight: .medium)).tracking(-1).monospacedDigit()
-                    Text("Available on this Mac").foregroundStyle(Ink.muted)
-                    if let free = monitor.freeBytes, let all = storage.capacity, all > 0 {
-                        ProgressView(value: max(0, min(1, 1 - Double(free) / Double(all))))
-                            .tint(free < 20_000_000_000 ? Ink.orange : Ink.faint).padding(.vertical, 3)
-                    }
-                }
-                let delta = monitor.history.change(
-                    for: Set(storage.sizes.keys), since: .now.addingTimeInterval(-86_400))
-                let review = storage.rows.reduce(Int64.zero) { $0 + $1.summary.candidateBytes }
-                row(
-                    "Watched folders", Readout.size(storage.rows.reduce(Int64.zero) { $0 + $1.bytes }), .storage
-                )
-                if let delta {
-                    row(
-                        "Since " + delta.from.formatted(.dateTime.hour().minute()), Readout.delta(delta.bytes),
-                        .storage)
-                }
-                if review > 0 { row("To review", Readout.size(review), .storage) }
-                if let usage = monitor.usage {
-                    let today = Calendar.current.startOfDay(for: .now)
-                    let tokens = usage.samples.lazy.filter { $0.hour >= today }.reduce(into: TokenCounts()) {
-                        $0 += $1.tokens
-                    }
-                    row("Tokens today", Readout.tokens(tokens.total), .usage)
-                    if let limit = usage.codexLimits.first(where: { $0.isCurrent(at: .now) }) {
-                        row("Codex · \(limit.label) used", Readout.percent(limit.usedPercent, of: 100), .usage)
-                    }
-                }
-                Text(monitor.phase ?? "Last scan \(storage.date.formatted(date: .omitted, time: .shortened))")
-                    .lineLimit(1).font(.system(size: 11)).foregroundStyle(Ink.muted)
-            } else {
-                Text(monitor.phase ?? "Ready to scan").foregroundStyle(Ink.muted)
-            }
-            Divider()
-            HStack {
-                Button("Open MUTX") { show(.storage) }.keyboardShortcut(.return)
-                Spacer()
-                Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q").disabled(monitor.moving)
-            }
-        }.padding(17).frame(width: 304)
-    }
-
-    private func row(_ title: String, _ value: String, _ section: AppSection) -> some View {
-        Button {
-            show(section)
-        } label: {
-            HStack {
-                Text(title)
-                Spacer()
-                Text(value).monospacedDigit().fontWeight(.medium)
-                Image(systemName: "chevron.right").font(.system(size: 10)).foregroundStyle(Ink.faint)
-            }.padding(.vertical, 2).contentShape(Rectangle())
-        }.buttonStyle(.plain)
-    }
-
-    private func show(_ section: AppSection) {
-        dismiss()
-        studio.section = section
-        openWindow(id: "main")
-        NSApp.activate()
     }
 }
 
