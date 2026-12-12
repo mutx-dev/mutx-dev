@@ -34,7 +34,7 @@ struct Onboarding: View {
         ),
         (
             "Tidy on\nits own.",
-            "Rules act only on what they can prove is safe to remove. Files go to Trash and can be put back. Clean worktrees are removed with Git, which keeps their branches."
+            "Rules act only on what they can prove is safe to remove. Files go to Trash and can be put back. Clean worktrees go to Trash too, and their branches stay in Git."
         ),
     ]
 

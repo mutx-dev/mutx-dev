@@ -39,8 +39,55 @@ package enum TidyEngine {
             }
         }
         return TidySurvey(
-            date: context.now, outcomes: distinct(outcomes.compactMap { $0 }),
+            date: context.now,
+            outcomes: await planned(distinct(outcomes.compactMap { $0 }), context, rules: active),
             liveness: context.liveness.summary)
+    }
+
+    /// Drops worktree folders created within the last hour, which may still be being set up, and attaches each
+    /// worktree removal's Git state so acting can refuse anything that changed since.
+    private static func planned(_ outcomes: [TidySurvey.Outcome], _ context: TidyContext, rules: [any TidyRule])
+        async -> [TidySurvey.Outcome]
+    {
+        let worktreeRules = Set(rules.filter { $0.group == .worktrees }.map(\.id))
+        var result = outcomes
+        for (index, outcome) in outcomes.enumerated() {
+            let kept = outcome.findings.filter { finding in
+                guard let url = finding.url,
+                    finding.action.kind == .removeWorktree
+                        || (finding.action.kind == .trash && worktreeRules.contains(finding.rule))
+                else { return true }
+                return !TidyExecutor.young(url, now: context.now)
+            }
+            guard
+                kept.contains(where: { $0.action.kind == .removeWorktree })
+                    || kept.count != outcome.findings.count
+            else { continue }
+            var findings = kept
+            await withTaskGroup(of: (Int, TidyFinding).self) { group in
+                var next = 0
+                var running = 0
+                func start() {
+                    while next < findings.count && running < concurrentRules {
+                        let position = next
+                        let finding = findings[position]
+                        next += 1
+                        guard finding.action.kind == .removeWorktree else { continue }
+                        running += 1
+                        group.addTask { (position, await WorktreeState.attached(finding)) }
+                    }
+                }
+                start()
+                while let (position, finding) = await group.next() {
+                    findings[position] = finding
+                    running -= 1
+                    start()
+                }
+            }
+            result[index] = .init(
+                rule: outcome.rule, findings: findings, problem: outcome.problem, seconds: outcome.seconds)
+        }
+        return result
     }
 
     /// Returns at the deadline even if the rule ignores cancellation; the abandoned rule is cancelled and its result
@@ -156,6 +203,21 @@ package enum TidyEngine {
     /// review findings included, once within `seconds`. Only the app's confirmation UI may call this.
     package static func approve(_ plan: TidyPlan, for seconds: TimeInterval = 3600) throws {
         try TidyExecutor().approve(plan, until: Date().addingTimeInterval(seconds))
+    }
+
+    /// Put trashed entries back under the tidy lock. Returns why each failure happened, by entry id.
+    package static func restore(_ entries: [TidyEntry]) async -> [String: String] {
+        await TidyExecutor().restore(entries)
+    }
+
+    /// Move put-back entries to Trash again, for Redo. Each must still be the exact item that was put back.
+    package static func redo(_ entries: [TidyEntry], context: TidyContext) async -> TidyRun {
+        await TidyExecutor().redo(entries, context: context)
+    }
+
+    /// Resolve actions a crash interrupted between acting and recording. Skipped while another tidy runs.
+    package static func reconcile() async {
+        await TidyExecutor().reconcile()
     }
 
     /// Survey, purge expired grace items, then apply every automatic finding unattended.

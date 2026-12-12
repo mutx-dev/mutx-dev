@@ -26,11 +26,13 @@ struct HeadlessTests {
         private var _surveyed: [[String]] = []
         private var _prompts: [String] = []
         private var _restored: [String] = []
+        private var _approved: [String] = []
         var contexts: Int { lock.withLock { _contexts } }
         var applied: [(TidyPlan, TidyTrigger)] { lock.withLock { _applied } }
         var surveyed: [[String]] { lock.withLock { _surveyed } }
         var prompts: [String] { lock.withLock { _prompts } }
         var restored: [String] { lock.withLock { _restored } }
+        var approved: [String] { lock.withLock { _approved } }
         func context() { lock.withLock { _contexts += 1 } }
         func apply(_ plan: TidyPlan, _ trigger: TidyTrigger) {
             lock.withLock { _applied.append((plan, trigger)) }
@@ -38,6 +40,7 @@ struct HeadlessTests {
         func survey(_ rules: [String]) { lock.withLock { _surveyed.append(rules) } }
         func prompt(_ text: String) { lock.withLock { _prompts.append(text) } }
         func restore(_ path: String) { lock.withLock { _restored.append(path) } }
+        func approve(_ plan: TidyPlan) { lock.withLock { _approved.append(plan.id) } }
     }
 
     private final class Fixture {
@@ -60,6 +63,8 @@ struct HeadlessTests {
                 at: scratch.appending(path: "projector"), withIntermediateDirectories: true)
             var policy = TidyPolicy()
             policy.automatic = automatic
+            // Rules that are automatic only by default act unattended once the person has consented.
+            policy.consented = ["scratch", "elsewhere"]
             try policy.save(to: policyFile)
         }
         deinit { try? FileManager.default.removeItem(at: root) }
@@ -127,7 +132,12 @@ struct HeadlessTests {
                     let survey = TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
                     return (survey, TidyRun(id: "run-0", trigger: trigger, started: context.now))
                 },
-                runs: { runs }, restore: { calls.restore($0.original) }, reclaimed: { _ in 0 },
+                runs: { runs },
+                restore: { entries in
+                    entries.forEach { calls.restore($0.original) }
+                    return [:]
+                },
+                approve: { calls.approve($0) }, reclaimed: { _ in 0 },
                 free: { 1 << 30 },
                 schedule: { "off" }, attended: { attended },
                 confirm: {
@@ -309,9 +319,11 @@ struct HeadlessTests {
         let prompt = try #require(fixture.calls.prompts.last)
         #expect(prompt.contains("checkouts") && !prompt.contains(".build"))
         #expect(fixture.calls.applied.count == 1)
+        #expect(fixture.calls.approved.isEmpty)
         fixture.approves = true
         #expect(await fixture.tidier.apply(mixed, by: .commandLine).code == HeadlessReport.done)
         #expect(fixture.calls.applied.last?.0.findings.count == 3)
+        #expect(fixture.calls.approved == [mixed])
 
         // Automatic findings need no one, as with --tidy.
         fixture.attended = false
@@ -351,6 +363,40 @@ struct HeadlessTests {
         #expect(await fixture.tidier.tidy(trigger: .scheduled, scope: nil).code == HeadlessReport.nothing)
         #expect(await fixture.tidier.tidy(trigger: .mcp, scope: nil).code == HeadlessReport.refused)
         #expect(fixture.calls.contexts == 0)
+    }
+
+    /// The engine takes `tidy.lock` itself while it acts; a second descriptor in this process would be refused.
+    @Test func headlessRunsLeaveTheLockToTheEngine() async throws {
+        let fixture = try Fixture()
+        var environment = fixture.environment
+        let support = fixture.support
+        let free = Calls()
+        environment.apply = { plan, trigger, context in
+            if let descriptor = try? FileLock.attempt(FileLock.runs(in: support)) {
+                FileLock.release(descriptor)
+                free.apply(plan, trigger)
+            }
+            return TidyRun(id: "run-1", trigger: trigger, started: context.now)
+        }
+        let tidier = Tidier(environment: environment)
+        _ = await tidier.tidy(trigger: .hook, scope: fixture.scratch.appending(path: "project").path)
+        let id = try #require(
+            try object(await tidier.plan(rules: ["scratch"], scope: nil, creator: .cli))["plan"] as? String)
+        _ = await tidier.apply(id, by: .commandLine)
+        #expect(free.applied.count == 2)
+    }
+
+    @Test func aRunThatFindsTheEngineBusyYields() async throws {
+        let fixture = try Fixture()
+        var environment = fixture.environment
+        environment.apply = { _, trigger, context in
+            var run = TidyRun(id: "run-1", trigger: trigger, started: context.now)
+            run.skipped = [.busy]
+            return run
+        }
+        let report = await Tidier(environment: environment).tidy(
+            trigger: .hook, scope: fixture.scratch.appending(path: "project").path)
+        #expect(report.code == HeadlessReport.nothing)
     }
 
     @Test func undoRestoresOneUnambiguousRun() async throws {
@@ -479,7 +525,7 @@ struct HeadlessTests {
         #expect(
             Set(tools.compactMap { $0["name"] as? String }) == [
                 "tidy_status", "tidy_plan", "tidy_apply", "explain_path", "protect_path", "list_rules",
-                "worktrees",
+                "worktrees", "usage_summary",
             ])
         for tool in tools {
             #expect((tool["inputSchema"] as? [String: Any])?["additionalProperties"] as? Bool == false)
@@ -560,5 +606,87 @@ struct HeadlessTests {
         #expect(codexHook["type"] as? String == "command")
         #expect(
             codexHook["command"] as? String == "'/m' --tidy --trigger hook --scope \"$PWD\" >/dev/null 2>&1")
+    }
+
+    // MARK: Usage
+
+    @Test func usageParsesItsRangeAndRejectsOthers() throws {
+        #expect(try Headless.parse(["--usage"]) == .usage(json: false, range: .week))
+        #expect(
+            try Headless.parse(["--usage", "--range", "24h", "--json"]) == .usage(json: true, range: .hours))
+        #expect(try Headless.parse(["--usage", "--range", "90d"]) == .usage(json: false, range: .quarter))
+        #expect(throws: (any Error).self) { try Headless.parse(["--usage", "--range", "1y"]) }
+        #expect(throws: (any Error).self) {
+            try Headless.parse(["--usage", "--range", "7d", "--range", "30d"])
+        }
+        #expect(throws: (any Error).self) { try Headless.parse(["--usage", "--fresh"]) }
+    }
+
+    @Test func usageIsRefusedWhileReadingIsOff() async throws {
+        let fixture = try Fixture()
+        var environment = fixture.environment
+        environment.usage = { nil }
+        let report = await Tidier(environment: environment).usage(range: .week)
+        #expect(report.code == HeadlessReport.refused)
+    }
+
+    @Test func usageSummarizesCountsPricesAndLimits() async throws {
+        let fixture = try Fixture()
+        let now = fixture.now
+        let hour = try #require(Calendar.current.dateInterval(of: .hour, for: now)?.start)
+        let snapshot = UsageSnapshot(
+            samples: [
+                UsageSample(
+                    provider: .codex, model: "gpt-5.5", hour: hour, session: "a",
+                    tokens: TokenCounts(input: 1_000_000, cached: 2_000_000, output: 100_000), source: .codexApp
+                ),
+                UsageSample(
+                    provider: .claude, model: "private-model", hour: hour.addingTimeInterval(-3_600),
+                    session: "b",
+                    tokens: TokenCounts(input: 10, output: 5), source: .claudeCode),
+                UsageSample(
+                    provider: .codex, model: "gpt-5.5", hour: hour.addingTimeInterval(-40 * 86_400),
+                    session: "c",
+                    tokens: TokenCounts(input: 99), source: .codexCLI),
+            ],
+            scannedAt: now, providers: [.codex, .claude],
+            codexLimits: [
+                CodexLimit(
+                    windowMinutes: 300, usedPercent: 10, resetsAt: now.addingTimeInterval(600), observedAt: now),
+                CodexLimit(
+                    windowMinutes: 10_080, usedPercent: 100, resetsAt: now.addingTimeInterval(9_000),
+                    observedAt: now),
+            ],
+            claudeLimits: [
+                ClaudeLimitHit(
+                    name: "weekly", hitAt: now.addingTimeInterval(-60), resetsAt: now.addingTimeInterval(60))
+            ])
+        var environment = fixture.environment
+        environment.usage = { HeadlessUsage(snapshot: snapshot) }
+        let report = await Tidier(environment: environment).usage(range: .week)
+        #expect(report.code == HeadlessReport.done)
+        let object = try #require(
+            JSONSerialization.jsonObject(with: Data(report.json.utf8)) as? [String: Any])
+        #expect(object["range"] as? String == "7d")
+        #expect((object["tokens"] as? [String: Any])?["total"] as? Int == 3_100_015)
+        #expect(object["sessions"] as? Int == 2)
+        #expect(object["unpricedTokens"] as? Int == 15)
+        // gpt-5.5: 1M input at $5, 2M cached at $0.50 and 100k output at $30.
+        #expect(object["estimateUSD"] as? Double == 9)
+        let models = try #require(object["models"] as? [[String: Any]])
+        #expect(models.first?["model"] as? String == "gpt-5.5")
+        let limits = try #require(object["limits"] as? [String: Any])
+        let codex = try #require(limits["codex"] as? [[String: Any]])
+        #expect(codex.first?["blocked"] as? Bool == true)
+        #expect(codex.first?["usedPercent"] as? Double == 100)
+        #expect((limits["claude"] as? [[String: Any]])?.first?["name"] as? String == "weekly")
+        #expect(report.text.contains("not a bill"))
+
+        let empty = await Tidier(environment: environment).usage(range: .hours)
+        #expect(empty.code == HeadlessReport.done || empty.code == HeadlessReport.nothing)
+        let mcp = await MCPServer.call("usage_summary", ["range": "30d"], Tidier(environment: environment))
+        #expect(mcp["isError"] as? Bool == false)
+        let refused = await MCPServer.call("usage_summary", ["range": "1y"], Tidier(environment: environment))
+        #expect(refused["isError"] as? Bool == true)
     }
 }

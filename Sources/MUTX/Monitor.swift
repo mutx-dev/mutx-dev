@@ -102,6 +102,8 @@ final class Monitor {
     private let worker: StorageWorker
     private var reader: UsageReader?
     @ObservationIgnored private var scan: Task<Void, Never>?
+    /// Usage is read beside the storage scan, not after it, so the Usage page never waits on disk measurement.
+    @ObservationIgnored private var usageScan: Task<Void, Never>?
     @ObservationIgnored private var timer: Task<Void, Never>?
     private var ticket = 0
     private var started = false
@@ -166,6 +168,7 @@ final class Monitor {
     func stop() {
         ticket += 1
         scan?.cancel()
+        usageScan?.cancel()
         timer?.cancel()
         phase = nil
         started = false
@@ -183,6 +186,7 @@ final class Monitor {
             usage = nil
             reader = nil
             usageFilter = nil
+            if options?.usage == true { UsageReader.forget() }
         }
         if !next.bollard { activity = nil; bollardError = nil }
         if next.alerts != options?.alerts || next.freeGB != options?.freeGB
@@ -225,6 +229,7 @@ final class Monitor {
         defaults.removeObject(forKey: "monitor.options")
         usage = nil
         reader = nil
+        UsageReader.forget()
         storage = nil
         progress = nil
         storageFilter = nil
@@ -252,6 +257,7 @@ final class Monitor {
         streamed = (earlier, locations, [])
         progress = StorageProgress(total: locations.count)
         if freeBytes == nil { freeBytes = earlier?.available }
+        if options.usage { readUsage(ticket: id) }
         scan = Task(priority: .utility) {
             defer {
                 if id == ticket {
@@ -291,19 +297,36 @@ final class Monitor {
                         bollardError = error.localizedDescription
                     }
                 }
-                if options.usage {
-                    phase = "Reading local token counts"
-                    let source = reader ?? UsageReader(home: home)
-                    reader = source
-                    let snapshot = try await source.read()
-                    try Task.checkCancellation()
-                    guard id == ticket else { return }
-                    usage = snapshot
-                }
             } catch {
                 if !Task.isCancelled, id == ticket { warnings.append(error.localizedDescription) }
                 // A failed scan must not leave half-measured rows labelled as current.
                 if id == ticket, storage?.pending.isEmpty == false { storage = earlier }
+            }
+        }
+    }
+
+    /// Shows the persisted totals at once, streams partial totals only when there are none, then the full read.
+    private func readUsage(ticket id: Int) {
+        let source = reader ?? UsageReader(home: home)
+        reader = source
+        usageScan?.cancel()
+        usageScan = Task(priority: .utility) {
+            if usage == nil, let stored = await source.cached() {
+                guard id == ticket else { return }
+                usage = stored
+            }
+            do {
+                let snapshot = try await source.read { partial in
+                    Task { @MainActor in
+                        guard id == self.ticket, self.usage?.isLoading != false else { return }
+                        self.usage = partial
+                    }
+                }
+                try Task.checkCancellation()
+                guard id == ticket else { return }
+                usage = snapshot
+            } catch {
+                if !Task.isCancelled, id == ticket { warnings.append(error.localizedDescription) }
             }
         }
     }

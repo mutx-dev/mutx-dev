@@ -29,6 +29,13 @@ enum Readout {
         return value.formatted(.currency(code: "USD").locale(Locale(identifier: "en_US")))
     }
 
+    /// Axis labels: whole dollars once they are large enough to read without cents.
+    static func axisUSD(_ value: Double) -> String {
+        guard value.isFinite else { return "—" }
+        let style = FloatingPointFormatStyle<Double>.Currency(code: "USD", locale: Locale(identifier: "en_US"))
+        return value >= 10 ? value.formatted(style.precision(.fractionLength(0))) : value.formatted(style)
+    }
+
     static func percent(_ value: Double, of whole: Double) -> String {
         guard whole > 0, whole.isFinite else { return "—" }
         return (value / whole).formatted(.percent.precision(.fractionLength(0...1)))

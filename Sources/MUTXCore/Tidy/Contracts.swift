@@ -41,7 +41,8 @@ package struct TidyAction: Codable, Sendable, Hashable {
     package enum Kind: String, Codable, Sendable {
         /// Move to Finder Trash with a receipt. Purged after the grace period when the policy allows.
         case trash
-        /// `git worktree remove` for a clean linked worktree. `arguments[0]` is the repository's common Git directory.
+        /// A clean linked worktree: its folder, then Git's record of it, go to Trash after the state recorded at
+        /// plan time is checked again. `arguments[0]` is the repository's common Git directory.
         case removeWorktree
         /// `git worktree prune --expire …` in `arguments[0]` (common Git directory). Removes admin data only.
         case pruneWorktrees
@@ -254,6 +255,8 @@ package struct TidyRun: Codable, Sendable, Identifiable {
             self.finding = finding
             self.reason = reason
         }
+        /// The only skip of a run that found another tidy holding the lock.
+        package static let busy = Self(finding: "", reason: "Another tidy is running.")
     }
     package let id: String
     package let trigger: TidyTrigger
@@ -270,4 +273,6 @@ package struct TidyRun: Codable, Sendable, Identifiable {
         skipped = []
     }
     package var bytes: Int64 { entries.reduce(0) { $0 &+ $1.bytes } }
+    /// True when the run did nothing because another tidy held the lock.
+    package var busy: Bool { entries.isEmpty && skipped == [.busy] }
 }

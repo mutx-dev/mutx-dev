@@ -51,13 +51,13 @@ A finding qualifies only if all of these hold:
 **Actions by kind:**
 
 - `trash`: Finder Trash, with a persistent receipt.
-- `removeWorktree`: `git worktree remove`, without `--force`. Git itself refuses dirty trees. The receipt keeps the exact `git worktree add` line.
+- `removeWorktree`: for a clean linked worktree. At plan time MUTX records its commit, branch and a hash of `git status`. Just before acting, under a per-repository lock, it recomputes them, and it refuses if anything changed or Git is mid-operation. It then moves the folder to Trash, then Git's record of the worktree, but only if a dry-run prune lists exactly that entry. It never runs a real prune, `git clean` or `--force`. Undo puts the record back, then the folder, then runs `git worktree repair`.
 - `pruneWorktrees`: removes admin data only.
 - `command`: a short allowlist of vendor commands, such as `xcrun simctl delete <udid>`.
 
 **Grace:** items trashed by automatic runs stay in Trash for `policy.graceHours` (72 by default). After that, MUTX permanently removes only the items it moved itself, matched by identity. Items a person trashed after review stay until the person empties Trash.
 
-**Journal:** `~/Library/Application Support/MUTX/journal.jsonl`, append-only. Undo works across restarts. The journal never stores file contents, commands from repositories or transcripts.
+**Journal:** `~/Library/Application Support/dev.mutx.desktop/journal.jsonl`, append-only. Undo works across restarts. The journal never stores file contents, commands from repositories or transcripts.
 
 ## Surfaces
 
@@ -72,7 +72,7 @@ A finding qualifies only if all of these hold:
   - `tidy_status`, `tidy_plan`, `tidy_apply` (automatic findings only, unless a plan id from a person is given)
   - `explain_path`, `protect_path`, `worktrees`
 - **Hooks:** a harness can run `mutx --tidy --trigger hook --scope <cwd>` when a session ends. That cleans what the session left behind, deterministically, with no model call.
-- **Bollard:** MUTX reads `bollard --json` workload directories, including project roots and every member's working directory. Bollard can read `~/Library/Application Support/MUTX/status.json` to show reclaimable bytes per project.
+- **Bollard:** MUTX reads `bollard --json` workload directories, including project roots and every member's working directory. Bollard can read `~/Library/Application Support/dev.mutx.desktop/status.json` to show reclaimable bytes per project.
 
 ## Coverage
 

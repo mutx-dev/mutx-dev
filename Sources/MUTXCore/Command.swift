@@ -175,15 +175,17 @@ enum Command {
                 case EVFILT_USER: throw CancellationError()
                 case EVFILT_PROC: exited = true
                 case EVFILT_WRITE:
-                    let written = input.withUnsafeBytes { bytes in
-                        Darwin.write(fd, bytes.baseAddress! + offset, input.count - offset)
+                    // Read errno inside the closure: releasing the buffer afterwards may overwrite it.
+                    let (written, code) = input.withUnsafeBytes { bytes in
+                        let written = Darwin.write(fd, bytes.baseAddress! + offset, input.count - offset)
+                        return (written, written < 0 ? errno : 0)
                     }
                     if written > 0 {
                         offset += written
-                    } else if written < 0 && errno != EPIPE && errno != EAGAIN && errno != EINTR {
-                        throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                    } else if written < 0 && code != EPIPE && code != EAGAIN && code != EINTR {
+                        throw POSIXError(.init(rawValue: code) ?? .EIO)
                     }
-                    if offset == input.count || (written < 0 && errno == EPIPE) { try writer.close() }
+                    if offset == input.count || code == EPIPE { try writer.close() }
                 default:
                     if event.data == 0 {
                         try readers.removeValue(forKey: fd)?.close()

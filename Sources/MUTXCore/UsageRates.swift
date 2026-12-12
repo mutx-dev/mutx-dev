@@ -1,21 +1,52 @@
 /// USD per million tokens. A missing cache-write rate means the duration is unsupported.
+/// `fast` multiplies every rate for Fast mode (Codex's former priority tier); nil means fast use is unpriced.
 public struct ModelRate: Codable, Equatable, Sendable {
     public var input: Double
     public var cached: Double
     public var write5m: Double?
     public var write1h: Double?
     public var output: Double
+    public var fast: Double?
 
-    public init(input: Double, cached: Double, write5m: Double? = nil, write1h: Double? = nil, output: Double) {
+    public init(
+        input: Double, cached: Double, write5m: Double? = nil, write1h: Double? = nil, output: Double,
+        fast: Double? = nil
+    ) {
         self.input = input
         self.cached = cached
         self.write5m = write5m
         self.write1h = write1h
         self.output = output
+        self.fast = fast
     }
 
     public var isValid: Bool {
-        [input, cached, write5m ?? 0, write1h ?? 0, output].allSatisfy { $0.isFinite && $0 >= 0 }
+        [input, cached, write5m ?? 0, write1h ?? 0, output, fast ?? 1].allSatisfy { $0.isFinite && $0 >= 0 }
+    }
+}
+
+/// One estimate split by token type. Cache writes combine both lifetimes.
+public struct UsageCost: Equatable, Sendable {
+    public var input = 0.0
+    public var cacheRead = 0.0
+    public var cacheWrite = 0.0
+    public var output = 0.0
+    /// What cached input would have cost as fresh input, less what it cost.
+    public var cacheSavings = 0.0
+    /// The cost above the standard rate for Fast mode.
+    public var premium = 0.0
+
+    public init() {}
+
+    public var total: Double { input + cacheRead + cacheWrite + output }
+
+    public static func += (lhs: inout UsageCost, rhs: UsageCost) {
+        lhs.input += rhs.input
+        lhs.cacheRead += rhs.cacheRead
+        lhs.cacheWrite += rhs.cacheWrite
+        lhs.output += rhs.output
+        lhs.cacheSavings += rhs.cacheSavings
+        lhs.premium += rhs.premium
     }
 }
 
@@ -45,6 +76,19 @@ public struct UsageRates: Sendable {
         if let custom = overrides[Self.key(provider: provider, model: model)] {
             return custom.isValid ? custom : nil
         }
+        guard var rate = standard(provider: provider, model: model) else { return nil }
+        switch provider {
+        // Fast mode, formerly priority processing, is billed at twice every rate.
+        case .codex: rate.fast = 2
+        case .claude:
+            if ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5", "claude-opus-5"].contains(model) {
+                rate.fast = 2
+            }
+        }
+        return rate
+    }
+
+    private func standard(provider: AgentProvider, model: String) -> ModelRate? {
         switch provider {
         case .codex:
             return switch model {
@@ -98,16 +142,37 @@ public struct UsageRates: Sendable {
     }
 
     /// Returns unrounded USD for disjoint token counts. An unknown price must never count as free usage.
-    public func estimate(provider: AgentProvider, model: String, tokens: TokenCounts) -> Double? {
+    public func estimate(
+        provider: AgentProvider, model: String, tokens: TokenCounts, speed: UsageSpeed = .standard
+    ) -> Double? {
+        cost(provider: provider, model: model, tokens: tokens, speed: speed)?.total
+    }
+
+    /// The estimate split by token type, with cache savings and the Fast mode premium.
+    public func cost(
+        provider: AgentProvider, model: String, tokens: TokenCounts, speed: UsageSpeed = .standard
+    ) -> UsageCost? {
         guard let rate = rate(provider: provider, model: model),
             tokens.input >= 0, tokens.cached >= 0, tokens.write5m >= 0, tokens.write1h >= 0, tokens.output >= 0,
             tokens.write5m == 0 || rate.write5m != nil,
             tokens.write1h == 0 || rate.write1h != nil
         else { return nil }
-        let cost =
-            Double(tokens.input) * rate.input + Double(tokens.cached) * rate.cached
-            + Double(tokens.write5m) * (rate.write5m ?? 0) + Double(tokens.write1h) * (rate.write1h ?? 0)
-            + Double(tokens.output) * rate.output
-        return cost.isFinite ? cost / 1_000_000 : nil
+        let factor: Double
+        switch speed {
+        case .standard: factor = 1
+        case .fast:
+            guard let fast = rate.fast else { return nil }
+            factor = fast
+        }
+        func usd(_ count: Int64, _ rate: Double) -> Double { Double(count) * rate / 1_000_000 * factor }
+        var cost = UsageCost()
+        cost.input = usd(tokens.input, rate.input)
+        cost.cacheRead = usd(tokens.cached, rate.cached)
+        cost.cacheWrite = usd(tokens.write5m, rate.write5m ?? 0) + usd(tokens.write1h, rate.write1h ?? 0)
+        cost.output = usd(tokens.output, rate.output)
+        cost.cacheSavings = usd(tokens.cached, max(0, rate.input - rate.cached))
+        cost.premium = factor > 1 ? cost.total * (factor - 1) / factor : 0
+        guard [cost.total, cost.cacheSavings, cost.premium].allSatisfy(\.isFinite) else { return nil }
+        return cost
     }
 }
