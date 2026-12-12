@@ -64,18 +64,20 @@ extension AgentRule {
         context.home.appending(path: ".codex/worktrees")
     }
 
-    static let npxCache = AgentRule(
-        id: "npx-cache", title: "npx package installs",
-        summary: "Packages that npx installed into ~/.npm/_npx, such as MCP servers, unused for two weeks.",
-        group: .caches, safety: .recoverable, hours: 336, roots: { [npxFolder($0)] },
-        scan: { context in children(of: npxFolder(context)) { isHex($0) } },
-        evidence: { url, context in
-            guard isChild(url, of: npxFolder(context)), isHex(url.lastPathComponent), let item = info(url),
-                isDirectory(item)
-            else { return nil }
-            return AgentEvidence(
-                owner: "npm", reason: "npx downloads this package again the next time it runs.")
-        })
+    static func npxCache(programs: @escaping @Sendable () -> [String]? = AgentPrograms.running) -> AgentRule {
+        AgentRule(
+            id: "npx-cache", title: "npx package installs",
+            summary: "Packages that npx installed into ~/.npm/_npx, such as MCP servers, unused for two weeks.",
+            group: .caches, safety: .recoverable, hours: 336, programs: programs, roots: { [npxFolder($0)] },
+            scan: { context in children(of: npxFolder(context)) { isHex($0) } },
+            evidence: { url, context in
+                guard isChild(url, of: npxFolder(context)), isHex(url.lastPathComponent), let item = info(url),
+                    isDirectory(item)
+                else { return nil }
+                return AgentEvidence(
+                    owner: "npm", reason: "npx downloads this package again the next time it runs.")
+            })
+    }
 
     static func npxFolder(_ context: TidyContext) -> URL { context.home.appending(path: ".npm/_npx") }
 
@@ -83,23 +85,29 @@ extension AgentRule {
         name.utf8.count >= 8 && name.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    static let codexRuntimeReleases = AgentRule(
-        id: "codex-runtime-releases", title: "Old Codex releases",
-        summary: "Codex standalone releases other than the current one and the newest previous one.",
-        group: .caches, safety: .recoverable, hours: 168, roots: { [codexReleases($0)] },
-        scan: { context in children(of: codexReleases(context)) { isVersion($0) } },
-        evidence: { url, context in
-            let releases = codexReleases(context)
-            let name = url.lastPathComponent
-            guard isChild(url, of: releases), isVersion(name), let item = info(url), isDirectory(item),
-                let current = currentCodexRelease(releases)
-            else { return nil }
-            let others = names(in: releases).filter { isVersion($0) && $0 != current }
-                .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
-            guard name != current, name != others.first else { return nil }
-            return AgentEvidence(
-                owner: "Codex", reason: "Codex runs \(current) and keeps \(others.first ?? name) for rollback.")
-        })
+    static func codexRuntimeReleases(programs: @escaping @Sendable () -> [String]? = AgentPrograms.running)
+        -> AgentRule
+    {
+        AgentRule(
+            id: "codex-runtime-releases", title: "Old Codex releases",
+            summary: "Codex standalone releases other than the current one and the newest previous one.",
+            group: .caches, safety: .recoverable, hours: 168, programs: programs,
+            roots: { [codexReleases($0)] },
+            scan: { context in children(of: codexReleases(context)) { isVersion($0) } },
+            evidence: { url, context in
+                let releases = codexReleases(context)
+                let name = url.lastPathComponent
+                guard isChild(url, of: releases), isVersion(name), let item = info(url), isDirectory(item),
+                    let current = currentCodexRelease(releases)
+                else { return nil }
+                let others = names(in: releases).filter { isVersion($0) && $0 != current }
+                    .sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+                guard name != current, name != others.first else { return nil }
+                return AgentEvidence(
+                    owner: "Codex",
+                    reason: "Codex runs \(current) and keeps \(others.first ?? name) for rollback.")
+            })
+    }
 
     static func codexReleases(_ context: TidyContext) -> URL {
         context.home.appending(path: ".codex/packages/standalone/releases")
