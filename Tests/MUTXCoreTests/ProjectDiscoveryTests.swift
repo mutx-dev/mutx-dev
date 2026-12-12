@@ -11,6 +11,37 @@ struct ProjectDiscoveryTests {
         return git
     }
 
+    @Test func emptyRepositoryKeepsItsIdentityAndOriginThroughTheFirstCommit() async throws {
+        let scratch = try Scratch()
+        defer { withExtendedLifetime(scratch) {} }
+        let git = Git(at: scratch.url)
+        try await git.text("init", "--template=", "-q", "-b", "main")
+        try await git.text("config", "remote.origin.url", "https://github.com/Studio/New.git")
+        try Data("Start".utf8).write(to: scratch.url.appendingPathComponent("README"))
+        try await git.text("add", "README")
+        let empty = try await ProjectDiscovery.scan(roots: [scratch.url, scratch.url])
+        let project = try #require(empty.projects.first)
+        #expect(empty.projects.count == 1)
+        #expect(empty.skipped == 0)
+        #expect(empty.missingByProject.isEmpty)
+        #expect(project.worktrees.isEmpty)
+        #expect(project.id == scratch.url.appendingPathComponent(".git").resolvingSymlinksInPath().path)
+        #expect(project.name == scratch.url.lastPathComponent)
+        #expect(project.folder.path == scratch.url.resolvingSymlinksInPath().path)
+        #expect(project.githubName == "Studio/New")
+
+        try await git.text("commit", "-qm", "Start")
+        let head = try await git.text("rev-parse", "HEAD")
+        let refreshed = try await ProjectDiscovery.resolve([project.folder])
+        let committed = try #require(refreshed.projects.first)
+        #expect(refreshed.skipped == 0)
+        #expect(refreshed.missingByProject.isEmpty)
+        #expect(committed.id == project.id)
+        #expect(committed.githubName == project.githubName)
+        #expect(committed.worktrees.map(\.branch) == ["main"])
+        #expect(committed.worktrees.map(\.head) == [head])
+    }
+
     @Test func linkedCheckoutFindsTheWholeProjectAndRefreshesMissingWorktrees() async throws {
         let scratch = try Scratch()
         defer { withExtendedLifetime(scratch) {} }
@@ -44,10 +75,39 @@ struct ProjectDiscoveryTests {
         let third = try await ProjectDiscovery.scan(roots: [scratch.url, main, linked])
         #expect(third.projects == first.projects)
         #expect(third.skipped == 1)
+        #expect(third.missingByProject == [project.id: 1])
         try await git.text("worktree", "prune", "--expire=now")
         let pruned = try await ProjectDiscovery.scan(roots: [root])
         #expect(pruned.projects == first.projects)
         #expect(pruned.skipped == 0)
+        #expect(pruned.missingByProject.isEmpty)
+    }
+
+    @Test func countsUnavailableCheckoutsOncePerProjectAndKeepsBrokenRepositoriesSeparate() async throws {
+        let scratch = try Scratch()
+        defer { withExtendedLifetime(scratch) {} }
+        let root = scratch.url
+        let first = try await checkout(root.appendingPathComponent("first"))
+        let second = try await checkout(root.appendingPathComponent("second"))
+        for (index, git) in [first, second, first].enumerated() {
+            let missing = root.appendingPathComponent("missing-\(index)")
+            try await git.text("worktree", "add", "-q", "--detach", missing.path)
+            try FileManager.default.removeItem(at: missing)
+        }
+        let broken = root.appendingPathComponent("broken")
+        try FileManager.default.createDirectory(at: broken, withIntermediateDirectories: false)
+        try Data("broken".utf8).write(to: broken.appendingPathComponent(".git"))
+        let scanned = try await ProjectDiscovery.scan(roots: [root, root, first.directory, broken])
+        let firstID = first.directory.appendingPathComponent(".git").resolvingSymlinksInPath().path
+        let secondID = second.directory.appendingPathComponent(".git").resolvingSymlinksInPath().path
+        #expect(scanned.projects.map(\.id) == [firstID, secondID])
+        #expect(scanned.skipped == 4)
+        #expect(scanned.missingByProject == [firstID: 2, secondID: 1])
+
+        let partial = try await ProjectDiscovery.resolve([second.directory, broken, second.directory, broken])
+        #expect(partial.projects.map(\.id) == [secondID])
+        #expect(partial.skipped == 2)
+        #expect(partial.missingByProject == [secondID: 1])
     }
 
     @Test func skipsDependencyTreesHiddenFoldersSymlinksAndGitInternals() async throws {
@@ -81,6 +141,7 @@ struct ProjectDiscoveryTests {
         let result = try await ProjectDiscovery.scan(roots: [root, missing, missing])
         #expect(result.projects.map(\.name) == ["valid"])
         #expect(result.skipped == 2)
+        #expect(result.missingByProject.isEmpty)
     }
 
     @Test func readsOnlyTheGitHubOwnerAndRepositoryFromOrigin() async throws {

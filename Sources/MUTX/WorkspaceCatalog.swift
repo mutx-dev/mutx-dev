@@ -17,6 +17,7 @@ final class WorkspaceCatalog {
     private(set) var localError: String?
     private(set) var githubError: String?
     private(set) var progress: String?
+    var cloneChoices = Set<String>()
     var cloneReport: String?
     var selectedID: String?
     var onGitHub = false
@@ -29,6 +30,7 @@ final class WorkspaceCatalog {
     @ObservationIgnored private var watched = Set<String>()
     @ObservationIgnored private var fullScan = false
     @ObservationIgnored private var pending = Set<String>()
+    @ObservationIgnored private var missingByProject = [String: Int]()
     @ObservationIgnored private var debounce: Task<Void, Never>?
     @ObservationIgnored private var local: Task<Void, Never>?
     @ObservationIgnored private var remote: Task<Void, Never>?
@@ -87,6 +89,8 @@ final class WorkspaceCatalog {
         fullScan = false
         pending = []
         repositories = []
+        if !github { cloneChoices = [] }
+        missingByProject = [:]
         githubError = nil
         localError = nil
         skipped = 0
@@ -137,11 +141,16 @@ final class WorkspaceCatalog {
                 if all {
                     next = found.projects
                     skipped = found.skipped
+                    missingByProject = found.missingByProject
                     if skipped == 0 && !pins.isEmpty {
                         pins.formIntersection(next.map(\.id))
                         defaults.set(pins.sorted(), forKey: "workspace.pins")
                     }
-                } else if found.skipped == 0, Set(found.projects.map(\.id)) == changed {
+                } else if Set(found.projects.map(\.id)) == changed {
+                    for id in changed {
+                        skipped += (found.missingByProject[id] ?? 0) - (missingByProject[id] ?? 0)
+                        missingByProject[id] = found.missingByProject[id]
+                    }
                     let updates = Dictionary(uniqueKeysWithValues: found.projects.map { ($0.id, $0) })
                     next = projects.map { updates[$0.id] ?? $0 }
                 } else {
@@ -154,6 +163,9 @@ final class WorkspaceCatalog {
                     newCheckouts = newCheckouts.intersection(after).union(after.subtracting(before))
                 }
                 projects = next
+                if !cloneChoices.isEmpty {
+                    cloneChoices.subtract(next.compactMap { $0.githubName?.lowercased() })
+                }
                 loaded = true
                 observe()
             } catch {
@@ -190,7 +202,7 @@ final class WorkspaceCatalog {
     private func changed(_ change: WorkspaceEvents) {
         guard live, !roots.isEmpty else { return }
         let ids = Set(projects.map(\.id))
-        if change.rescan || skipped > 0 || !change.gitDirectories.isSubset(of: ids) {
+        if change.rescan || !change.gitDirectories.isSubset(of: ids) {
             fullScan = true
         } else {
             pending.formUnion(change.gitDirectories)
@@ -208,16 +220,17 @@ final class WorkspaceCatalog {
         newCheckouts.subtract(checkouts.map(\.id))
     }
 
-    func fetchGitHub() {
+    func fetchGitHub(using request: @escaping @Sendable () async throws -> [GitHubRepo] = GitHub.repositories) {
         guard !stopped, connected, !fetching, !cloning else { return }
         timer?.cancel()
         fetching = true
         githubError = nil
         remote = Task {
             do {
-                let result = try await GitHub.repositories()
+                let result = try await request()
                 try Task.checkCancellation()
                 repositories = result
+                cloneChoices.formIntersection(result.map(\.id))
             } catch {
                 guard !Task.isCancelled else { return }
                 repositories = []
@@ -237,8 +250,17 @@ final class WorkspaceCatalog {
         }
     }
 
-    func clone(_ choices: [GitHubRepo], into destination: URL) {
-        guard connected, !choices.isEmpty, !cloning, !fetching else { return }
+    func clone(
+        _ choices: [GitHubRepo], into destination: URL,
+        using checkout: @escaping @Sendable (GitHubRepo, URL) async throws -> URL = GitHub.clone
+    ) {
+        guard !stopped, connected, !choices.isEmpty, !cloning else { return }
+        guard !fetching, !scanning, githubError == nil, Set(choices).isSubset(of: repositories),
+            Set(choices.map(\.id)).isSubset(of: cloneChoices)
+        else {
+            cloneReport = "The workspace changed. Review your selection and try again."
+            return
+        }
         let folder = destination.standardizedFileURL.resolvingSymlinksInPath()
         timer?.cancel()
         progress = "Preparing to clone…"
@@ -249,7 +271,10 @@ final class WorkspaceCatalog {
             for (index, repo) in choices.enumerated() {
                 if Task.isCancelled { break }
                 progress = "Cloning \(index + 1) of \(choices.count) · \(repo.fullName)"
-                do { completed.append(try await GitHub.clone(repo, into: folder)) } catch {
+                do {
+                    completed.append(try await checkout(repo, folder))
+                    cloneChoices.remove(repo.id)
+                } catch {
                     if Task.isCancelled { break }
                     failures.append("\(repo.fullName) — \(error.localizedDescription)")
                 }
@@ -265,7 +290,7 @@ final class WorkspaceCatalog {
                 }
                 defaults.set(roots.map(\.path), forKey: "workspace.roots")
                 observe()
-                selectedID = completed.first?.appendingPathComponent(".git").path
+                if onGitHub { selectedID = completed.first?.appendingPathComponent(".git").path }
             }
             let stopped = Task.isCancelled ? "Stopped. " : ""
             cloneReport = (["\(stopped)Cloned \(completed.count) of \(choices.count)."] + failures).joined(
