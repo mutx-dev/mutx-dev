@@ -41,64 +41,6 @@ private struct SourceSelection: View {
     }
 }
 
-struct StartMonitoring: View {
-    @Environment(Studio.self) private var studio
-    @Environment(Monitor.self) private var monitor
-    @State private var draft = MonitorOptions()
-
-    var body: some View {
-        GeometryReader { geo in
-            HStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack(spacing: 9) {
-                        Brand(size: 31)
-                        Text("MUTX").font(.system(size: 22, weight: .bold)).tracking(1.5)
-                    }
-                    Spacer()
-                    Text("Where did the\ndisk space go?")
-                        .font(.system(size: min(geo.size.width * 0.051, 72), weight: .semibold))
-                        .lineSpacing(-5).tracking(-2.2).minimumScaleFactor(0.65)
-                    Text("See what’s growing while you work. Review files before moving anything to Trash.")
-                        .foregroundStyle(Color(rgb: 0xC6C6C3)).font(.system(size: 16)).lineSpacing(4)
-                        .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 350, alignment: .leading)
-                }
-                .foregroundStyle(.white)
-                .padding(.horizontal, min(geo.size.width * 0.045, 65)).padding(.vertical, 56)
-                .frame(width: geo.size.width * 0.46, height: geo.size.height, alignment: .leading)
-                .background { WelcomeArt() }.clipped()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 18) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("Choose what to measure").font(.system(size: 25, weight: .semibold)).tracking(
-                                -0.7)
-                            Text("Storage uses file sizes and dates. Everything stays on your Mac.")
-                                .foregroundStyle(Ink.muted).lineSpacing(2).fixedSize(
-                                    horizontal: false, vertical: true)
-                        }
-                        SourceSelection(options: $draft)
-                        Divider()
-                        UsagePermission(enabled: $draft.usage)
-                        Toggle("Keep MUTX in the menu bar when I close the window", isOn: $draft.menuBar)
-                            .toggleStyle(.checkbox)
-                        HStack(spacing: 20) {
-                            Button("Start measuring") {
-                                studio.section = draft.selected.isEmpty ? .usage : .storage
-                                monitor.configure(draft)
-                            }.buttonStyle(PrimaryAction(emphasized: true)).disabled(!draft.canScan)
-                                .keyboardShortcut(.defaultAction)
-                            Button("Open Git projects") { studio.section = .projects }
-                                .buttonStyle(.plain).foregroundStyle(Ink.muted)
-                        }.padding(.top, 5)
-                    }
-                    .tint(Ink.orange).frame(maxWidth: 390, alignment: .leading)
-                    .padding(.horizontal, 34).padding(.vertical, 38)
-                    .frame(maxWidth: .infinity, minHeight: geo.size.height)
-                }
-            }.background(Ink.paper)
-        }
-    }
-}
-
 private struct UsagePermission: View {
     @Binding var enabled: Bool
 
@@ -117,11 +59,15 @@ private struct UsagePermission: View {
 
 struct MonitorPreferences: View {
     @Environment(Monitor.self) private var monitor
+    @Environment(TidyModel.self) private var tidy
+    @Environment(Permissions.self) private var permissions
     @Environment(\.dismiss) private var dismiss
     @State private var draft = MonitorOptions()
     @State private var confirmingReset = false
     @State private var failure: String?
-    @State private var login = false
+    @AppStorage("app.dock") private var dock = true
+    @AppStorage("menubar.free") private var freeInMenuBar = true
+    @AppStorage("tidy.onboarded") private var onboarded = false
     @State private var saving = false
     @State private var loaded = false
 
@@ -149,9 +95,13 @@ struct MonitorPreferences: View {
                     .font(.callout).foregroundStyle(.secondary)
                 }
                 Section("Usage") { UsagePermission(enabled: $draft.usage) }
-                Section("Background") {
+                Section("Menu bar and Dock") {
                     Toggle("Stay in the menu bar when the window closes", isOn: $draft.menuBar)
-                    Toggle("Open at login", isOn: $login)
+                    Toggle("Show free space in the menu bar", isOn: $freeInMenuBar).disabled(!draft.menuBar)
+                    Toggle("Show MUTX in the Dock", isOn: $dock).disabled(!draft.menuBar)
+                        .onChange(of: dock) { _, shown in
+                            NSApp.setActivationPolicy(shown ? .regular : .accessory)
+                        }
                     Picker("Refresh while MUTX is open", selection: $draft.minutes) {
                         Text("Manually").tag(0)
                         ForEach([10, 30, 60], id: \.self) { Text("Every \($0) minutes").tag($0) }
@@ -180,7 +130,7 @@ struct MonitorPreferences: View {
                 }
                 if monitor.options != nil {
                     Section {
-                        Button("Stop monitoring and clear local history…") { confirmingReset = true }
+                        Button("Stop MUTX and clear local history…") { confirmingReset = true }
                             .disabled(monitor.moving)
                     }
                 }
@@ -197,15 +147,21 @@ struct MonitorPreferences: View {
         }
         .onAppear { load() }
         .onChange(of: monitor.options) { _, _ in load() }
-        .alert("Clear monitoring data?", isPresented: $confirmingReset) {
+        .alert("Stop MUTX and clear local data?", isPresented: $confirmingReset) {
             Button("Cancel", role: .cancel) {}
             Button("Stop & Clear", role: .destructive) {
                 Task {
                     do {
-                        try await monitor.forget()
-                        if SMAppService.mainApp.status == .enabled {
-                            try await SMAppService.mainApp.unregister()
+                        // Stopping MUTX must stop unattended tidying first, not only the window's measurements.
+                        guard tidy.update({ $0.automatic = false }) else {
+                            throw Failure(tidy.notice ?? "Couldn’t turn off automatic tidying.")
                         }
+                        await permissions.setBackground(false)
+                        if let problem = permissions.problem { throw Failure(problem) }
+                        await permissions.setLogin(false)
+                        if let problem = permissions.problem { throw Failure(problem) }
+                        try await monitor.forget()
+                        onboarded = false
                         load()
                         dismiss()
                     } catch { failure = error.localizedDescription }
@@ -213,14 +169,13 @@ struct MonitorPreferences: View {
             }
         } message: {
             Text(
-                "Deletes MUTX’s local storage measurements, folder list and custom rates. This leaves your files, agent history and Git workspace alone."
+                "Turns off automatic and scheduled tidying and Open at Login, and deletes MUTX’s local storage measurements, folder list and custom rates. Your files, protected folders, tidy history with Undo, agent history and Git workspace stay."
             )
         }
     }
 
     private func load() {
         draft = monitor.options ?? MonitorOptions()
-        login = SMAppService.mainApp.status == .enabled
         loaded = true
     }
 
@@ -255,18 +210,61 @@ struct MonitorPreferences: View {
                     throw Failure("Allow MUTX notifications in System Settings or turn off warnings.")
                 }
             }
-            let service = SMAppService.mainApp
-            if login && service.status != .enabled {
-                if service.status != .requiresApproval { try service.register() }
-                if service.status == .requiresApproval {
-                    SMAppService.openSystemSettingsLoginItems()
-                    throw Failure("Approve MUTX in Login Items, then save again.")
-                }
-            } else if !login && service.status == .enabled {
-                try await service.unregister()
-            }
             monitor.configure(draft)
             dismiss()
         } catch { failure = error.localizedDescription }
+    }
+}
+
+/// Settings tab for everything MUTX may access, read live while it's open.
+struct AccessPreferences: View {
+    @Environment(Permissions.self) private var permissions
+
+    var body: some View {
+        Form {
+            Section {
+                PermissionRow(
+                    icon: "externaldrive.badge.checkmark", title: "Full Disk Access",
+                    detail: "Measures other apps’ caches and lets scheduled tidying run without prompts.",
+                    without: "Without it, those areas count as unreadable.",
+                    state: permissions.fullDisk == .granted ? .done("Allowed") : .action("Open Settings")
+                ) { FullDiskAccess.openSettings() }
+                PermissionRow(
+                    icon: "bell.badge", title: "Notifications",
+                    detail: "Low disk warnings and what a scheduled tidy reclaimed.",
+                    without: "Without them, check the menu bar.",
+                    state: permissions.notificationsAllowed
+                        ? .done("Allowed")
+                        : .action(permissions.notifications == .denied ? "Open Settings" : "Allow")
+                ) { Task { await permissions.requestNotifications() } }
+                PermissionRow(
+                    icon: "clock.arrow.circlepath", title: "Tidy every hour",
+                    detail: "Runs the rules in the background, even when MUTX is closed.",
+                    without: "Without it, nothing is tidied unless you click Tidy Now.",
+                    state: serviceState(permissions.background) { await permissions.setBackground($0) }
+                ) { SMAppService.openSystemSettingsLoginItems() }
+                PermissionRow(
+                    icon: "power", title: "Open at login",
+                    detail: "Keeps free space and the last tidy in your menu bar.",
+                    without: "Without it, open MUTX yourself after a restart.",
+                    state: serviceState(permissions.login) { await permissions.setLogin($0) }
+                ) { SMAppService.openSystemSettingsLoginItems() }
+            } footer: {
+                Text(permissions.problem ?? "MUTX never asks for Desktop, Documents or Downloads.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .task { await permissions.watch() }
+    }
+
+    private func serviceState(_ status: SMAppService.Status, set: @escaping (Bool) async -> Void)
+        -> PermissionRow.State
+    {
+        switch status {
+        case .requiresApproval: .action("Approve in Login Items")
+        case .notFound: .unavailable("Not in this build")
+        default: .toggle(Binding(get: { status == .enabled }, set: { on in Task { await set(on) } }))
+        }
     }
 }
