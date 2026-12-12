@@ -211,4 +211,60 @@ struct DiskIndexTests {
         #expect(loaded.bytes == built.bytes)
         #expect(loaded.path(Int32(loaded.directories - 1)) == built.path(Int32(built.directories - 1)))
     }
+
+    @Test func storageSummariesFromTheIndexMatchAScan() throws {
+        let f = try IndexFixture()
+        let old = Date().addingTimeInterval(-30 * 86_400)
+        try f.write("home/.codex/worktrees/w1/.git", bytes: 40)
+        try f.write("home/.codex/worktrees/w1/node_modules/x/index.js", bytes: 12_000)
+        try f.write("home/.codex/worktrees/w1/src/main.swift", bytes: 3_000)
+        try f.write("home/.codex/worktrees/w2/build/out.o", bytes: 20_000)
+        try f.write("home/.codex/worktrees/w2/notes/a.md", bytes: 1_000)
+        try f.write("home/.codex/worktrees/w2/top.txt", bytes: 500)
+        try f.write("home/.codex/state.sqlite", bytes: 9_000)
+        try f.write("home/.codex/config.toml", bytes: 300)
+        try f.write("home/.codex/sessions/2026/s.jsonl", bytes: 7_000)
+        try FileManager.default.linkItem(
+            at: f.url("home/.codex/sessions/2026/s.jsonl"), to: f.url("home/.codex/worktrees/w2/linked.jsonl"))
+        try f.write("home/Pictures/Screenshots/old.png", bytes: 4_000)
+        try FileManager.default.setAttributes(
+            [.modificationDate: old], ofItemAtPath: f.url("home/Pictures/Screenshots/old.png").path)
+        try f.write("home/Pictures/Screenshots/new.png", bytes: 4_000)
+        try f.write("T/tmpk3j_x9w1/a", bytes: 2_000)
+        try f.write("T/archon-1/a", bytes: 2_000)
+        try f.write("T/archon-2/b/c", bytes: 3_000)
+        try f.write("T/loose.log", bytes: 100)
+        try f.write("T/TemporaryItems/hidden", bytes: 100)
+        chmod(f.url("T/TemporaryItems").path, 0)
+        try f.write("shared/mine/x", bytes: 5_000)
+        let roots = [
+            InventoryRoot(id: "trees", url: f.url("home/.codex/worktrees"), groupBuilds: true),
+            InventoryRoot(id: "db", url: f.url("home/.codex"), scope: .shallow(["*.sqlite"])),
+            InventoryRoot(id: "sessions", url: f.url("home/.codex/sessions")),
+            InventoryRoot(id: "shots", url: f.url("home/Pictures/Screenshots"), review: .captures),
+            InventoryRoot(id: "user", url: f.temporary, families: true, protectedNames: ["TemporaryItems"]),
+            InventoryRoot(id: "shared", url: f.shared, families: true),
+            InventoryRoot(id: "absent", url: f.url("home/.claude/nothing")),
+        ]
+        let now = Date()
+        let scanned = try Inventory.scan(roots, now: now)
+        let (index, _) = try f.open(kept: false)
+        let indexed = Inventory.summaries(roots, index: index, now: now)
+        for (scan, found) in zip(scanned, indexed) {
+            let summary = try #require(found, "\(scan.root.id)")
+            #expect(summary.bytes == scan.bytes, "\(scan.root.id)")
+            #expect(summary.fileCount == scan.fileCount, "\(scan.root.id)")
+            #expect(summary.lastModified == scan.lastModified, "\(scan.root.id)")
+            #expect(summary.buckets == scan.buckets, "\(scan.root.id)")
+            #expect(summary.children == scan.children, "\(scan.root.id)")
+            #expect(summary.buildGroups == scan.buildGroups, "\(scan.root.id)")
+            #expect(summary.families == scan.families, "\(scan.root.id)")
+            #expect(summary.candidates.map(\.id) == scan.candidates.map(\.id), "\(scan.root.id)")
+            #expect(summary.protected == scan.protected, "\(scan.root.id) \(summary.protected) \(scan.protected)")
+            #expect(summary.issues == scan.issues, "\(scan.root.id)")
+            #expect(summary.missing == scan.missing, "\(scan.root.id)")
+        }
+        #expect(scanned.first { $0.root.id == "shots" }?.candidates.count == 1)
+        #expect(scanned.first { $0.root.id == "user" }?.protected.isEmpty == false)
+    }
 }

@@ -361,7 +361,7 @@ private struct CoverageCount {
                 Int32(record.error) == EACCES || Int32(record.error) == EPERM
             }
             let first = index.records[Int(top)]
-            if first.has(Flag.unreadable) && first.inode == 0 {
+            if first.has(Flag.refused) {
                 if refused(first) { result.unreadable.insert(root.path) }
                 continue
             }
@@ -395,6 +395,10 @@ private struct CoverageCount {
                     if record.has(Flag.dataless | Flag.unwalked) { continue }
                     if record.has(Flag.deep) {
                         result.deep = true
+                        continue
+                    }
+                    if record.has(Flag.refused) {
+                        if refused(record) { denied(path()) }
                         continue
                     }
                 }

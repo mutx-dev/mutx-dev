@@ -58,15 +58,34 @@ private actor StorageWorker {
         StoredStorage.load(from: summaryFile)?.snapshot(locations: locations(options))
     }
 
+    /// The disk index covers the same home and temporary folders Coverage measures, kept beside the history.
+    nonisolated var indexScope: DiskIndexScope {
+        DiskIndexScope(
+            home: home, temporary: temporary, shared: shared,
+            fullDiskAccess: CoverageReport.hasFullDiskAccess(home: home))
+    }
+
+    nonisolated var indexFolder: URL { summaryFile.deletingLastPathComponent() }
+
+    /// Sizes come from the disk index when one is kept, brought up to date in about a second. Without one, every
+    /// location is scanned, streaming rows as they finish, and `indexed` is false so the caller can build the index
+    /// for next time.
     func measure(
         _ options: MonitorOptions, clear: Bool, events: @escaping @Sendable (StorageEvent) -> Void
-    ) throws -> (StorageSnapshot, StorageHistory, String?) {
+    ) async throws -> (snapshot: StorageSnapshot, history: StorageHistory, issue: String?, indexed: Bool) {
         let locations = locations(options)
         let names = Dictionary(uniqueKeysWithValues: locations.map { ($0.id, $0.name) })
-        let scan = try StorageSnapshot(
-            at: Date(), locations: locations, disk: home,
-            detail: { events(.progress(names[$0.root] ?? "Storage", $0)) },
-            completed: { events(.row($0)) })
+        let detail: @Sendable (InventoryProgress) -> Void = { events(.progress(names[$0.root] ?? "Storage", $0)) }
+        let index = try? await DiskIndex.open(indexScope, in: indexFolder, rebuild: false)?.0
+        try Task.checkCancellation()
+        let scan =
+            try index.map {
+                try StorageSnapshot(
+                    at: Date(), locations: locations, index: $0, disk: home, detail: detail,
+                    completed: { events(.row($0)) })
+            }
+            ?? StorageSnapshot(
+                at: Date(), locations: locations, disk: home, detail: detail, completed: { events(.row($0)) })
         try Task.checkCancellation()
         var history = StorageHistory()
         do {
@@ -78,9 +97,14 @@ private actor StorageWorker {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            return (scan, history, "Couldn’t update disk history. \(error.localizedDescription)")
+            return (scan, history, "Couldn’t update disk history. \(error.localizedDescription)", index != nil)
         }
-        return (scan, history, nil)
+        return (scan, history, nil, index != nil)
+    }
+
+    /// Walks home and the temporary folders once so later scans can read the index. Low priority: nothing waits.
+    func prepareIndex() async {
+        _ = try? await DiskIndex.open(indexScope, in: indexFolder, rebuild: true)
     }
 
     func clear() throws {
@@ -270,10 +294,11 @@ final class Monitor {
                 if id == ticket, freeBytes == nil { freeBytes = free }
             }
             do {
-                let (snapshot, log, issue) = try await worker.measure(options, clear: clearBeforeScan) {
+                let (snapshot, log, issue, indexed) = try await worker.measure(options, clear: clearBeforeScan) {
                     event in
                     Task { @MainActor in self.receive(event, ticket: id) }
                 }
+                if !indexed { Task.detached(priority: .background) { [worker] in await worker.prepareIndex() } }
                 try Task.checkCancellation()
                 guard id == ticket else { return }
                 clearBeforeScan = false

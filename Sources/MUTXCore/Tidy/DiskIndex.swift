@@ -116,6 +116,8 @@ package final class DiskIndex: @unchecked Sendable {
         static let unnamed: UInt32 = 1 << 13
         /// Dropped by `apply`; gone after the next compaction. Never saved.
         static let removed: UInt32 = 1 << 14
+        /// With `unreadable`: it couldn't even be opened, so nothing in it was read.
+        static let refused: UInt32 = 1 << 15
 
         /// Kinds of records that were never opened.
         static let unopened = failedEntry | skipped | dataless | deep | unwalked

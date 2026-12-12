@@ -169,6 +169,37 @@ package struct StorageSnapshot: Sendable {
             locations: locations, available: available, capacity: capacity)
     }
 
+    /// Rows from the disk index where it can answer, in location order, measuring only the locations it can't.
+    /// `completed` receives each row as soon as it is known.
+    package init(
+        at date: Date, locations: [StorageLocation], index: DiskIndex,
+        disk: URL = FileManager.default.homeDirectoryForCurrentUser, detail: (InventoryProgress) -> Void = { _ in },
+        completed: (StorageRow) -> Void = { _ in }
+    ) throws {
+        let indexed = Inventory.summaries(locations.map(\.root), index: index, now: date)
+        var rows = [StorageRow]()
+        for (location, summary) in zip(locations, indexed) {
+            guard let summary else { continue }
+            let row = StorageRow(location: location, summary: summary)
+            rows.append(row)
+            completed(row)
+        }
+        let rest = zip(locations, indexed).filter { $0.1 == nil }.map(\.0)
+        if !rest.isEmpty {
+            let scanned = try Inventory.scan(
+                rest.map(\.root), now: date, observe: detail,
+                completed: { summary in
+                    if let location = rest.first(where: { $0.id == summary.id }) {
+                        completed(StorageRow(location: location, summary: summary))
+                    }
+                })
+            rows += zip(rest, scanned).map { StorageRow(location: $0.0, summary: $0.1) }
+        }
+        let (available, capacity) = Self.volume(disk)
+        self.init(
+            date: date, measured: rows, locations: locations, available: available, capacity: capacity)
+    }
+
     /// `measured` holds one row per measured location. Unless given, `pending` is every location without a row.
     package init(
         date: Date, measured: [StorageRow], locations: [StorageLocation], available: Int64?, capacity: Int64?,

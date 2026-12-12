@@ -122,11 +122,11 @@ extension DiskIndex {
         }
         for folder in rescans where !records[Int(folder)].has(Flag.removed) {
             guard let root = root(of: folder) else { continue }
-            let depth = depth(folder)
-            units.append(
-                IndexWalk.Unit(
-                    root: root, fd: -1, path: path(folder), name: name(folder), depth: depth,
-                    parent: .global(records[Int(folder)].parent), expected: nil))
+            var unit = IndexWalk.Unit(
+                root: root, fd: -1, path: path(folder), name: name(folder), depth: depth(folder),
+                parent: .global(records[Int(folder)].parent), expected: nil)
+            unit.owned = records[Int(folder)].has(Flag.owned)
+            units.append(unit)
             remove(folder)
             result.rescanned += 1
         }
@@ -206,10 +206,11 @@ extension DiskIndex {
             }
         }
         for (name, info) in wanted {
-            units.append(
-                IndexWalk.Unit(
-                    root: rootPosition, fd: -1, path: path + "/" + name, name: name, depth: depth + 1,
-                    parent: .global(folder), expected: DiskKey(info)))
+            var unit = IndexWalk.Unit(
+                root: rootPosition, fd: -1, path: path + "/" + name, name: name, depth: depth + 1,
+                parent: .global(folder), expected: DiskKey(info))
+            unit.owned = info.st_uid == owner
+            units.append(unit)
         }
         return .read
     }

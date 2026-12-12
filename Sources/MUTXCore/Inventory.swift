@@ -536,17 +536,20 @@ private final class Scan: @unchecked Sendable {
         self.plan = plan
         self.now = now
         pool = WorkPool(workers: workers)
-        reviewAllowed = roots.map { root in
-            let path = root.url.path
-            return root.review != .none && !root.groupBuilds && path != "/private/tmp"
-                && !path.hasPrefix("/private/tmp/")
-                && !root.url.pathComponents.contains { Walker.protectedFolders.contains($0.lowercased()) }
-                && !Inventory.insideGitWorkTree(root.url)
-        }
+        reviewAllowed = roots.map(Self.reviewAllowed)
         parts = roots.map { _ in Part() }
         outstanding = Array(repeating: 0, count: roots.count)
         bytes = Array(repeating: 0, count: roots.count)
         entries = Array(repeating: 0, count: roots.count)
+    }
+
+    /// Review never offers files in shared temporary folders, build output, protected folders or Git work trees.
+    static func reviewAllowed(_ root: InventoryRoot) -> Bool {
+        let path = root.url.path
+        return root.review != .none && !root.groupBuilds && path != "/private/tmp"
+            && !path.hasPrefix("/private/tmp/")
+            && !root.url.pathComponents.contains { Walker.protectedFolders.contains($0.lowercased()) }
+            && !Inventory.insideGitWorkTree(root.url)
     }
 
     func start(_ index: Int) {
@@ -600,8 +603,14 @@ private final class Scan: @unchecked Sendable {
     }
 
     func summary(_ index: Int, _ part: Part, into initial: InventorySummary) -> InventorySummary {
+        Self.summary(roots[index], part, into: initial, claimed: &claimed)
+    }
+
+    /// The root's summary from what its walk found. Hard-linked files count toward the first root that claims them.
+    static func summary(
+        _ root: InventoryRoot, _ part: Part, into initial: InventorySummary, claimed: inout Set<DiskKey>
+    ) -> InventorySummary {
         var summary = initial
-        let root = roots[index]
         for use in part.links.values where claimed.insert(use.key).inserted {
             part.total.add(use.tally)
             part.hours[use.hour, default: 0] += use.tally.bytes
@@ -914,4 +923,251 @@ private final class Walker {
         ".build", ".gradle", ".next", ".nuxt", ".turbo",
         "DerivedData", "build", "dist", "node_modules", "target",
     ]
+}
+
+// MARK: From the disk index
+
+extension Inventory {
+    /// Summaries of `roots` from the disk index, as `scan` would find them, or nil for each root the index can't
+    /// answer for: outside its folders, reached through a link, holding a folder it never opened, or sharing a
+    /// folder with a filename filter. Totals come from the index; the files listed by name (the largest files, name
+    /// families and review candidates) come from listing the root and, for build roots, the folders it lists.
+    /// Hard-linked files count toward the first root that holds them.
+    static func summaries(_ roots: [InventoryRoot], index: DiskIndex, now: Date) -> [InventorySummary?] {
+        var keys = [DiskKey?]()
+        var recursive = [DiskKey: Int]()
+        var shallow = [DiskKey: [(Int, [String])]]()
+        for (position, root) in roots.enumerated() {
+            var info = stat()
+            let key = lstat(root.url.path, &info) == 0 ? DiskKey(info) : nil
+            keys.append(key)
+            guard let key else { continue }
+            switch root.scope {
+            case .recursive: if recursive[key] == nil { recursive[key] = position }
+            case .shallow(let patterns): shallow[key, default: []].append((position, patterns))
+            }
+        }
+        var claimed = Set<DiskKey>()
+        var linked = Set<DiskKey>()
+        return roots.enumerated().map { position, root in
+            let counter = IndexedRoot(
+                index: index, root: root, position: position, key: keys[position], recursive: recursive,
+                shallow: shallow, now: now)
+            guard let part = counter.part(linked: &linked) else { return nil }
+            var summary = InventorySummary(root: root)
+            guard let part else {
+                summary.missing = true
+                return summary
+            }
+            return Scan.summary(root, part, into: summary, claimed: &claimed)
+        }
+    }
+}
+
+/// One root counted from the disk index.
+private struct IndexedRoot {
+    typealias Flag = DiskIndex.Flag
+    let index: DiskIndex
+    let root: InventoryRoot
+    let position: Int
+    let key: DiskKey?
+    let recursive: [DiskKey: Int]
+    let shallow: [DiskKey: [(Int, [String])]]
+    let now: Date
+    let owner = geteuid()
+
+    private struct Frame {
+        let end: Int
+        let depth: Int
+        let showChildren: Bool
+        let inBuild: Bool
+        let child: (String, Slot)?
+        let group: (String, Slot)?
+    }
+
+    /// The root's part; `.some(nil)` when the root is missing; nil when the index can't answer.
+    func part(linked: inout Set<DiskKey>) -> Part?? {
+        let path = root.url.path
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return errno == ENOENT ? .some(nil) : nil }
+        guard let key, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == owner || path == "/private/tmp",
+            case .exact(let top) = index.locate(path)
+        else { return nil }
+        let record = index.records[Int(top)]
+        guard !record.has(Flag.unopened | Flag.unreadable), record.inode == info.st_ino else { return nil }
+        let part = Part()
+        switch root.scope {
+        case .recursive where shallow[key] != nil:
+            // A filter on the root's own files; only a scan applies it.
+            return nil
+        case .shallow:
+            guard list(path, depth: 0, into: part, child: nil, group: nil, totals: true, linked: &linked) else {
+                return nil
+            }
+            return part
+        case .recursive:
+            // A second root for the same folder measures nothing, as in a scan.
+            guard recursive[key] == position else { return part }
+            return count(top, into: part, linked: &linked) ? part : nil
+        }
+    }
+
+    private func count(_ top: Int32, into part: Part, linked: inout Set<DiskKey>) -> Bool {
+        let device = key!.device
+        var stack = [Frame]()
+        var skip = 0
+        let first = Int(top)
+        for position in first..<first + Int(index.records[first].size) {
+            while let last = stack.last, position >= last.end { stack.removeLast() }
+            if position < skip { continue }
+            let item = Int32(position)
+            let record = index.records[position]
+            var frame = Frame(end: position + Int(record.size), depth: 0, showChildren: true, inBuild: false, child: nil, group: nil)
+            if let parent = stack.last {
+                let name = index.name(item)
+                if record.has(Flag.skipped | Flag.deep) { return false }
+                let folderKey = DiskKey(device: device, inode: record.inode)
+                if shallow[folderKey] != nil { return false }
+                if record.has(Flag.failedEntry) {
+                    issue(name, Int32(record.error), in: parent, item, part)
+                    continue
+                }
+                if record.has(Flag.dataless | Flag.unwalked) || !record.has(Flag.owned)
+                    || recursive[folderKey] != nil
+                {
+                    skip = frame.end
+                    continue
+                }
+                if record.has(Flag.unreadable) {
+                    issue(name, Int32(record.error), in: parent, item, part)
+                    if record.has(Flag.refused) { continue }
+                }
+                guard parent.depth < 128 else {
+                    part.record("Skipped folders deeper than 128 levels.")
+                    skip = frame.end
+                    continue
+                }
+                let inBuild = parent.inBuild || (root.groupBuilds && Walker.buildFolders.contains(name))
+                let drillDown = parent.depth == 0 && root.groupBuilds && !inBuild && !record.has(Flag.git)
+                let path = { index.path(item) }
+                let child = parent.showChildren && !drillDown ? path() : parent.child?.0
+                let group = inBuild && !parent.inBuild ? path() : parent.group?.0
+                frame = Frame(
+                    end: frame.end, depth: parent.depth + 1, showChildren: drillDown, inBuild: inBuild,
+                    child: child.map { $0 == parent.child?.0 ? parent.child! : ($0, part.slot(\.children, $0)) },
+                    group: group.map { $0 == parent.group?.0 ? parent.group! : ($0, part.slot(\.groups, $0)) })
+            }
+            if record.has(Flag.unnamed) { part.record("Skipped an unreadable filename.") }
+            part.entries += Int(record.entries)
+            if record.ownedFiles > 0 {
+                let tally = Tally(
+                    bytes: record.ownedBytes, count: Int(record.ownedFiles),
+                    latest: record.modified == .min ? nil : record.modified.nanosecondDate)
+                part.total.add(tally)
+                frame.child?.1.tally.add(tally)
+                frame.group?.1.tally.add(tally)
+            }
+            for hour in index.hours[Int(record.hourStart)..<Int(record.hourStart + record.hourCount)] {
+                part.hours[Int(hour.hour), default: 0] += hour.bytes
+            }
+            if frame.showChildren {
+                // Files listed by name, and hard links with their names.
+                guard
+                    list(
+                        index.path(item), depth: frame.depth, into: part, child: frame.child, group: frame.group,
+                        totals: false, linked: &linked)
+                else { return false }
+            } else {
+                let folder = index.path(item) + "/"
+                for link in index.links[Int(record.linkStart)..<Int(record.linkStart + record.linkCount)]
+                where link.owned != 0 {
+                    let seconds = link.modified >= 0 ? link.modified / 1_000_000_000 : (link.modified + 1) / 1_000_000_000 - 1
+                    add(
+                        LinkUse(
+                            key: DiskKey(device: device, inode: link.inode), path: folder,
+                            tally: Tally(bytes: link.bytes, count: 1, latest: link.modified.nanosecondDate),
+                            hour: Int((Double(seconds) / 3600).rounded(.down)), child: frame.child?.0,
+                            group: frame.group?.0, item: false, topLevel: false), to: part, linked: &linked)
+                }
+            }
+            if record.size > 1 { stack.append(frame) }
+        }
+        return true
+    }
+
+    /// Lists the folder at `path` for what the index doesn't keep by name. With `totals`, files also count toward
+    /// the root's totals, for filtered roots the index can't total.
+    private func list(
+        _ path: String, depth: Int, into part: Part, child: (String, Slot)?, group: (String, Slot)?, totals: Bool,
+        linked: inout Set<DiskKey>
+    ) -> Bool {
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return false }
+        let filters = shallow[DiskKey(info)] ?? []
+        let device = key!.device
+        let review = depth == 0 && Scan.reviewAllowed(root)
+        var uses = [LinkUse]()
+        let failure = DirectoryReader().read(fd) { entry in
+            guard let name = entry.name else { return }
+            let selected = filters.first { rule in rule.1.contains { fnmatch($0, name, 0) == 0 } }?.0
+            if root.scope != .recursive && selected != position { return }
+            guard entry.error == 0, entry.type == S_IFREG, selected == nil || selected == position else {
+                if totals && entry.error != 0 {
+                    part.record("\(name) — \(POSIXError(POSIXErrorCode(rawValue: entry.error) ?? .EIO).localizedDescription)")
+                }
+                return
+            }
+            let info = entry.info
+            guard info.st_dev == device, info.st_uid == owner else { return }
+            let file = path + "/" + name
+            let tally = Tally(bytes: info.st_blocks * 512, count: 1, latest: modifiedDate(info))
+            let hour = Int((Double(info.st_mtimespec.tv_sec) / 3600).rounded(.down))
+            if info.st_nlink > 1 {
+                uses.append(
+                    LinkUse(
+                        key: DiskKey(info), path: file, tally: tally, hour: hour, child: child?.0, group: group?.0,
+                        item: true, topLevel: depth == 0))
+                return
+            }
+            if totals {
+                part.total.add(tally)
+                part.hours[hour, default: 0] += tally.bytes
+            }
+            part.items.add(
+                bytes: tally.bytes, tally.item(URL(filePath: file, directoryHint: .notDirectory), directory: false))
+            guard depth == 0 else { return }
+            if root.families { part.topFiles[name, default: Tally()].add(tally) }
+            if review, let key, let candidate = InventoryCandidate(root: root, key: key, name: name, info: info, now: now) {
+                part.candidateBytes += tally.bytes
+                part.candidateCount += 1
+                part.candidates.add(bytes: tally.bytes, candidate)
+            }
+        }
+        guard failure == 0 else { return false }
+        for use in uses { add(use, to: part, linked: &linked) }
+        return true
+    }
+
+    /// The first path of each hard-linked inode in this root, as a scan keeps it.
+    private func add(_ use: LinkUse, to part: Part, linked: inout Set<DiskKey>) {
+        if let kept = part.links[use.key], kept.path <= use.path { return }
+        guard linked.contains(use.key) || (linked.count < 200_000 && linked.insert(use.key).inserted) else {
+            part.record("Skipped additional hard-linked files after 200,000 distinct inodes.")
+            return
+        }
+        part.links[use.key] = use
+    }
+
+    /// As a scan reports a folder it couldn't read: protected by name, gone, or an issue.
+    private func issue(_ name: String, _ code: Int32, in parent: Frame, _ item: Int32, _ part: Part) {
+        if (code == EPERM || code == EACCES) && root.protectedNames.contains(name) {
+            if part.protected.count < 100 { part.protected.append(index.path(item)) }
+            return
+        }
+        guard part.issues.count < 6, code != ENOENT else { return }
+        part.record("\(name) — \(POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO).localizedDescription)")
+    }
 }

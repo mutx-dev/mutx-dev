@@ -185,6 +185,8 @@ final class IndexWalk: @unchecked Sendable {
         let parent: IndexRef
         /// The folder the parent listed; anything else found at `path` is left out.
         let expected: DiskKey?
+        /// Whether the parent's listing showed it as the person's, for a record of a folder that won't open.
+        var owned = true
     }
 
     let scope: DiskIndexScope
@@ -256,7 +258,7 @@ final class IndexWalk: @unchecked Sendable {
                     let code = (error as? POSIXError)?.code.rawValue ?? EIO
                     if code != ENOENT {
                         _ = part.add(
-                            name: unit.name, parent: unit.parent, inode: 0, flags: Flag.unreadable, error: code)
+                            name: unit.name, parent: unit.parent, inode: 0, flags: Flag.unreadable | Flag.refused, error: code)
                     }
                     return
                 }
@@ -267,7 +269,7 @@ final class IndexWalk: @unchecked Sendable {
                     if code != ENOENT && code != ENOTDIR {
                         _ = part.add(
                             name: unit.name, parent: unit.parent, inode: unit.expected?.inode ?? 0,
-                            flags: Flag.unreadable, error: code)
+                            flags: Flag.unreadable | Flag.refused | (unit.owned ? Flag.owned : 0), error: code)
                     }
                     return
                 }
@@ -308,7 +310,8 @@ final class IndexWalk: @unchecked Sendable {
                     let code = errno
                     if code != ENOENT {
                         _ = part.add(
-                            name: name, parent: parent, inode: expected.st_ino, flags: Flag.unreadable,
+                            name: name, parent: parent, inode: expected.st_ino,
+                            flags: Flag.unreadable | Flag.refused | (expected.st_uid == owner ? Flag.owned : 0),
                             error: code)
                     }
                     continue
