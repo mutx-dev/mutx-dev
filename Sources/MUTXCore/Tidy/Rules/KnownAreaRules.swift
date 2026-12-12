@@ -7,7 +7,8 @@ extension TidyEngine {
     static var areaRules: [any TidyRule] {
         [
             IdleCacheRule.appCaches, IdleCacheRule.downloadCaches, AgentRule.agentAppLogs,
-            AreaReportRule.localModels,
+            IdleCacheRule.xcodeCaches, AgentRule.ideCaches, AgentRule.devToolLogs, AgentRule.electronAppCaches,
+            AgentRule.xcodeArchives, AgentRule.deviceBackups, AreaReportRule.localModels,
             AreaReportRule.virtualMachines, AreaReportRule.toolchains, AreaReportRule.agentData,
         ]
     }
@@ -130,6 +131,10 @@ extension AreaReportRule {
                     "Lima’s VM disks. Remove a stopped VM with limactl delete and old images with limactl prune."
             ),
             KnownArea(path: ".tart", owner: "Tart", note: "Tart’s VM images. Remove old ones with tart prune."),
+            KnownArea(
+                path: ".android/avd", owner: "Android Emulator",
+                note: "An Android virtual device and its data. Delete it in Android Studio’s Device Manager.",
+                depth: 1),
         ])
 
     static let toolchains = AreaReportRule(
@@ -204,6 +209,27 @@ extension AreaReportRule {
             KnownArea(
                 path: ".m2/repository", owner: "Maven",
                 note: "Maven’s local repository, downloaded again on use."),
+            KnownArea(
+                path: "Library/Android/sdk", owner: "Android SDK",
+                note:
+                    "SDK packages Android Studio installed. Remove old platforms, build tools and NDKs in its SDK Manager.",
+                depth: 1, skip: { $0.lastPathComponent == "system-images" }),
+            KnownArea(
+                path: "Library/Application Support/JetBrains/Toolbox/apps", owner: "JetBrains Toolbox",
+                note: "IDEs JetBrains Toolbox installed. Uninstall old versions in Toolbox.", depth: 1),
+            KnownArea(
+                path: ".pub-cache", owner: "Dart",
+                note:
+                    "Packages dart pub get downloaded. Projects build from it; dart pub cache clean empties it."
+            ),
+            KnownArea(
+                path: ".nuget/packages", owner: "NuGet",
+                note:
+                    "NuGet’s global packages, which builds read in place. dotnet nuget locals global-packages --clear empties it."
+            ),
+            KnownArea(
+                path: "Library/Caches/Coursier", owner: "Coursier",
+                note: "JVM dependencies sbt and Mill read in place. Builds download them again."),
         ])
 
     /// The `default_toolchain` named in rustup's settings beside `toolchain`'s parent, or nil.
@@ -332,7 +358,7 @@ extension IdleCacheRule {
     /// Electron and Chromium cache folders inside an app's profile. Session data, cookies and storage stay.
     static let chromiumCaches = [
         "Cache", "Cache.noindex", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
-        "GraphiteDawnCache", "CachedData", "CachedExtensionVSIXs", "component_crx_cache",
+        "GraphiteDawnCache", "CachedData", "CachedExtensionVSIXs", "CachedProfilesData", "component_crx_cache",
     ]
 
     /// Agent and editor apps built on Electron, by profile folder and process name.
@@ -372,6 +398,17 @@ extension IdleCacheRule {
                 detail: "Browser profiles of the Playwright MCP server. It creates new ones."),
             CacheArea(
                 path: "Library/Caches/Zed", owner: "Zed", apps: ["zed"], detail: "Zed rebuilds this cache."),
+            CacheArea(
+                path: ".android/cache", owner: "Android", apps: ["studio"],
+                detail: "Android tools’ download cache. They fetch what they need again."),
+            CacheArea(
+                path: ".android/build-cache", owner: "Android", apps: ["studio"],
+                detail: "The Android Gradle plugin’s build cache. The next build recreates it."),
+            CacheArea(
+                path: ".gradle/daemon", owner: "Gradle",
+                detail:
+                    "Logs and registries of Gradle daemons. A running daemon keeps its files open, so it stays."
+            ),
         ])
 
     static let downloadCaches = IdleCacheRule(
@@ -428,6 +465,50 @@ extension IdleCacheRule {
             CacheArea(
                 path: ".gradle/caches", owner: "Gradle",
                 detail: "Gradle downloads dependencies again on the next build."),
+            CacheArea(
+                path: ".gradle/wrapper/dists", owner: "Gradle",
+                detail: "Gradle versions the wrapper downloaded. The wrapper downloads them again."),
+            CacheArea(
+                path: "Library/Caches/org.swift.swiftpm", owner: "SwiftPM",
+                detail: "Package repositories and manifests SwiftPM cached. It fetches them again."),
+            CacheArea(
+                path: "Library/Caches/pypoetry/cache", owner: "Poetry",
+                detail: "Package metadata Poetry cached. Its virtual environments stay."),
+            CacheArea(
+                path: "Library/Caches/pypoetry/artifacts", owner: "Poetry",
+                detail: "Packages Poetry downloaded. It downloads them again."),
+            CacheArea(
+                path: "Library/Caches/pdm/http", owner: "PDM", detail: "PDM downloads packages again."),
+            CacheArea(
+                path: "Library/Caches/pdm/wheels", owner: "PDM", detail: "PDM builds or downloads wheels again."
+            ),
+            CacheArea(
+                path: "Library/Caches/composer", owner: "Composer",
+                detail: "Composer downloads packages again on the next install."),
+            CacheArea(
+                path: ".composer/cache", owner: "Composer",
+                detail: "Composer downloads packages again on the next install."),
+            CacheArea(
+                path: ".cache/pre-commit", owner: "pre-commit",
+                detail: "Hook environments pre-commit installed. It installs them again on the next run."),
+            CacheArea(
+                path: ".cache/prisma", owner: "Prisma", detail: "Prisma engines downloaded for installs."),
+            CacheArea(
+                path: ".cabal/packages", owner: "Cabal", detail: "Package archives Cabal downloaded."),
+            CacheArea(
+                path: ".pyenv/cache", owner: "pyenv", detail: "Python sources pyenv downloaded for builds."),
+            CacheArea(
+                path: ".conda/pkgs", owner: "conda",
+                detail: "Packages conda downloaded. Environments keep their own links to what they use."),
+            CacheArea(
+                path: "miniconda3/pkgs", owner: "conda",
+                detail: "Packages conda downloaded. Environments keep their own links to what they use."),
+            CacheArea(
+                path: "miniforge3/pkgs", owner: "conda",
+                detail: "Packages conda downloaded. Environments keep their own links to what they use."),
+            CacheArea(
+                path: "anaconda3/pkgs", owner: "conda",
+                detail: "Packages conda downloaded. Environments keep their own links to what they use."),
             CacheArea(
                 path: "Library/Caches/com.anthropic.claudefordesktop.ShipIt", owner: "Claude",
                 apps: ["Claude", "ShipIt"],

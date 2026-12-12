@@ -77,6 +77,47 @@ struct DependencyKind: Sendable {
             Self(
                 name: "Pods", owner: "CocoaPods", manifests: ["Podfile.lock"], locks: [:],
                 rebuild: "pod install", markers: ["Manifest.lock"]),
+            Self(
+                name: ".mypy_cache", owner: "mypy", manifests: python + ["mypy.ini", "setup.cfg"], locks: [:],
+                rebuild: "mypy", builds: true),
+            Self(
+                name: ".pytest_cache", owner: "pytest",
+                manifests: python + ["pytest.ini", "tox.ini", "setup.cfg"],
+                locks: [:], rebuild: "pytest", builds: true),
+            Self(
+                name: ".ruff_cache", owner: "Ruff", manifests: python + ["ruff.toml", ".ruff.toml"], locks: [:],
+                rebuild: "ruff check", builds: true),
+            Self(
+                name: ".tox", owner: "tox", manifests: ["tox.ini"] + python, locks: [:], rebuild: "tox",
+                builds: true),
+            Self(
+                name: ".nox", owner: "nox", manifests: ["noxfile.py"], locks: [:], rebuild: "nox", builds: true),
+            Self(
+                name: ".dart_tool", owner: "Dart", manifests: ["pubspec.yaml"],
+                locks: ["pubspec.lock": "dart pub get"], rebuild: "dart pub get", builds: true),
+            Self(
+                name: ".angular", owner: "Angular", manifests: ["angular.json"], locks: [:],
+                rebuild: "ng build",
+                builds: true),
+            Self(
+                name: ".terraform", owner: "Terraform", manifests: ["*.tf"],
+                locks: [".terraform.lock.hcl": "terraform init"], rebuild: "terraform init"),
+            Self(
+                name: ".zig-cache", owner: "Zig", manifests: ["build.zig"], locks: [:], rebuild: "zig build",
+                builds: true),
+            Self(
+                name: "zig-cache", owner: "Zig", manifests: ["build.zig"], locks: [:], rebuild: "zig build",
+                builds: true),
+            Self(
+                name: ".stack-work", owner: "Stack", manifests: ["stack.yaml"], locks: [:],
+                rebuild: "stack build",
+                builds: true),
+            Self(
+                name: "dist-newstyle", owner: "Cabal", manifests: ["cabal.project", "*.cabal"], locks: [:],
+                rebuild: "cabal build", builds: true),
+            Self(
+                name: ".pixi", owner: "Pixi", manifests: ["pixi.toml", "pyproject.toml"],
+                locks: ["pixi.lock": "pixi install"], rebuild: "pixi install", markers: ["envs"]),
         ]
     }()
 
