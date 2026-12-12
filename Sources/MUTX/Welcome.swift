@@ -27,12 +27,15 @@ struct Welcome: View {
                 .background { WelcomeArt() }.clipped()
                 VStack(alignment: .leading, spacing: 26) {
                     VStack(alignment: .leading, spacing: 9) {
-                        Text("Get started").font(.system(size: 24, weight: .semibold)).tracking(-0.5)
-                        Text("Choose a local repository or drop it anywhere in this window.")
+                        Text("Set up your workspace").font(.system(size: 24, weight: .semibold)).tracking(-0.5)
+                        Text("Find your projects and their worktrees in one pass, or drop a repository here.")
                             .foregroundStyle(Ink.muted).lineSpacing(3)
                     }
                     VStack(spacing: 7) {
-                        launchOption("Open repository…", "folder", "⌘O", primary: true) {
+                        launchOption("Find my projects…", "square.grid.2x2", "⌘L", primary: true) {
+                            studio.showWorkspace()
+                        }
+                        launchOption("Open repository…", "folder", "⌘O", primary: false) {
                             studio.chooseFolder()
                         }
                         launchOption("Try a sample", "waveform", "", primary: false) { studio.open() }
@@ -48,7 +51,7 @@ struct Welcome: View {
                                 .font(.system(size: 11))
                             }
                             .padding(.bottom, 3)
-                            ForEach(studio.recent.prefix(4), id: \.self) { path in
+                            ForEach(studio.recent.prefix(3), id: \.self) { path in
                                 Button {
                                     studio.open(URL(fileURLWithPath: path, isDirectory: true))
                                 } label: {

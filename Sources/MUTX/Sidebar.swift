@@ -87,10 +87,10 @@ struct Sidebar: View {
                     }.buttonStyle(.plain).foregroundStyle(Ink.muted)
                 } else {
                     Button {
-                        studio.chooseFolder()
+                        studio.showWorkspace()
                     } label: {
-                        Label("Open repository", systemImage: "folder.badge.plus")
-                    }.buttonStyle(.plain).foregroundStyle(Ink.muted)
+                        Label("Workspace", systemImage: "square.grid.2x2")
+                    }.buttonStyle(.plain).foregroundStyle(Ink.muted).help("Workspace (⌘L)")
                 }
                 Spacer()
                 SettingsLink { Image(systemName: "gearshape").font(.system(size: 14)) }
@@ -106,6 +106,7 @@ struct Sidebar: View {
 
     private var projectMenu: some View {
         Menu {
+            Button("Workspace") { studio.showWorkspace() }
             Button("Open Repository…") { studio.chooseFolder() }
             if !studio.isSample { Button("Try a Sample") { studio.open() } }
             if !studio.recent.isEmpty {

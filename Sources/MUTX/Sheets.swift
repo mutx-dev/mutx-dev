@@ -161,19 +161,23 @@ struct Guide: View {
                     .font(.system(size: 12)).foregroundStyle(Ink.muted)
             } else {
                 item(
-                    "1", "Build the combination",
+                    "1", "Find your projects (⌘L)",
+                    "Choose folders once. MUTX groups linked worktrees under each project. Optionally connect GitHub to list and clone selected repositories."
+                )
+                item(
+                    "2", "Build the combination",
                     "Choose a base commit. Add local branches, worktrees or remote tracking branches. Drag selected inputs to change the order."
                 )
                 item(
-                    "2", "Review the files",
+                    "3", "Review the files",
                     "MUTX uses tracked files on disk, including edits made after staging. Pick new files from a worktree’s menu. Shared files can still merge cleanly."
                 )
                 item(
-                    "3", "Check the result",
+                    "4", "Check the result",
                     "Run a trusted command in a fresh copy. On failure you can test the base, individual inputs and pairs. Checks run with your Mac permissions."
                 )
                 item(
-                    "4", "Take it with you",
+                    "5", "Take it with you",
                     "Copy a Markdown report or export a binary-capable patch relative to the base. MUTX never merges into your branches or pushes code."
                 )
             }
@@ -227,9 +231,9 @@ struct Preferences: View {
                 }
             }
             Text(
-                "MUTX reads local Git data. It doesn’t fetch remote branches or send telemetry. Commands you run can use the network."
+                "Local review works offline. Optional GitHub listing and cloning use GitHub CLI. Manage these in File → Manage Workspace. Your check commands can use the network."
             )
             .font(.system(size: 12)).foregroundStyle(Ink.muted).lineSpacing(3)
-        }.formStyle(.grouped).frame(width: 465, height: 380)
+        }.formStyle(.grouped).frame(width: 465, height: 405)
     }
 }

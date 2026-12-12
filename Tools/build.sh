@@ -7,7 +7,7 @@ args=(-c "$mode" -j "${JOBS:-4}")
 case "$mode" in
   release)
     export MACOSX_DEPLOYMENT_TARGET=14.0
-    args+=(--arch arm64 --arch x86_64 -Xswiftc -file-prefix-map -Xswiftc "$PWD=.")
+    args+=(--arch arm64 --arch x86_64 -debug-info-format none)
     ;;
   debug) ;;
   *) echo "Usage: Tools/build.sh [debug|release]" >&2; exit 2 ;;
@@ -19,7 +19,7 @@ contents="$app/Contents"
 if [[ -d "$app" ]]; then rm -r "$app"; fi
 mkdir -p "$contents/MacOS" "$contents/Resources"
 cp "$bin/MUTX" "$contents/MacOS/"
-cp Resources/Mark.png LICENSE "$contents/Resources/"
+cp Resources/Mark.png LICENSE NOTICE "$contents/Resources/"
 cp Resources/Info.plist "$contents/Info.plist"
 xcrun actool "$PWD/Resources/MUTX.icon" --compile "$contents/Resources" \
   --output-format human-readable-text --notices --warnings --platform macosx \
@@ -30,8 +30,8 @@ if [[ $mode == debug ]]; then
   plutil -replace CFBundleIdentifier -string dev.mutx.desktop.debug "$contents/Info.plist"
 else
   binary="$contents/MacOS/MUTX"
-  lipo "$binary" -verify_arch arm64 x86_64
   strip -S -x "$binary"
+  for arch in arm64 x86_64; do lipo "$binary" -verify_arch "$arch"; done
   if LC_ALL=C grep -aq '/Users/' "$binary"; then
     echo "The distribution binary contains a local home directory." >&2
     exit 1

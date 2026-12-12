@@ -6,7 +6,7 @@ package struct Source: Identifiable, Hashable, Sendable {
     package let head: String
     package let folder: URL?
     package let remote: Bool
-    let branch: String?
+    package let branch: String?
     package var isDetached: Bool { folder != nil && branch == nil }
     package var label: String { isDetached ? "\(name) · \(head.shortHash)" : name }
 }
@@ -121,14 +121,14 @@ package struct Repository: Sendable {
         )
     }
 
-    private struct Worktree {
+    struct Worktree {
         let path: String
         var head: String?
         var branch: String?
         var bare = false
     }
 
-    private static func parseWorktrees(_ fields: [String]) -> [Worktree] {
+    static func parseWorktrees(_ fields: [String]) -> [Worktree] {
         var result = [Worktree]()
         for field in fields {
             if field.hasPrefix("worktree ") {

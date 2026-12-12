@@ -16,15 +16,16 @@ open dist/debug/MUTX.app --args --sample
 
 The build script compiles the app icon and prepares an ad hoc signed development bundle. Debug builds have a separate bundle identifier. Use `JOBS=3 Tools/build.sh release` to build a universal development copy. Neither build command submits anything to Apple.
 
-Keep changes focused. Explain the behavior and how you tested it in a pull request. Never commit signing material, private logs, real worktree paths or user repositories. Send a minimal synthetic example with bug reports.
+Contributions to version 2 are covered by the [Apache License 2.0](LICENSE). Keep changes focused. Explain the behavior and how you tested it in a pull request. Never commit signing material, private logs, real worktree paths or user repositories. Send a minimal synthetic example with bug reports.
 
 ## What to check
 
 - Give Git changes tests against temporary repositories. Assert the resulting tree and the state of the original worktrees. Cover staged and unstaged edits, detached checkouts and odd file names where relevant.
 - For UI changes run Soundcheck in light and dark appearances. Isolate the failing pair, compare the edits, test an alternative and add the conflicting branch. Try the smallest supported window and keyboard navigation. Stop a running check and quit during a check.
+- With **Find my projects…**, choose disposable roots, add a linked worktree outside the roots and verify automatic discovery, pinning and selection order. The suite uses offline GitHub fixtures. Never require contributors to connect a real account to run tests.
 - Test live changes in a disposable second checkout. Verify that an earlier result no longer describes the new files, then use **Changes Since Check** to compare them.
 - Check any touched scripts with `bash -n` and ShellCheck. Use `ruff check Tools/dmg-settings.py` and `ruff format --check Tools/dmg-settings.py` for installer code. Validate the manifest with `plutil -lint Resources/Info.plist`.
-- The static site in [Site](Site) works with `python3 -m http.server 8080 --bind 127.0.0.1 --directory Site`. Try all four mixer states, the three screenshot views, the guide and the privacy link at phone and desktop widths. The local server does not process Vercel redirects.
+- The static site in [Site](Site) works with `python3 -m http.server 8080 --bind 127.0.0.1 --directory Site`. Try all four mixer states, the three screenshot views, the workspace image, the guide and the privacy link at phone and desktop widths. The local server does not process Vercel redirects.
 
 ## Code layout
 
@@ -42,7 +43,7 @@ The two Swift targets share a package-scoped API. Keep application state on the 
 ## Maintainers’ release checklist
 
 1. Set the version and increasing build number in [Info.plist](Resources/Info.plist). Update the site version and file paths in [vercel.json](Site/vercel.json) and [index.html](Site/index.html). Capture the real sample UI if it changed.
-2. Run the gates above, review the final diff and wait for both Mac CI jobs. Release from the exact reviewed source.
+2. Run the gates above, review the final diff and check both Mac CI jobs. Document any infrastructure outage, run the same gates locally for both architectures and keep results visible in the release record. Never waive a code failure. Release from the exact reviewed source.
 3. Use a valid Developer ID Application identity and a previously configured `notarytool` Keychain profile. Install `uv` for the pinned installer builder. Provide the identity selector in `SIGNING_IDENTITY` and the profile name in `NOTARY_PROFILE` through the local release environment. Keep credentials in Keychain.
 4. Run `Tools/release.sh`. This builds a universal app, signs it with a secure timestamp and hardened runtime, waits for notarization and staples the app. It separately signs, notarizes and staples the installer. Both packages are verified locally. Submission records under `dist/notary` are private.
 5. Tag the reviewed commit. Create a draft GitHub release containing only the DMG, ZIP and `SHA256SUMS` from `dist/<version>/`. Verify version, checksum and release notes before making it public.

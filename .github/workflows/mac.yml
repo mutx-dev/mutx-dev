@@ -1,4 +1,4 @@
-name: CI
+name: MUTX for Mac
 on:
   pull_request:
   merge_group:

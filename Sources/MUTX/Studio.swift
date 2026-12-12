@@ -4,7 +4,7 @@ import Observation
 import UniformTypeIdentifiers
 
 enum Sheet: String, Identifiable {
-    case command, report, selection, files, guide, compare, sinceCheck, alternatives
+    case command, report, selection, files, guide, compare, sinceCheck, alternatives, setup
     var id: String { rawValue }
 }
 
@@ -12,6 +12,24 @@ enum Tab { case changes, checks }
 
 @Observable @MainActor
 final class Studio {
+    let catalog: WorkspaceCatalog
+    var showingWorkspace = false
+
+    init(catalog: WorkspaceCatalog = WorkspaceCatalog()) {
+        self.catalog = catalog
+        recent = catalog.defaults.stringArray(forKey: "studio.recent") ?? []
+        monitorEnabled = catalog.defaults.object(forKey: "studio.live") as? Bool ?? true
+    }
+
+    func showWorkspace() {
+        guard !running, !opening else { return }
+        if catalog.configured {
+            showingWorkspace = true
+        } else {
+            sheet = .setup
+        }
+    }
+
     var repository: Repository?
     var example: Example?
     var base: Source?
@@ -41,11 +59,12 @@ final class Studio {
     var liveLog: CheckLog?
     var requiresRefresh = false
     var watching = false
-    var recent = UserDefaults.standard.stringArray(forKey: "studio.recent") ?? []
-    var monitorEnabled = UserDefaults.standard.object(forKey: "studio.live") as? Bool ?? true {
+    var recent: [String]
+    var monitorEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(monitorEnabled, forKey: "studio.live")
+            catalog.defaults.set(monitorEnabled, forKey: "studio.live")
             observe()
+            catalog.setLive(monitorEnabled)
             if monitorEnabled { refresh() }
         }
     }
@@ -58,12 +77,13 @@ final class Studio {
     @ObservationIgnored private var refreshAgain = false
 
     var canCheck: Bool {
-        !running && !refreshing && !opening && !requiresRefresh && !inputs.isEmpty
+        !showingWorkspace && !running && !refreshing && !opening && !requiresRefresh && !inputs.isEmpty
             && preview?.merge.isClean == true
             && previewError == nil
     }
     var canShare: Bool {
-        preview != nil && !opening && !refreshing && !requiresRefresh && previewError == nil && !running
+        !showingWorkspace && preview != nil && !opening && !refreshing && !requiresRefresh
+            && previewError == nil && !running
     }
     var isSample: Bool { example != nil }
     var confirming: Bool { refreshing || requiresRefresh || opening }
@@ -97,7 +117,7 @@ final class Studio {
         }
     }
 
-    func open(_ url: URL? = nil) {
+    func open(_ url: URL? = nil, selecting checkouts: [LocalCheckout] = []) {
         guard !running else { return }
         loadTask?.cancel()
         watch = nil
@@ -114,7 +134,19 @@ final class Studio {
                 guard let destination = url ?? demo?.folder else { return }
                 let repo = try await Repository.open(destination)
                 try Task.checkCancellation()
+                let selected = try checkouts.map { checkout in
+                    guard let source = repo.sources.first(where: { $0.folder?.path == checkout.id }),
+                        source.head == checkout.head,
+                        source.branch == checkout.branch.map({ "refs/heads/" + $0 })
+                    else {
+                        catalog.scan()
+                        throw Failure(
+                            "A selected worktree changed. Review the refreshed workspace and try again.")
+                    }
+                    return Input(source)
+                }
                 clear()
+                showingWorkspace = false
                 example = demo
                 repository = repo
                 base = repo.defaultBase
@@ -125,7 +157,9 @@ final class Studio {
                     command = Example.command
                     compare = true
                 } else {
-                    if let current = repo.initialSource,
+                    if !selected.isEmpty {
+                        inputs = selected
+                    } else if let current = repo.initialSource,
                         current.id != repo.defaultBase.id || repo.sources.count == 1
                     {
                         inputs = [Input(current)]
@@ -155,6 +189,7 @@ final class Studio {
         opening = false
         refreshing = false
         clear()
+        showingWorkspace = catalog.configured
     }
 
     private func clear() {
@@ -210,12 +245,12 @@ final class Studio {
 
     func remember(_ url: URL) {
         recent = Array(([url.path] + recent.filter { $0 != url.path }).prefix(10))
-        UserDefaults.standard.set(recent, forKey: "studio.recent")
+        catalog.defaults.set(recent, forKey: "studio.recent")
     }
 
     func clearRecent() {
         recent = []
-        UserDefaults.standard.removeObject(forKey: "studio.recent")
+        catalog.defaults.removeObject(forKey: "studio.recent")
     }
 
     func selectBase(_ source: Source) {
@@ -485,7 +520,7 @@ final class Studio {
         let tasks = [running ? checkTask : nil, opening || refreshing ? loadTask : nil].compactMap { $0 }
         for task in tasks { task.cancel() }
         clear()
-        return tasks
+        return tasks + catalog.stop()
     }
 
     func copy(_ text: String, message: String = "Copied") {

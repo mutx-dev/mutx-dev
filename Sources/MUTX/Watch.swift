@@ -5,18 +5,23 @@ import MUTXCore
 /// Coalesce the events, then let Git decide whether the snapshot actually changed.
 final class Watch {
     private final class Handler {
-        let callback: @Sendable ([String]) -> Void
-        init(_ callback: @escaping @Sendable ([String]) -> Void) { self.callback = callback }
+        let callback: @Sendable ([String], [String]) -> Void
+        init(_ callback: @escaping @Sendable ([String], [String]) -> Void) { self.callback = callback }
     }
 
     private let stream: FSEventStreamRef
 
-    init?(files: WatchedFiles, changed: @escaping @Sendable () -> Void) {
-        let handler = Handler { paths in
+    convenience init?(files: WatchedFiles, changed: @escaping @Sendable () -> Void) {
+        self.init(paths: files.paths) { paths, _ in
             Task {
                 if await files.affectsPreview(paths) { changed() }
             }
         }
+    }
+
+    init?(paths: [String], onEvents: @escaping @Sendable ([String], [String]) -> Void) {
+        guard !paths.isEmpty else { return nil }
+        let handler = Handler(onEvents)
         var context = FSEventStreamContext(
             version: 0,
             info: Unmanaged.passUnretained(handler).toOpaque(),
@@ -29,7 +34,6 @@ final class Watch {
             },
             copyDescription: nil
         )
-        let paths = files.paths
         let flags =
             kFSEventStreamCreateFlagWatchRoot | kFSEventStreamCreateFlagIgnoreSelf
             | kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagUseCFTypes
@@ -45,10 +49,16 @@ final class Watch {
                                 kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)
                             != 0
                     }) {
-                        handler.callback([])
+                        handler.callback([], [])
                     } else {
                         let paths = Unmanaged<NSArray>.fromOpaque(eventPaths).takeUnretainedValue()
-                        handler.callback(paths as? [String] ?? [])
+                        let names = paths as? [String] ?? []
+                        let renamed = UInt32(
+                            kFSEventStreamEventFlagItemIsDir | kFSEventStreamEventFlagItemRenamed)
+                        let moves = names.indices.compactMap { i in
+                            eventFlags[i] & renamed == renamed ? names[i] : nil
+                        }
+                        handler.callback(names, moves)
                     }
                 },
                 &context, paths as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.7,

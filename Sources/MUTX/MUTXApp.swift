@@ -27,6 +27,11 @@ struct MUTXApp: App {
         .defaultSize(width: 1170, height: 760)
         .commands {
             CommandGroup(replacing: .newItem) {
+                Button("Workspace") { studio.showWorkspace() }
+                    .keyboardShortcut("l").disabled(studio.running || studio.opening)
+                Button("Manage Workspace…") { studio.sheet = .setup }
+                    .disabled(studio.running || studio.catalog.cloning)
+                Divider()
                 Button("Open Repository…") { studio.chooseFolder() }
                     .keyboardShortcut("o").disabled(studio.running)
                 Menu("Open Recent") {
@@ -46,23 +51,25 @@ struct MUTXApp: App {
                         studio.repository == nil || studio.running)
             }
             CommandMenu("Rehearsal") {
-                Button("Refresh") { studio.refresh() }.keyboardShortcut("r").disabled(
-                    studio.repository == nil || studio.running)
+                Button("Refresh") {
+                    if studio.showingWorkspace { studio.catalog.refresh() } else { studio.refresh() }
+                }.keyboardShortcut("r").disabled(
+                    !studio.showingWorkspace && (studio.repository == nil || studio.running))
                 Button("Choose Base…") { studio.sheet = .selection }.keyboardShortcut("b").disabled(
-                    studio.repository == nil || studio.running)
+                    studio.showingWorkspace || studio.repository == nil || studio.running)
                 Divider()
                 Button("Show Changes") { studio.tab = .changes }.keyboardShortcut("1").disabled(
-                    studio.preview == nil)
+                    studio.showingWorkspace || studio.preview == nil)
                 Button("Show Checks") { studio.tab = .checks }.keyboardShortcut("2").disabled(
-                    studio.preview == nil)
+                    studio.showingWorkspace || studio.preview == nil)
                 Button("Next File") { studio.stepFile(by: 1) }.keyboardShortcut(
                     "]", modifiers: [.command, .option]
                 )
-                .disabled(studio.tab != .changes || studio.visibleFiles.isEmpty)
+                .disabled(studio.showingWorkspace || studio.tab != .changes || studio.visibleFiles.isEmpty)
                 Button("Previous File") { studio.stepFile(by: -1) }.keyboardShortcut(
                     "[", modifiers: [.command, .option]
                 )
-                .disabled(studio.tab != .changes || studio.visibleFiles.isEmpty)
+                .disabled(studio.showingWorkspace || studio.tab != .changes || studio.visibleFiles.isEmpty)
                 Button("Changes Since Check…") { studio.sheet = .sinceCheck }
                     .disabled(
                         !studio.canCheck || studio.evidence == nil
@@ -120,7 +127,9 @@ private struct Root: View {
     var body: some View {
         @Bindable var studio = studio
         ZStack {
-            if let repo = studio.repository {
+            if studio.showingWorkspace {
+                ProjectLibrary()
+            } else if let repo = studio.repository {
                 HStack(spacing: 0) {
                     Sidebar(repo: repo).frame(width: 251)
                     Line(vertical: true)
@@ -176,6 +185,7 @@ private struct Root: View {
         }
         .sheet(item: $studio.sheet) { item in
             switch item {
+            case .setup: WorkspaceSetup(catalog: studio.catalog)
             case .command: CommandSheet(diagnoseOnly: false)
             case .compare: CommandSheet(diagnoseOnly: true)
             case .report: ReportSheet()
@@ -201,7 +211,12 @@ private struct Root: View {
         .onAppear {
             guard !started else { return }
             started = true
-            if CommandLine.arguments.contains("--sample") { studio.open() }
+            studio.catalog.start(live: studio.monitorEnabled)
+            if CommandLine.arguments.contains("--sample") {
+                studio.open()
+            } else if !studio.opening && studio.repository == nil {
+                studio.showingWorkspace = studio.catalog.configured
+            }
         }
     }
 }

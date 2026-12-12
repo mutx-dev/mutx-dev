@@ -19,8 +19,10 @@ verify_app() {
   local app=$1 binary="$1/Contents/MacOS/MUTX" info="$1/Contents/Info.plist"
   [[ $(plutil -extract CFBundleIdentifier raw "$info") == dev.mutx.desktop ]]
   [[ $(plutil -extract CFBundleShortVersionString raw "$info") == "$version" ]]
-  lipo "$binary" -verify_arch arm64 x86_64
+  cmp LICENSE "$app/Contents/Resources/LICENSE"
+  cmp NOTICE "$app/Contents/Resources/NOTICE"
   for arch in arm64 x86_64; do
+    lipo "$binary" -verify_arch "$arch"
     xcrun vtool -arch "$arch" -show-build "$binary" >"$work/$arch"
     grep -Eq '^[[:space:]]*minos 14\.0(\.0)?$' "$work/$arch"
   done
