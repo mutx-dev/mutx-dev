@@ -1,51 +1,85 @@
+import CryptoKit
 import Darwin
 import Foundation
 
-/// Walk only the three local transcript roots, pinning each directory before opening its children.
-struct UsageFiles {
-    struct Version: Hashable {
-        let provider: AgentProvider
-        let device: dev_t
-        let inode: ino_t
-        let size: off_t
-        let modified: Int
-        let nanoseconds: Int
-        let changed: Int
-        let changeNanoseconds: Int
+struct UsageFileID: Hashable {
+    let device: UInt64
+    let inode: UInt64
+}
 
-        init(_ provider: AgentProvider, _ info: stat) {
-            self.provider = provider
-            device = info.st_dev
-            inode = info.st_ino
-            size = info.st_size
-            modified = info.st_mtimespec.tv_sec
-            nanoseconds = info.st_mtimespec.tv_nsec
-            changed = info.st_ctimespec.tv_sec
-            changeNanoseconds = info.st_ctimespec.tv_nsec
-        }
+/// What `stat` says about a log. Any difference means the log may have changed.
+struct UsageVersion: Equatable {
+    let id: UsageFileID
+    let size: Int64
+    let modified: Int64
+    let nanoseconds: Int64
+
+    init(id: UsageFileID, size: Int64, modified: Int64, nanoseconds: Int64) {
+        self.id = id
+        self.size = size
+        self.modified = modified
+        self.nanoseconds = nanoseconds
     }
 
-    typealias Cache = [Version: UsageLog]
-    let previous: Cache
-    let now: Date
-    var files = Cache()
-    var skipped = 0
+    init(_ info: stat) {
+        id = UsageFileID(device: UInt64(bitPattern: Int64(info.st_dev)), inode: UInt64(info.st_ino))
+        size = Int64(info.st_size)
+        modified = Int64(info.st_mtimespec.tv_sec)
+        nanoseconds = Int64(info.st_mtimespec.tv_nsec)
+    }
+
+    var date: Date { Date(timeIntervalSince1970: Double(modified) + Double(nanoseconds) / 1e9) }
+}
+
+/// Where a log was read up to: the end of its last complete line, and a hash of the 4 KB before it.
+/// A log that still matches is read from there. One that was replaced or rewritten is read again.
+struct UsageCursor: Equatable {
+    var offset: Int64 = 0
+    var guardHash = Data()
+}
+
+/// Everything MUTX keeps about one log. No text from the log is kept.
+struct UsageFile {
+    var version: UsageVersion
+    var cursor = UsageCursor()
+    /// False while a copied fork's history is unsettled. The log is then read from the start next time.
+    var resumable = true
+    var log: UsageLog
+    var ledger = UsageLedger()
+    var provider: AgentProvider { log.provider }
+}
+
+/// A log found by the walk, located by the names from the pinned home folder.
+struct UsageListing {
+    let path: [String]
+    let provider: AgentProvider
+    let version: UsageVersion
+}
+
+/// Walk only the three local transcript roots, pinning each directory before opening its children.
+struct UsageWalk {
+    var listings = [UsageListing]()
     /// Codex logs last written before the window, read only if a fork in the window needs its parent's counters.
-    private var stale: [(path: [String], version: Version)] = []
+    var stale = [UsageListing]()
+    var skipped = 0
+    let since: Date
 
-    private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+    static let directoryFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
+    static let fileFlags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
 
-    mutating func read(home: URL, since: Date) throws {
+    init(home: URL, since: Date) throws {
+        self.since = since
         guard home.isFileURL, !home.path.utf8.contains(0) else {
             skipped += 1
             return
         }
-        let fd = open(home.path, Self.directoryFlags)
+        let fd = Darwin.open(home.path, Self.directoryFlags)
         guard fd >= 0 else {
             skipped += 1
             return
         }
         defer { close(fd) }
+        var seen = Set<UsageFileID>()
         for provider in AgentProvider.allCases {
             let folder = openat(fd, "." + provider.rawValue, Self.directoryFlags)
             guard folder >= 0 else {
@@ -60,48 +94,17 @@ struct UsageFiles {
                     if errno != ENOENT { skipped += 1 }
                     continue
                 }
-                try visit(root, provider: provider, since: since, path: ["." + provider.rawValue, name])
+                try visit(root, provider: provider, path: ["." + provider.rawValue, name], seen: &seen)
             }
         }
-        try readParents(home: fd, since: since)
+        // Newest first, so a first scan can show recent usage while older logs are still being read.
+        listings.sort { $0.version.date > $1.version.date }
+        stale.sort { $0.version.date > $1.version.date }
     }
 
-    /// Newest first, until every fork in the window has its parent or no stale log is left.
-    private mutating func readParents(home: Int32, since: Date) throws {
-        var sessions = Set(files.values.lazy.filter { $0.provider == .codex }.map(\.session))
-        var wanted = Set(files.values.compactMap { $0.fork?.parent }).subtracting(sessions)
-        stale.sort {
-            ($0.version.modified, $0.version.nanoseconds) > ($1.version.modified, $1.version.nanoseconds)
-        }
-        for entry in stale where !wanted.isEmpty {
-            guard let file = Self.reopen(entry.path, from: home) else {
-                skipped += 1
-                continue
-            }
-            defer { close(file) }
-            guard
-                let log = try load(
-                    file, name: entry.path.last!, provider: .codex, since: since, listed: entry.version)
-            else { continue }
-            sessions.insert(log.session)
-            wanted.remove(log.session)
-            if let parent = log.fork?.parent, !sessions.contains(parent) { wanted.insert(parent) }
-        }
-    }
-
-    private static func reopen(_ path: [String], from home: Int32) -> Int32? {
-        var fd = dup(home)
-        for (offset, name) in path.enumerated() {
-            let last = offset == path.count - 1
-            let next = openat(fd, name, last ? O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK : directoryFlags)
-            close(fd)
-            guard next >= 0 else { return nil }
-            fd = next
-        }
-        return fd
-    }
-
-    private mutating func visit(_ fd: Int32, provider: AgentProvider, since: Date, path: [String]) throws {
+    private mutating func visit(
+        _ fd: Int32, provider: AgentProvider, path: [String], seen: inout Set<UsageFileID>
+    ) throws {
         let depth = path.count - 2
         guard depth <= 64, let folder = fdopendir(fd) else {
             close(fd)
@@ -138,26 +141,17 @@ struct UsageFiles {
                     skipped += 1
                     continue
                 }
-                try visit(child, provider: provider, since: since, path: path + [name])
+                try visit(child, provider: provider, path: path + [name], seen: &seen)
             case Int(S_IFREG) where name.hasSuffix(".jsonl"):
-                let listed = Version(provider, info)
-                if files[listed] != nil { continue }
-                if let cached = previous[listed], cached.since <= since, cached.limits.covers(now) {
-                    files[listed] = cached
-                    continue
-                }
+                let version = UsageVersion(info)
+                guard seen.insert(version.id).inserted else { continue }
+                let listing = UsageListing(path: path + [name], provider: provider, version: version)
                 // Every event in a log precedes its last write, so nothing in it can fall inside the window.
-                if modifiedDate(info) < since {
-                    if provider == .codex { stale.append((path + [name], listed)) }
-                    continue
+                if version.date < since {
+                    if provider == .codex { stale.append(listing) }
+                } else {
+                    listings.append(listing)
                 }
-                let file = openat(fd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
-                guard file >= 0 else {
-                    skipped += 1
-                    continue
-                }
-                defer { close(file) }
-                _ = try load(file, name: name, provider: provider, since: since, listed: nil)
             case Int(S_IFLNK):
                 skipped += 1
             default:
@@ -166,73 +160,100 @@ struct UsageFiles {
         }
     }
 
-    /// Reads an opened log, which must still be the listed file when `listed` is given.
-    private mutating func load(
-        _ file: Int32, name: String, provider: AgentProvider, since: Date, listed: Version?
-    ) throws -> UsageLog? {
-        var info = stat()
-        guard fstat(file, &info) == 0, Int(info.st_mode) & Int(S_IFMT) == Int(S_IFREG),
-            listed.map({ $0.device == info.st_dev && $0.inode == info.st_ino }) != false
-        else {
-            skipped += 1
-            return nil
+    /// Opens a listed log by its names, refusing links at every step.
+    static func open(_ path: [String], from home: URL) -> Int32? {
+        guard home.isFileURL, !home.path.utf8.contains(0) else { return nil }
+        var fd = Darwin.open(home.path, directoryFlags)
+        guard fd >= 0 else { return nil }
+        for (offset, name) in path.enumerated() {
+            let last = offset == path.count - 1
+            let next = openat(fd, name, last ? fileFlags : directoryFlags)
+            close(fd)
+            guard next >= 0 else { return nil }
+            fd = next
         }
-        // An active transcript may have grown between listing and opening.
-        let version = Version(provider, info)
-        var log = UsageLog(provider: provider, name: name, since: since, now: now)
-        guard try log.read(file, size: version.size) else {
-            skipped += 1
-            return nil
-        }
-        files[version] = log
-        return log
+        return fd
     }
 }
 
-private extension UsageLog {
-    /// Read at most the length observed on open. An actively appended log cannot prolong a refresh.
-    mutating func read(_ fd: Int32, size: off_t) throws -> Bool {
+extension UsageLog {
+    /// Reads complete lines from `cursor` up to the length observed on open, so an actively appended log
+    /// cannot prolong a refresh. An unterminated last line stays outside the cursor and is read next time.
+    /// Returns nil if the log can't be read; the caller then counts it as skipped.
+    mutating func read(_ fd: Int32, from start: Int64, size: Int64) throws -> UsageCursor? {
         let chunk = UnsafeMutableRawBufferPointer.allocate(byteCount: 256 * 1024, alignment: 16)
         defer { chunk.deallocate() }
         let decoder = JSONDecoder()
         let limit = 4 * 1024 * 1024
-        var offset: off_t = 0
+        var offset = start
+        var committed = start
         var fragment = Data()
         var discarding = false
         let ignore: StaticString = provider == .codex ? #""type":"response_item""# : #""type":"user""#
         while offset < size {
             try Task.checkCancellation()
-            let count = pread(fd, chunk.baseAddress, min(chunk.count, Int(size - offset)), offset)
+            let count = pread(fd, chunk.baseAddress, min(chunk.count, Int(size - offset)), off_t(offset))
             if count < 0 && errno == EINTR { continue }
-            guard count > 0 else { return false }
-            offset += off_t(count)
+            guard count > 0 else { return nil }
+            let base = offset
+            offset += Int64(count)
             var cursor = chunk.baseAddress!
             let end = cursor + count
             while cursor < end {
-                let newline = memchr(cursor, 10, end - cursor)
-                let length = (newline ?? end) - cursor
-                let finished = newline != nil || offset == size
+                guard let newline = memchr(cursor, 10, end - cursor) else {
+                    // Keep the partial line for the next chunk; it is decoded once its newline arrives.
+                    let length = end - cursor
+                    if !discarding {
+                        if fragment.count + length > limit {
+                            skipped += 1
+                            discarding = true
+                            fragment.removeAll(keepingCapacity: true)
+                        } else if !(fragment.isEmpty && Self.isPrompt(cursor, length: length, marker: ignore)) {
+                            fragment.append(cursor.assumingMemoryBound(to: UInt8.self), count: length)
+                        } else {
+                            discarding = true
+                        }
+                    }
+                    cursor = end
+                    continue
+                }
+                let length = newline - cursor
                 if discarding || (fragment.isEmpty && Self.isPrompt(cursor, length: length, marker: ignore)) {
-                    discarding = !finished
+                    discarding = false
                 } else if fragment.count + length > limit {
                     skipped += 1
-                    discarding = !finished
                     fragment.removeAll(keepingCapacity: true)
-                } else if finished && fragment.isEmpty {
+                } else if fragment.isEmpty {
                     if length > 0 {
                         decode(Data(bytesNoCopy: cursor, count: length, deallocator: .none), with: decoder)
                     }
                 } else {
                     fragment.append(cursor.assumingMemoryBound(to: UInt8.self), count: length)
-                    if finished {
-                        decode(fragment, with: decoder)
-                        fragment.removeAll(keepingCapacity: true)
-                    }
+                    decode(fragment, with: decoder)
+                    fragment.removeAll(keepingCapacity: true)
                 }
-                cursor += length + 1
+                cursor = UnsafeMutableRawPointer(mutating: newline) + 1
+                committed = base + Int64(UnsafeRawPointer(cursor) - UnsafeRawPointer(chunk.baseAddress!))
             }
         }
-        return true
+        guard let hash = Self.guardHash(fd, before: committed) else { return nil }
+        return UsageCursor(offset: committed, guardHash: hash)
+    }
+
+    static func guardHash(_ fd: Int32, before offset: Int64) -> Data? {
+        let length = Int(min(offset, 4096))
+        guard length > 0 else { return Data() }
+        var bytes = [UInt8](repeating: 0, count: length)
+        var done = 0
+        while done < length {
+            let count = bytes.withUnsafeMutableBytes {
+                pread(fd, $0.baseAddress! + done, length - done, off_t(offset) - off_t(length - done))
+            }
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { return nil }
+            done += count
+        }
+        return Data(SHA256.hash(data: bytes))
     }
 
     /// The common non-metered rows can contain megabytes of tool output or inline attachments.

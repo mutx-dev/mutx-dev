@@ -457,7 +457,7 @@ struct HeadlessTests {
         #expect(
             Set(tools.compactMap { $0["name"] as? String }) == [
                 "tidy_status", "tidy_plan", "tidy_apply", "explain_path", "protect_path", "list_rules",
-                "worktrees",
+                "worktrees", "usage_summary",
             ])
         for tool in tools {
             #expect((tool["inputSchema"] as? [String: Any])?["additionalProperties"] as? Bool == false)
@@ -538,5 +538,87 @@ struct HeadlessTests {
         #expect(codexHook["type"] as? String == "command")
         #expect(
             codexHook["command"] as? String == "'/m' --tidy --trigger hook --scope \"$PWD\" >/dev/null 2>&1")
+    }
+
+    // MARK: Usage
+
+    @Test func usageParsesItsRangeAndRejectsOthers() throws {
+        #expect(try Headless.parse(["--usage"]) == .usage(json: false, range: .week))
+        #expect(
+            try Headless.parse(["--usage", "--range", "24h", "--json"]) == .usage(json: true, range: .hours))
+        #expect(try Headless.parse(["--usage", "--range", "90d"]) == .usage(json: false, range: .quarter))
+        #expect(throws: (any Error).self) { try Headless.parse(["--usage", "--range", "1y"]) }
+        #expect(throws: (any Error).self) {
+            try Headless.parse(["--usage", "--range", "7d", "--range", "30d"])
+        }
+        #expect(throws: (any Error).self) { try Headless.parse(["--usage", "--fresh"]) }
+    }
+
+    @Test func usageIsRefusedWhileReadingIsOff() async throws {
+        let fixture = try Fixture()
+        var environment = fixture.environment
+        environment.usage = { nil }
+        let report = await Tidier(environment: environment).usage(range: .week)
+        #expect(report.code == HeadlessReport.refused)
+    }
+
+    @Test func usageSummarizesCountsPricesAndLimits() async throws {
+        let fixture = try Fixture()
+        let now = fixture.now
+        let hour = try #require(Calendar.current.dateInterval(of: .hour, for: now)?.start)
+        let snapshot = UsageSnapshot(
+            samples: [
+                UsageSample(
+                    provider: .codex, model: "gpt-5.5", hour: hour, session: "a",
+                    tokens: TokenCounts(input: 1_000_000, cached: 2_000_000, output: 100_000), source: .codexApp
+                ),
+                UsageSample(
+                    provider: .claude, model: "private-model", hour: hour.addingTimeInterval(-3_600),
+                    session: "b",
+                    tokens: TokenCounts(input: 10, output: 5), source: .claudeCode),
+                UsageSample(
+                    provider: .codex, model: "gpt-5.5", hour: hour.addingTimeInterval(-40 * 86_400),
+                    session: "c",
+                    tokens: TokenCounts(input: 99), source: .codexCLI),
+            ],
+            scannedAt: now, providers: [.codex, .claude],
+            codexLimits: [
+                CodexLimit(
+                    windowMinutes: 300, usedPercent: 10, resetsAt: now.addingTimeInterval(600), observedAt: now),
+                CodexLimit(
+                    windowMinutes: 10_080, usedPercent: 100, resetsAt: now.addingTimeInterval(9_000),
+                    observedAt: now),
+            ],
+            claudeLimits: [
+                ClaudeLimitHit(
+                    name: "weekly", hitAt: now.addingTimeInterval(-60), resetsAt: now.addingTimeInterval(60))
+            ])
+        var environment = fixture.environment
+        environment.usage = { HeadlessUsage(snapshot: snapshot) }
+        let report = await Tidier(environment: environment).usage(range: .week)
+        #expect(report.code == HeadlessReport.done)
+        let object = try #require(
+            JSONSerialization.jsonObject(with: Data(report.json.utf8)) as? [String: Any])
+        #expect(object["range"] as? String == "7d")
+        #expect((object["tokens"] as? [String: Any])?["total"] as? Int == 3_100_015)
+        #expect(object["sessions"] as? Int == 2)
+        #expect(object["unpricedTokens"] as? Int == 15)
+        // gpt-5.5: 1M input at $5, 2M cached at $0.50 and 100k output at $30.
+        #expect(object["estimateUSD"] as? Double == 9)
+        let models = try #require(object["models"] as? [[String: Any]])
+        #expect(models.first?["model"] as? String == "gpt-5.5")
+        let limits = try #require(object["limits"] as? [String: Any])
+        let codex = try #require(limits["codex"] as? [[String: Any]])
+        #expect(codex.first?["blocked"] as? Bool == true)
+        #expect(codex.first?["usedPercent"] as? Double == 100)
+        #expect((limits["claude"] as? [[String: Any]])?.first?["name"] as? String == "weekly")
+        #expect(report.text.contains("not a bill"))
+
+        let empty = await Tidier(environment: environment).usage(range: .hours)
+        #expect(empty.code == HeadlessReport.done || empty.code == HeadlessReport.nothing)
+        let mcp = await MCPServer.call("usage_summary", ["range": "30d"], Tidier(environment: environment))
+        #expect(mcp["isError"] as? Bool == false)
+        let refused = await MCPServer.call("usage_summary", ["range": "1y"], Tidier(environment: environment))
+        #expect(refused["isError"] as? Bool == true)
     }
 }
