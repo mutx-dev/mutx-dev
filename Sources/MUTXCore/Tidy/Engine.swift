@@ -27,6 +27,7 @@ package enum TidyEngine {
     /// With `context.caches`, what earlier surveys measured is reused where FSEvents shows nothing changed.
     static func survey(_ context: TidyContext, rules: [any TidyRule], seconds: Double) async -> TidySurvey {
         var cache: SurveyCache?
+        var index: DiskIndex?
         if let folder = context.caches {
             // Reading the FSEvents history blocks, so it stays off the cooperative pool.
             cache = await withCheckedContinuation { continuation in
@@ -34,9 +35,15 @@ package enum TidyEngine {
                     continuation.resume(returning: SurveyCache.begin(in: folder, home: context.home))
                 }
             }
+            // Only an index that is already there: a cold walk of home would cost more than it saves one survey.
+            index = try? await DiskIndex.open(
+                DiskIndexScope(
+                    home: context.home, temporary: context.temporary, shared: URL(filePath: "/private/tmp"),
+                    fullDiskAccess: CoverageReport.hasFullDiskAccess(home: context.home)),
+                in: folder, rebuild: false)?.0
         }
         let result = await SurveyCache.$current.withValue(cache) {
-            await search(context, rules: rules, seconds: seconds)
+            await DiskIndex.$current.withValue(index) { await search(context, rules: rules, seconds: seconds) }
         }
         cache?.end()
         // The snapshot the app and `--plan --cached` show first: only a survey of every rule that's on.
@@ -226,7 +233,12 @@ package enum TidyEngine {
     /// `policy.automatic` is on. Plans older than four hours are refused. Returns a run with a single skip when
     /// another tidy holds the lock.
     package static func apply(_ plan: TidyPlan, trigger: TidyTrigger, context: TidyContext) async -> TidyRun {
-        await TidyExecutor().apply(plan, trigger: trigger, context: context)
+        await acting { await TidyExecutor().apply(plan, trigger: trigger, context: context) }
+    }
+
+    /// Runs `body` with no survey cache or disk index bound, so every check while acting reads the disk itself.
+    static func acting<T>(_ body: () async -> T) async -> T {
+        await SurveyCache.$current.withValue(nil) { await DiskIndex.$current.withValue(nil) { await body() } }
     }
 
     /// Record that a person reviewed and approved exactly `plan` in the app, so `mutx --apply` or MCP may apply it,
@@ -242,7 +254,7 @@ package enum TidyEngine {
 
     /// Move put-back entries to Trash again, for Redo. Each must still be the exact item that was put back.
     package static func redo(_ entries: [TidyEntry], context: TidyContext) async -> TidyRun {
-        await TidyExecutor().redo(entries, context: context)
+        await acting { await TidyExecutor().redo(entries, context: context) }
     }
 
     /// Resolve actions a crash interrupted between acting and recording. Skipped while another tidy runs.
@@ -259,7 +271,7 @@ package enum TidyEngine {
     }
 
     package static func tidy(trigger: TidyTrigger, context: TidyContext) async -> (TidySurvey, TidyRun) {
-        await TidyExecutor().tidy(trigger: trigger, context: context)
+        await acting { await TidyExecutor().tidy(trigger: trigger, context: context) }
     }
 
 }

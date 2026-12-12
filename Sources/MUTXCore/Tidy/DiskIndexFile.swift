@@ -264,7 +264,7 @@ extension DiskIndex {
     /// `directory` it always walks and keeps nothing. With `rebuild` false it returns nil rather than walk.
     ///
     /// Blocking; one open at a time across processes, so a second waits for the first and then only replays.
-    static func open(
+    static func openBlocking(
         _ scope: DiskIndexScope, in directory: URL?, rebuild: Bool, now: Date = Date(), timeout: TimeInterval = 20,
         stopped: @escaping @Sendable () -> Bool = { false }
     ) throws -> (DiskIndex, DiskIndexStatus)? {
@@ -350,7 +350,7 @@ extension DiskIndex {
         return (index, status)
     }
 
-    /// `open` on a utility-priority thread of its own, cancelled with the calling task.
+    /// `openBlocking` on a utility-priority thread of its own, cancelled with the calling task.
     package static func open(_ scope: DiskIndexScope, in directory: URL?, rebuild: Bool = true) async throws
         -> (DiskIndex, DiskIndexStatus)?
     {
@@ -360,7 +360,7 @@ extension DiskIndex {
                 let thread = Thread {
                     continuation.resume(
                         with: Result {
-                            try open(scope, in: directory, rebuild: rebuild, stopped: { stop.isSet })
+                            try openBlocking(scope, in: directory, rebuild: rebuild, stopped: { stop.isSet })
                         })
                 }
                 thread.qualityOfService = .utility

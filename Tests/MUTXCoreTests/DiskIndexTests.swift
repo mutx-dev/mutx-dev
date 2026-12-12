@@ -41,7 +41,7 @@ private final class IndexFixture {
     }
 
     func open(kept: Bool = true) throws -> (DiskIndex, DiskIndexStatus) {
-        try #require(try DiskIndex.open(scope, in: kept ? support : nil, rebuild: true))
+        try #require(try DiskIndex.openBlocking(scope, in: kept ? support : nil, rebuild: true))
     }
 
     /// Every root walked with fts, the way `TreeStats` measures.

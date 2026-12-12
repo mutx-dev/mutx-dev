@@ -96,16 +96,18 @@ struct TreeWalk: Codable, Sendable {
         return stats
     }
 
-    /// The walk for `url`, from the survey's cache when nothing changed since it was kept.
+    /// The walk for `url`, from the survey's cache when nothing changed since it was kept, else from the survey's
+    /// disk index when it can answer, else from the disk.
     static func of(_ url: URL, limit: Int = 5_000_000, deadline: Date? = nil) -> TreeWalk {
         guard let cache = SurveyCache.current, let place = cache.place(url.path) else {
-            return walk(url, limit: limit, deadline: deadline)
+            return DiskIndex.current?.walk(url, limit: limit) ?? walk(url, limit: limit, deadline: deadline)
         }
         if let kept = cache.walk(place.key), kept.root == place.identity, kept.entries <= limit,
             kept.links.unchanged(on: place.identity.device)
         {
             return kept
         }
+        if let indexed = DiskIndex.current?.walk(url, limit: limit) { return indexed }
         var fresh = walk(url, limit: limit, deadline: deadline)
         fresh.root = place.identity
         if fresh.complete && fresh.links.count <= SurveyCache.linkLimit { cache.remember(fresh, at: place.key) }

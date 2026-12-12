@@ -762,6 +762,41 @@ struct TidyEngineTests {
                 && FileManager.default.fileExists(atPath: holdout.path))
     }
 
+    @Test func actingMeasuresTheDiskEvenWithAStaleIndexBound() async throws {
+        let fixture = try TidyFixture()
+        let file = try fixture.file("home/scratch/busy/a.txt")
+        let folder = file.deletingLastPathComponent()
+        let scope = DiskIndexScope(
+            home: fixture.home, temporary: fixture.root.appending(path: "T"),
+            shared: fixture.root.appending(path: "shared"), fullDiskAccess: true)
+        // Built before the change below and never brought up to date.
+        let stale = try #require(try DiskIndex.openBlocking(scope, in: nil, rebuild: true)).0
+        let finding = try fixture.finding(folder, rule: "scratch")
+        let planned = Date()
+        try await Task.sleep(for: .milliseconds(20))
+        // Writing inside an existing file leaves the folder's own fingerprint as it was.
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.write(contentsOf: Data("changed".utf8))
+        try handle.close()
+        try Fingerprint.verify(folder, finding.fingerprint)
+
+        // Finding reads the index while it is bound, so a survey would see the old state.
+        let indexed = DiskIndex.$current.withValue(stale) { TreeStats.measure(folder) }
+        let disk = TreeStats.measure(folder)
+        #expect(try #require(indexed.newest) < planned)
+        #expect(try #require(disk.newest) > planned)
+
+        let run = await DiskIndex.$current.withValue(stale) {
+            await TidyEngine.acting {
+                await fixture.executor([StubRule(id: "scratch")]).apply(
+                    TidyPlan(findings: [finding], created: planned), trigger: .manual, context: fixture.context())
+            }
+        }
+        #expect(run.entries.isEmpty)
+        #expect(run.skipped.first?.reason == "Something inside it changed in the last hour.")
+        #expect(FileManager.default.fileExists(atPath: folder.path))
+    }
+
     @Test func backdatedCopiesStaleAndForeignPlansAndUnknownTerritoryAreRefused() async throws {
         let fixture = try TidyFixture()
         let copied = try fixture.file("home/scratch/copied/a.txt")
