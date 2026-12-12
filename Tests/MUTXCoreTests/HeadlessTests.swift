@@ -185,11 +185,13 @@ struct HeadlessTests {
         #expect(try Headless.parse(["--hook-snippet", "codex"]) == .hookSnippet(.codex))
         #expect(try Headless.parse(["--explain", "relative/path"]) == .explain("relative/path", json: false))
         #expect(try Headless.parse(["--coverage", "--json"]) == .coverage(json: true))
+        #expect(try Headless.parse(["--index"]) == .index(json: false, verify: false))
+        #expect(try Headless.parse(["--index", "--verify", "--json"]) == .index(json: true, verify: true))
         for invalid in [
             ["--tidy", "--trigger", "mcp"], ["--tidy", "--trigger", "manual"], ["--apply"],
             ["--apply", "--json"],
             ["--status", "--rule", "x"], ["--plan", "--scope", "/a", "--scope", "/b"], ["--frobnicate"],
-            ["--rules", "extra"], ["--coverage", "--rule", "x"], ["--hook-snippet", "cursor"],
+            ["--rules", "extra"], ["--coverage", "--rule", "x"], ["--index", "--fresh"], ["--hook-snippet", "cursor"],
             ["open", "--status"], ["--plan", "--rule"],
         ] {
             #expect(throws: (any Error).self, "\(invalid)") { try Headless.parse(invalid) }

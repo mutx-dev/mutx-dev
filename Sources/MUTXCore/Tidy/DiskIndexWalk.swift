@@ -125,7 +125,8 @@ final class IndexLister {
                 if info.st_nlink > 1 {
                     part.links.append(
                         DiskIndex.Link(
-                            inode: info.st_ino, bytes: bytes, modified: identity.modified, owned: owned ? 1 : 0))
+                            inode: info.st_ino, bytes: bytes, modified: identity.modified, owned: owned ? 1 : 0)
+                    )
                     record.linkCount += 1
                 } else if owned {
                     record.ownedBytes &+= bytes
@@ -197,7 +198,10 @@ final class IndexWalk: @unchecked Sendable {
     private var parts: [IndexPart?] = []
     private let stopped: @Sendable () -> Bool
 
-    init(scope: DiskIndexScope, roots: [IndexRoot], rootKeys: Set<DiskKey>, stopped: @escaping @Sendable () -> Bool) {
+    init(
+        scope: DiskIndexScope, roots: [IndexRoot], rootKeys: Set<DiskKey>,
+        stopped: @escaping @Sendable () -> Bool
+    ) {
         self.scope = scope
         self.roots = roots
         self.rootKeys = rootKeys
@@ -258,7 +262,8 @@ final class IndexWalk: @unchecked Sendable {
                     let code = (error as? POSIXError)?.code.rawValue ?? EIO
                     if code != ENOENT {
                         _ = part.add(
-                            name: unit.name, parent: unit.parent, inode: 0, flags: Flag.unreadable | Flag.refused, error: code)
+                            name: unit.name, parent: unit.parent, inode: 0,
+                            flags: Flag.unreadable | Flag.refused, error: code)
                     }
                     return
                 }

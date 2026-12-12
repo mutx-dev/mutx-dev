@@ -789,7 +789,8 @@ struct TidyEngineTests {
         let run = await DiskIndex.$current.withValue(stale) {
             await TidyEngine.acting {
                 await fixture.executor([StubRule(id: "scratch")]).apply(
-                    TidyPlan(findings: [finding], created: planned), trigger: .manual, context: fixture.context())
+                    TidyPlan(findings: [finding], created: planned), trigger: .manual,
+                    context: fixture.context())
             }
         }
         #expect(run.entries.isEmpty)

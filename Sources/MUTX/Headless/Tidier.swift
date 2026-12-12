@@ -220,8 +220,9 @@ struct Tidier: Sendable {
     }
 
     /// Brings the disk index up to date, walking from scratch if it must, and reports its size, age and how long
-    /// loading, replaying and saving took. Reads metadata only.
-    func index() async -> HeadlessReport {
+    /// loading, replaying and saving took. With `verify`, also walks the disk from scratch right after and lists the
+    /// folders whose numbers differ, which only changes made in between should explain. Reads metadata only.
+    func index(verify: Bool = false) async -> HeadlessReport {
         let context = await environment.context()
         let folder = context.caches ?? TidyJournal.directory
         let access = CoverageReport.hasFullDiskAccess(home: context.home)
@@ -240,14 +241,22 @@ struct Tidier: Sendable {
         let (index, status) = opened
         let milliseconds = { (seconds: Double) in (seconds * 1000).rounded() }
         let bytes = index.bytes
-        let object: [String: Any] = [
+        var differences = [DiskIndex.Difference]()
+        var fresh: Int64?
+        if verify, let cold = try? await DiskIndex.open(scope, in: nil)?.0 {
+            differences = index.differences(from: cold)
+            fresh = cold.bytes
+        }
+        var object: [String: Any] = [
             "file": folder.appending(path: DiskIndex.fileName).path, "fileBytes": status.fileBytes,
             "directories": status.directories, "hardLinks": status.links, "bytes": bytes,
-            "created": Self.stamp(status.created), "ageSeconds": Int(environment.now().timeIntervalSince(status.created)),
+            "created": Self.stamp(status.created),
+            "ageSeconds": Int(environment.now().timeIntervalSince(status.created)),
             "eventID": status.cursor, "volume": index.volume, "fullDiskAccess": access,
             "rebuilt": status.rebuilt ?? NSNull(), "reread": status.applied.reread,
             "rescanned": status.applied.rescanned, "walked": status.applied.walked,
             "loadMilliseconds": milliseconds(status.loadSeconds),
+            "historyMilliseconds": milliseconds(status.historySeconds),
             "replayMilliseconds": milliseconds(status.replaySeconds),
             "buildMilliseconds": milliseconds(status.buildSeconds),
             "saveMilliseconds": milliseconds(status.saveSeconds),
@@ -260,12 +269,32 @@ struct Tidier: Sendable {
             lines.append("Walked from scratch in \(Int(milliseconds(status.buildSeconds))) ms: \(rebuilt).")
         } else {
             lines.append(
-                "Loaded in \(Int(milliseconds(status.loadSeconds))) ms, replayed in "
+                "Loaded in \(Int(milliseconds(status.loadSeconds))) ms, read history in "
+                    + "\(Int(milliseconds(status.historySeconds))) ms, applied it in "
                     + "\(Int(milliseconds(status.replaySeconds))) ms: \(status.applied.reread) folders read again, "
                     + "\(status.applied.rescanned) rescanned, \(status.applied.walked) new")
         }
         lines.append("Saved in \(Int(milliseconds(status.saveSeconds))) ms")
         if !access { lines.append("Without Full Disk Access some folders are skipped.") }
+        if let fresh {
+            let shown = differences.prefix(50)
+            object["verify"] = [
+                "walkedBytes": fresh, "differingFolders": differences.count,
+                "differences": shown.map { difference -> [String: Any] in
+                    [
+                        "path": difference.path, "bytes": difference.bytes ?? NSNull(),
+                        "walkedBytes": difference.otherBytes ?? NSNull(), "files": difference.files ?? NSNull(),
+                        "walkedFiles": difference.otherFiles ?? NSNull(),
+                    ]
+                },
+            ]
+            lines.append(
+                "A fresh walk measured \(Self.size(fresh)); \(differences.count) folders differ "
+                    + "(\(Self.size(bytes - fresh)) in all)")
+            lines += shown.map {
+                "  \($0.bytes.map { Self.size($0) } ?? "absent") → \($0.otherBytes.map { Self.size($0) } ?? "absent")\t\($0.path)"
+            }
+        }
         return HeadlessReport(code: HeadlessReport.done, object: object, text: lines.joined(separator: "\n"))
     }
 

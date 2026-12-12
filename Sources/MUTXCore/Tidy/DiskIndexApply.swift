@@ -104,7 +104,9 @@ extension DiskIndex {
             next += 1
             guard !records[Int(folder)].has(Flag.removed), done.insert(folder).inserted else { continue }
             if stopped() { throw CancellationError() }
-            switch try reread(folder, roots: roots, lister: lister, units: &units, parts: &parts, stopped: stopped) {
+            switch try reread(
+                folder, roots: roots, lister: lister, units: &units, parts: &parts, stopped: stopped)
+            {
             case .read:
                 result.reread += 1
             case .unchanged:
@@ -192,7 +194,9 @@ extension DiskIndex {
             for child in children(folder) where !records[Int(child)].has(Flag.removed) {
                 let kept = records[Int(child)]
                 let name = name(child)
-                if !kept.has(Flag.unopened | Flag.unreadable), let info = wanted[name], info.st_ino == kept.inode {
+                if !kept.has(Flag.unopened | Flag.unreadable), let info = wanted[name],
+                    info.st_ino == kept.inode
+                {
                     wanted[name] = nil
                     // The owner comes from the parent's listing.
                     if info.st_uid == owner {

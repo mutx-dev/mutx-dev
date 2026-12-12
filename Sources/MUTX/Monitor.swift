@@ -75,7 +75,9 @@ private actor StorageWorker {
     ) async throws -> (snapshot: StorageSnapshot, history: StorageHistory, issue: String?, indexed: Bool) {
         let locations = locations(options)
         let names = Dictionary(uniqueKeysWithValues: locations.map { ($0.id, $0.name) })
-        let detail: @Sendable (InventoryProgress) -> Void = { events(.progress(names[$0.root] ?? "Storage", $0)) }
+        let detail: @Sendable (InventoryProgress) -> Void = {
+            events(.progress(names[$0.root] ?? "Storage", $0))
+        }
         let index = try? await DiskIndex.open(indexScope, in: indexFolder, rebuild: false)?.0
         try Task.checkCancellation()
         let scan =
@@ -294,7 +296,8 @@ final class Monitor {
                 if id == ticket, freeBytes == nil { freeBytes = free }
             }
             do {
-                let (snapshot, log, issue, indexed) = try await worker.measure(options, clear: clearBeforeScan) {
+                let (snapshot, log, issue, indexed) = try await worker.measure(options, clear: clearBeforeScan)
+                {
                     event in
                     Task { @MainActor in self.receive(event, ticket: id) }
                 }

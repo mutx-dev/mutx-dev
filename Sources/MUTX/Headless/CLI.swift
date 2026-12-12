@@ -15,7 +15,7 @@ enum HeadlessCommand: Equatable {
     case rules(json: Bool)
     case worktrees(json: Bool)
     case coverage(json: Bool)
-    case index(json: Bool)
+    case index(json: Bool, verify: Bool)
     case usage(json: Bool, range: TimeRange)
     case hookSnippet(HookHarness)
     case mcp
@@ -121,8 +121,8 @@ enum Headless {
             (report, json) = (await tidier.worktrees(), asJSON)
         case .coverage(let asJSON):
             (report, json) = (await tidier.coverage(), asJSON)
-        case .index(let asJSON):
-            (report, json) = (await tidier.index(), asJSON)
+        case .index(let asJSON, let verify):
+            (report, json) = (await tidier.index(verify: verify), asJSON)
         case .usage(let asJSON, let range):
             (report, json) = (await tidier.usage(range: range), asJSON)
         }
@@ -144,6 +144,7 @@ enum Headless {
         var json = false
         var fresh = false
         var cached = false
+        var verify = false
         var rules: [String] = []
         var scope: String?
         var trigger: TidyTrigger?
@@ -190,8 +191,8 @@ enum Headless {
             allowed = ["--json"]
             command = .coverage(json: false)
         case "--index":
-            allowed = ["--json"]
-            command = .index(json: false)
+            allowed = ["--json", "--verify"]
+            command = .index(json: false, verify: false)
         case "--usage":
             allowed = ["--json", "--range"]
             command = .usage(json: false, range: .week)
@@ -212,6 +213,7 @@ enum Headless {
             case "--json": json = true
             case "--fresh": fresh = true
             case "--cached": cached = true
+            case "--verify": verify = true
             case "--rule": rules.append(try value(flag))
             case "--scope":
                 guard scope == nil else { throw Failure("Give one --scope.") }
@@ -244,7 +246,7 @@ enum Headless {
         case .rules: return .rules(json: json)
         case .worktrees: return .worktrees(json: json)
         case .coverage: return .coverage(json: json)
-        case .index: return .index(json: json)
+        case .index: return .index(json: json, verify: verify)
         case .usage: return .usage(json: json, range: range ?? .week)
         default: return command
         }
@@ -328,7 +330,8 @@ enum Headless {
           mutx --rules [--json]              every rule with its safety class, mode and idle hours
           mutx --worktrees [--json]          worktree findings
           mutx --coverage [--json]           what rules explain, known project work and what neither covers
-          mutx --index [--json]              bring the disk index up to date and show its state and timings
+          mutx --index [--verify] [--json]   bring the disk index up to date and show its state and timings;
+                                             --verify also walks the disk and lists folders that differ
           mutx --usage [--range 24h|7d|30d|90d] [--json]
                                              local token counts, an API price estimate and limits, if
                                              usage reading is on; 7d by default

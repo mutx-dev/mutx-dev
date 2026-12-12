@@ -83,7 +83,10 @@ struct DiskIndexTests {
         #expect(status.rebuilt != nil)
         #expect(f.indexed(index) == f.bruteForce())
         for path in ["home", "home/a", "home/a/b", "home/repo", "home/kept", "T", "shared/mine"] {
-            #expect(same(index.walk(f.url(path), limit: .max), TreeWalk.walk(f.url(path), limit: .max, deadline: nil)))
+            #expect(
+                same(
+                    index.walk(f.url(path), limit: .max), TreeWalk.walk(f.url(path), limit: .max, deadline: nil)
+                ))
         }
         #expect(index.walk(f.url("home/repo"), limit: .max)?.checkout == true)
         #expect(index.walk(f.url("home/kept"), limit: .max)?.kept == true)
@@ -125,8 +128,12 @@ struct DiskIndexTests {
         #expect(f.indexed(index) == f.bruteForce())
         #expect(
             same(
-                index.walk(f.url("home/a"), limit: .max), TreeWalk.walk(f.url("home/a"), limit: .max, deadline: nil)))
-        #expect(same(index.walk(f.url("T/new"), limit: .max), TreeWalk.walk(f.url("T/new"), limit: .max, deadline: nil)))
+                index.walk(f.url("home/a"), limit: .max),
+                TreeWalk.walk(f.url("home/a"), limit: .max, deadline: nil)))
+        #expect(
+            same(
+                index.walk(f.url("T/new"), limit: .max),
+                TreeWalk.walk(f.url("T/new"), limit: .max, deadline: nil)))
     }
 
     @Test func aDeletedOrRenamedFolderMovesInTheIndex() throws {
@@ -144,7 +151,8 @@ struct DiskIndexTests {
         #expect(index.walk(f.url("home/from/moved"), limit: .max) == nil)
         #expect(
             same(
-                index.walk(f.url("home/to"), limit: .max), TreeWalk.walk(f.url("home/to"), limit: .max, deadline: nil)))
+                index.walk(f.url("home/to"), limit: .max),
+                TreeWalk.walk(f.url("home/to"), limit: .max, deadline: nil)))
         #expect(f.indexed(index) == f.bruteForce())
         // The incremental result is the one a cold build gives.
         let (cold, _) = try f.open(kept: false)
@@ -206,7 +214,8 @@ struct DiskIndexTests {
         let f = try IndexFixture()
         for folder in 0..<30 { try f.write("home/f\(folder)/g/h", bytes: folder * 1_000) }
         let (built, _) = try f.open()
-        let loaded = try DiskIndex.load(from: f.support.appending(path: DiskIndex.fileName), scope: f.scope).get()
+        let loaded = try DiskIndex.load(from: f.support.appending(path: DiskIndex.fileName), scope: f.scope)
+            .get()
         #expect(loaded.directories == built.directories)
         #expect(loaded.bytes == built.bytes)
         #expect(loaded.path(Int32(loaded.directories - 1)) == built.path(Int32(built.directories - 1)))
@@ -260,7 +269,8 @@ struct DiskIndexTests {
             #expect(summary.buildGroups == scan.buildGroups, "\(scan.root.id)")
             #expect(summary.families == scan.families, "\(scan.root.id)")
             #expect(summary.candidates.map(\.id) == scan.candidates.map(\.id), "\(scan.root.id)")
-            #expect(summary.protected == scan.protected, "\(scan.root.id) \(summary.protected) \(scan.protected)")
+            #expect(
+                summary.protected == scan.protected, "\(scan.root.id) \(summary.protected) \(scan.protected)")
             #expect(summary.issues == scan.issues, "\(scan.root.id)")
             #expect(summary.missing == scan.missing, "\(scan.root.id)")
         }

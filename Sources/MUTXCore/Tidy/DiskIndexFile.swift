@@ -12,6 +12,9 @@ package struct DiskIndexStatus: Sendable {
     /// Size of the saved file, 0 when the index isn't kept.
     package var fileBytes: Int64 = 0
     package var loadSeconds = 0.0
+    /// Reading FSEvents history since the saved event id.
+    package var historySeconds = 0.0
+    /// Applying what it reported.
     package var replaySeconds = 0.0
     package var buildSeconds = 0.0
     package var saveSeconds = 0.0
@@ -69,7 +72,8 @@ extension DiskIndex {
         header.add(checksum.value)
         header.bytes += [UInt8](repeating: 0, count: (8 - header.bytes.count % 8) % 8)
 
-        let temporary = file.deletingLastPathComponent().appending(path: ".\(Self.fileName).\(UUID().uuidString)")
+        let temporary = file.deletingLastPathComponent().appending(
+            path: ".\(Self.fileName).\(UUID().uuidString)")
         let fd = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         var written = true
@@ -235,7 +239,9 @@ extension DiskIndex {
             let source = raw.baseAddress! + offset
             offset += size
             return [T](unsafeUninitializedCapacity: count) { buffer, initialized in
-                if count > 0 { UnsafeMutableRawPointer(buffer.baseAddress!).copyMemory(from: source, byteCount: size) }
+                if count > 0 {
+                    UnsafeMutableRawPointer(buffer.baseAddress!).copyMemory(from: source, byteCount: size)
+                }
                 initialized = count
             }
         }
@@ -249,7 +255,8 @@ extension DiskIndex {
             var hash = value
             let words = buffer.count / 8
             for word in 0..<words {
-                hash = (hash ^ buffer.loadUnaligned(fromByteOffset: word * 8, as: UInt64.self)) &* 0x100_0000_01b3
+                hash =
+                    (hash ^ buffer.loadUnaligned(fromByteOffset: word * 8, as: UInt64.self)) &* 0x100_0000_01b3
                 hash ^= hash >> 29
             }
             value = hash
@@ -265,7 +272,8 @@ extension DiskIndex {
     ///
     /// Blocking; one open at a time across processes, so a second waits for the first and then only replays.
     static func openBlocking(
-        _ scope: DiskIndexScope, in directory: URL?, rebuild: Bool, now: Date = Date(), timeout: TimeInterval = 20,
+        _ scope: DiskIndexScope, in directory: URL?, rebuild: Bool, now: Date = Date(),
+        timeout: TimeInterval = 20,
         stopped: @escaping @Sendable () -> Bool = { false }
     ) throws -> (DiskIndex, DiskIndexStatus)? {
         var status = DiskIndexStatus()
@@ -273,7 +281,8 @@ extension DiskIndex {
         if let directory {
             try? FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            lock = Darwin.open(directory.appending(path: "disk-index.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+            lock = Darwin.open(
+                directory.appending(path: "disk-index.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
             if lock >= 0 { flock(lock, LOCK_EX) }
         }
         defer {
@@ -283,7 +292,9 @@ extension DiskIndex {
             }
         }
         var info = stat()
-        let volume = scope.roots.first.flatMap { lstat($0.path, &info) == 0 ? DiskChanges.volume(info.st_dev) : nil }
+        let volume = scope.roots.first.flatMap {
+            lstat($0.path, &info) == 0 ? DiskChanges.volume(info.st_dev) : nil
+        }
         let start = FSEventsGetCurrentEventId()
         let file = directory?.appending(path: fileName)
         var index: DiskIndex?
@@ -307,10 +318,14 @@ extension DiskIndex {
                     let replay = Date()
                     let marker = file.deletingLastPathComponent().appending(
                         path: "disk-index.marker", directoryHint: .isDirectory)
-                    if let changes = DiskChanges.since(saved.cursor, after: start, marker: marker, timeout: timeout) {
+                    if let changes = DiskChanges.since(
+                        saved.cursor, after: start, marker: marker, timeout: timeout)
+                    {
+                        status.historySeconds = Date().timeIntervalSince(replay)
+                        let applying = Date()
                         let applied = try saved.apply(changes, stopped: stopped)
                         status.applied = applied
-                        status.replaySeconds = Date().timeIntervalSince(replay)
+                        status.replaySeconds = Date().timeIntervalSince(applying)
                         if let why = applied.rebuild {
                             reason = why
                         } else {

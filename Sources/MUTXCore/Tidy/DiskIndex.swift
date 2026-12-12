@@ -198,24 +198,15 @@ package final class DiskIndex: @unchecked Sendable {
     }
 
     /// Direct children of a record, in a compacted index.
-    func children(_ index: Int32) -> ChildSequence { ChildSequence(records: records, parent: Int(index)) }
-
-    struct ChildSequence: Sequence, IteratorProtocol {
-        let records: [Record]
-        var position: Int
-        let end: Int
-
-        init(records: [Record], parent: Int) {
-            self.records = records
-            position = parent + 1
-            end = parent + Int(records[parent].size)
+    func children(_ index: Int32) -> [Int32] {
+        var children = [Int32]()
+        var position = Int(index) + 1
+        let end = Int(index) + Int(records[Int(index)].size)
+        while position < end {
+            children.append(Int32(position))
+            position += Int(records[position].size)
         }
-
-        mutating func next() -> Int32? {
-            guard position < end else { return nil }
-            defer { position += Int(records[position].size) }
-            return Int32(position)
-        }
+        return children
     }
 
     enum Place: Equatable {
@@ -247,28 +238,44 @@ package final class DiskIndex: @unchecked Sendable {
 
     private func child(of parent: Int32, named component: Substring) -> Int32? {
         let wanted = Array(component.utf8)
-        var folded: String?
-        return names.withUnsafeBufferPointer { names in
-            for child in children(parent) {
-                let record = records[Int(child)]
-                guard !record.has(Flag.removed) else { continue }
-                let start = Int(record.nameStart)
-                let name = UnsafeBufferPointer(rebasing: names[start..<start + Int(record.nameLength)])
-                if name.elementsEqual(wanted) { return child }
+        let ascii = wanted.allSatisfy { $0 < 0x80 }
+        return records.withUnsafeBufferPointer { records in
+            names.withUnsafeBufferPointer { names in
+                func name(_ record: Record) -> UnsafeBufferPointer<UInt8> {
+                    let start = Int(record.nameStart)
+                    return UnsafeBufferPointer(rebasing: names[start..<start + Int(record.nameLength)])
+                }
+                let end = Int(parent) + Int(records[Int(parent)].size)
+                var position = Int(parent) + 1
+                while position < end {
+                    let record = records[position]
+                    if !record.has(Flag.removed), name(record).elementsEqual(wanted) { return Int32(position) }
+                    position += Int(record.size)
+                }
+                // APFS ignores case and Unicode normalization; rare, so only after an exact miss, and for plain
+                // ASCII names without building strings.
+                let folded = ascii ? "" : SurveyCache.fold(String(component))
+                position = Int(parent) + 1
+                while position < end {
+                    let record = records[position]
+                    defer { position += Int(record.size) }
+                    guard !record.has(Flag.removed) else { continue }
+                    let candidate = name(record)
+                    if ascii {
+                        guard candidate.count == wanted.count else { continue }
+                        if zip(candidate, wanted).allSatisfy({ Self.lower($0) == Self.lower($1) }) {
+                            return Int32(position)
+                        }
+                    } else if SurveyCache.fold(String(decoding: candidate, as: UTF8.self)) == folded {
+                        return Int32(position)
+                    }
+                }
+                return nil
             }
-            // APFS ignores case and normalization; rare, so only after an exact miss.
-            let target = folded ?? SurveyCache.fold(String(component))
-            folded = target
-            for child in children(parent) {
-                let record = records[Int(child)]
-                guard !record.has(Flag.removed) else { continue }
-                let start = Int(record.nameStart)
-                let name = String(decoding: names[start..<start + Int(record.nameLength)], as: UTF8.self)
-                if SurveyCache.fold(name) == target { return child }
-            }
-            return nil
         }
     }
+
+    private static func lower(_ byte: UInt8) -> UInt8 { byte >= 65 && byte <= 90 ? byte + 32 : byte }
 
     // MARK: Compaction
 
@@ -419,6 +426,50 @@ package final class DiskIndex: @unchecked Sendable {
         walk.newestSeconds = Int(seconds)
         walk.newestNanoseconds = Int(newest - seconds * 1_000_000_000)
         return walk
+    }
+
+    /// A folder whose direct numbers differ between two indexes of the same roots, for checking one against a cold
+    /// walk. Nil numbers mean the folder isn't recorded on that side.
+    package struct Difference: Sendable {
+        package let path: String
+        package let bytes: Int64?
+        package let otherBytes: Int64?
+        package let files: Int?
+        package let otherFiles: Int?
+    }
+
+    /// Folders whose direct bytes, files or readability differ from `other`, largest byte difference first.
+    package func differences(from other: DiskIndex) -> [Difference] {
+        func table(_ index: DiskIndex) -> [String: (Int64, Int, UInt32)] {
+            var table = [String: (Int64, Int, UInt32)](minimumCapacity: index.records.count)
+            var paths = [String]()
+            for (position, record) in index.records.enumerated() {
+                let path =
+                    record.parent < 0
+                    ? index.name(Int32(position))
+                    : paths[Int(record.parent)] + "/" + index.name(Int32(position))
+                paths.append(path)
+                let links = index.links[Int(record.linkStart)..<Int(record.linkStart + record.linkCount)]
+                table[path] = (
+                    record.ownedBytes + record.foreignBytes + links.reduce(0) { $0 + $1.bytes },
+                    Int(record.ownedFiles + record.foreignFiles) + links.count,
+                    record.flags & (Flag.unreadable | Flag.unopened)
+                )
+            }
+            return table
+        }
+        let mine = table(self)
+        let theirs = table(other)
+        var found = [Difference]()
+        for path in Set(mine.keys).union(theirs.keys) {
+            let a = mine[path]
+            let b = theirs[path]
+            if let a, let b, a == b { continue }
+            found.append(Difference(path: path, bytes: a?.0, otherBytes: b?.0, files: a?.1, otherFiles: b?.1))
+        }
+        return found.sorted {
+            abs(($0.bytes ?? 0) - ($0.otherBytes ?? 0)) > abs(($1.bytes ?? 0) - ($1.otherBytes ?? 0))
+        }
     }
 
     /// Allocated bytes of everything recorded, each hard-linked file once.

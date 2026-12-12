@@ -173,7 +173,8 @@ package struct StorageSnapshot: Sendable {
     /// `completed` receives each row as soon as it is known.
     package init(
         at date: Date, locations: [StorageLocation], index: DiskIndex,
-        disk: URL = FileManager.default.homeDirectoryForCurrentUser, detail: (InventoryProgress) -> Void = { _ in },
+        disk: URL = FileManager.default.homeDirectoryForCurrentUser,
+        detail: (InventoryProgress) -> Void = { _ in },
         completed: (StorageRow) -> Void = { _ in }
     ) throws {
         let indexed = Inventory.summaries(locations.map(\.root), index: index, now: date)

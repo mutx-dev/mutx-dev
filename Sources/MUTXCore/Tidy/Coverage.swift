@@ -140,6 +140,10 @@ package struct CoverageReport: Sendable {
     static func measure(_ context: TidyContext, rules: [any TidyRule], shared: URL, fullDiskAccess: Bool)
         async throws -> CoverageReport
     {
+        // The index comes up to date on its own thread while the rules name their territories.
+        let scope = DiskIndexScope(
+            home: context.home, temporary: context.temporary, shared: shared, fullDiskAccess: fullDiskAccess)
+        async let opened = DiskIndex.open(scope, in: context.caches)
         let territories = rules.flatMap { rule in
             rule.territory(in: context).map { (rule: rule.id, path: StorageLocation.physical($0).path) }
         }
@@ -155,13 +159,11 @@ package struct CoverageReport: Sendable {
             case .shallow(let names): patterns[location.root.url.path, default: []] += names
             }
         }
-        // Areas reach four levels under home, down to single checkouts such as ~/Developer/Code/Repos/Y.
-        let scope = DiskIndexScope(
-            home: context.home, temporary: context.temporary, shared: shared, fullDiskAccess: fullDiskAccess)
-        guard let (index, _) = try await DiskIndex.open(scope, in: context.caches) else {
+        guard let (index, _) = try await opened else {
             throw CancellationError()
         }
         try Task.checkCancellation()
+        // Areas reach four levels under home, down to single checkouts such as ~/Developer/Code/Repos/Y.
         let found = CoverageCount(
             index: index, areaDepths: [4, 1, 1], known: known, patterns: patterns,
             protectedRoot: StorageLocation.physical(context.temporary).path
@@ -169,7 +171,8 @@ package struct CoverageReport: Sendable {
         var volume = statfs()
         let measuredVolume = statfs(context.home.path, &volume) == 0
         let block = Int64(volume.f_bsize)
-        let all = found.areas().map { area in
+        // Rules are named only for the areas the report lists.
+        func area(_ area: (path: String, bytes: Int64, explained: Int64, project: Int64)) -> Area {
             Area(
                 path: area.path, bytes: area.bytes, explained: area.explained, project: area.project,
                 rules: Set(
@@ -177,9 +180,13 @@ package struct CoverageReport: Sendable {
                         \.rule)
                 ).sorted())
         }
-        let unexplained = all.filter { $0.unexplained > 0 }
-            .sorted { $0.unexplained == $1.unexplained ? $0.path < $1.path : $0.unexplained > $1.unexplained }
-            .prefix(20)
+        let all = found.areas()
+        let left = { (area: (path: String, bytes: Int64, explained: Int64, project: Int64)) -> Int64 in
+            area.bytes - area.explained - area.project
+        }
+        let unexplained = all.filter { left($0) > 0 }
+            .sorted { left($0) == left($1) ? $0.path < $1.path : left($0) > left($1) }
+            .prefix(20).map(area)
         // Shallowest first, so a denied ~/Library/Mail outranks one more container; nested paths fold into a kept ancestor.
         var kept = Set<String>()
         var unreadable = [String]()
@@ -200,7 +207,7 @@ package struct CoverageReport: Sendable {
             date: context.now,
             used: measuredVolume ? (Int64(volume.f_blocks) - Int64(volume.f_bfree)) * block : 0,
             free: measuredVolume ? Int64(volume.f_bavail) * block : 0, measured: found.total.bytes,
-            explained: found.total.explained, project: found.total.project, areas: Array(all.prefix(60)),
+            explained: found.total.explained, project: found.total.project, areas: all.prefix(60).map(area),
             unexplained: Array(unexplained),
             unreadable: Array(unreadable.prefix(50)), unreadableOmitted: max(0, unreadable.count - 50),
             systemProtected: systemProtected, fullDiskAccess: fullDiskAccess, complete: !found.deep)
@@ -269,28 +276,29 @@ private struct CoverageResult {
                 subtree[path] = created
             }
         }
+        let tops = Set(roots)
         for (path, tally) in direct {
             add(tally, to: path)
             var current = path
-            while !roots.contains(current) {
-                let parent = (current as NSString).deletingLastPathComponent
-                guard parent != current else { break }
+            while !tops.contains(current) {
+                guard let slash = current.lastIndex(of: "/"), slash != current.startIndex else { break }
+                let parent = String(current[..<slash])
                 children[parent, default: []].insert(current)
                 add(tally, to: parent)
                 current = parent
             }
         }
-        // A split area keeps its own files as a remainder that can't split again.
-        var areas = roots.map { (path: $0, tally: subtree[$0] ?? AreaTally(), splittable: true) }
-        while true {
-            guard
-                let index = areas.indices.filter({ areas[$0].splittable && children[areas[$0].path] != nil })
-                    .max(by: { areas[$0].tally.bytes < areas[$1].tally.bytes }),
-                areas[index].tally.bytes * 100 >= total.bytes
-            else { break }
-            let path = areas.remove(at: index).path
-            areas += children[path, default: []].map { ($0, subtree[$0] ?? AreaTally(), true) }
-            if let own = direct[path], own.bytes > 0 { areas.append((path, own, false)) }
+        // A split area keeps its own files as a remainder that can't split again. Every area of at least 1 % splits,
+        // so the order they split in doesn't matter.
+        var areas = [(path: String, tally: AreaTally, splittable: Bool)]()
+        var pending = roots.map { (path: $0, tally: subtree[$0] ?? AreaTally(), splittable: true) }
+        while let area = pending.popLast() {
+            guard area.splittable, let below = children[area.path], area.tally.bytes * 100 >= total.bytes else {
+                areas.append(area)
+                continue
+            }
+            pending += below.map { ($0, subtree[$0] ?? AreaTally(), true) }
+            if let own = direct[area.path], own.bytes > 0 { areas.append((area.path, own, false)) }
         }
         return areas.filter { $0.tally.bytes > 0 }
             .sorted { $0.tally.bytes == $1.tally.bytes ? $0.path < $1.path : $0.tally.bytes > $1.tally.bytes }
@@ -316,7 +324,7 @@ private struct CoverageCount {
         /// Empty below area depth, where paths are built only when needed.
         let path: String
         let depth: Int
-        let area: AreaTally
+        let area: Int
         let explained: Bool
         let project: Bool
     }
@@ -336,8 +344,16 @@ private struct CoverageCount {
         var named = [Int32: [String]]()
         for (path, names) in patterns { if let record = exact(path) { named[record, default: []] += names } }
         for path in known where exact(path) == nil {
-            if let record = exact((path as NSString).deletingLastPathComponent) { named[record, default: []] += [] }
+            if let record = exact((path as NSString).deletingLastPathComponent) {
+                named[record, default: []] += []
+            }
         }
+        let records = index.records
+        let links = index.links
+        var listed = [Bool](repeating: false, count: records.count)
+        for record in named.keys { listed[Int(record)] = true }
+        var looked = [Bool](repeating: false, count: records.count)
+        for record in parentRecords { looked[Int(record)] = true }
         let owner = geteuid()
         for (position, top) in index.rootRecords.enumerated() {
             guard let top else { continue }
@@ -360,73 +376,67 @@ private struct CoverageCount {
             func refused(_ record: DiskIndex.Record) -> Bool {
                 Int32(record.error) == EACCES || Int32(record.error) == EPERM
             }
-            let first = index.records[Int(top)]
+            let first = records[Int(top)]
             if first.has(Flag.refused) {
                 if refused(first) { result.unreadable.insert(root.path) }
                 continue
             }
             result.roots.append(root.path)
-            var tallies = [String: AreaTally]()
-            func tally(_ area: String) -> AreaTally {
-                if let found = tallies[area] { return found }
-                let created = AreaTally()
-                tallies[area] = created
-                return created
+            var paths = [String]()
+            var tallies = [AreaTally]()
+            func tally(_ path: String) -> Int {
+                paths.append(path)
+                tallies.append(AreaTally())
+                return tallies.count - 1
             }
             var stack = [Frame]()
             for position in Int(top)..<Int(top) + Int(first.size) {
                 while let last = stack.last, position >= last.end { stack.removeLast() }
                 let item = Int32(position)
-                let record = index.records[position]
+                let record = records[position]
                 let parent = stack.last
                 func path() -> String {
                     guard let parent, !parent.path.isEmpty else { return index.path(item) }
                     return parent.path + "/" + index.name(item)
                 }
-                if parent != nil {
-                    if record.has(Flag.failedEntry) {
+                if parent != nil && record.flags & (Flag.unopened | Flag.refused) != 0 {
+                    if record.has(Flag.failedEntry | Flag.refused) {
                         if refused(record) { denied(path()) }
-                        continue
-                    }
-                    if record.has(Flag.skipped) {
+                    } else if record.has(Flag.skipped) {
                         denied(path())
-                        continue
-                    }
-                    if record.has(Flag.dataless | Flag.unwalked) { continue }
-                    if record.has(Flag.deep) {
+                    } else if record.has(Flag.deep) {
                         result.deep = true
-                        continue
                     }
-                    if record.has(Flag.refused) {
-                        if refused(record) { denied(path()) }
-                        continue
-                    }
+                    continue
                 }
                 let depth = parent.map { $0.depth + 1 } ?? 0
                 let full = depth <= areaDepth ? path() : ""
                 let area = depth <= areaDepth ? tally(full) : parent!.area
                 let explained =
-                    parent.map {
-                        $0.explained || (parentRecords.contains($0.record) && knownRecords.contains(item))
-                    } ?? known.contains(root.path)
+                    parent.map { $0.explained || (looked[Int($0.record)] && knownRecords.contains(item)) }
+                    ?? known.contains(root.path)
                 var project = parent?.project ?? false
                 var bytes: Int64 = 0
                 var covered: Int64 = 0
-                if let names = named[item], let listed = list(
-                    full.isEmpty ? path() : full, device: device, ownedOnly: root.ownedOnly, owner: owner,
-                    explained: explained, patterns: names, seen: &seen)
+                if listed[position], let names = named[item],
+                    let found = list(
+                        full.isEmpty ? path() : full, device: device, ownedOnly: root.ownedOnly, owner: owner,
+                        explained: explained, patterns: names, seen: &seen)
                 {
-                    (bytes, covered) = listed
+                    (bytes, covered) = found
                 } else {
                     bytes = record.ownedBytes &+ (root.ownedOnly ? 0 : record.foreignBytes)
-                    let links = Int(record.linkStart)..<Int(record.linkStart + record.linkCount)
-                    for link in index.links[links] where (!root.ownedOnly || link.owned != 0) {
-                        if seen.insert(link.inode).inserted { bytes &+= link.bytes }
+                    if record.linkCount > 0 {
+                        for link in links[Int(record.linkStart)..<Int(record.linkStart + record.linkCount)]
+                        where !root.ownedOnly || link.owned != 0 {
+                            if seen.insert(link.inode).inserted { bytes &+= link.bytes }
+                        }
                     }
                     covered = explained ? bytes : 0
                 }
-                area.bytes += bytes
-                area.explained += covered
+                let tally = tallies[area]
+                tally.bytes += bytes
+                tally.explained += covered
                 if record.has(Flag.unreadable) && refused(record) { denied(path()) }
                 // A walk root is never a checkout of its own: a dotfiles repository in home isn't all of home.
                 if !project, depth > 0,
@@ -436,15 +446,16 @@ private struct CoverageCount {
                 {
                     project = true
                 }
-                if project { area.project += bytes - covered }
-                if record.size > 1 || parent == nil {
+                if project { tally.project += bytes - covered }
+                if record.size > 1 {
                     stack.append(
                         Frame(
-                            end: position + Int(record.size), record: item, path: full, depth: depth, area: area,
+                            end: position + Int(record.size), record: item, path: full, depth: depth,
+                            area: area,
                             explained: explained, project: project))
                 }
             }
-            for (path, found) in tallies {
+            for (path, found) in zip(paths, tallies) {
                 if let existing = result.direct[path] {
                     existing.add(found)
                 } else {
@@ -469,10 +480,14 @@ private struct CoverageCount {
         var covered: Int64 = 0
         var linked = Set<UInt64>()
         let failure = DirectoryReader().read(fd) { entry in
-            guard let name = entry.name, entry.error == 0, entry.type == S_IFREG, !entry.isDataless else { return }
+            guard let name = entry.name, entry.error == 0, entry.type == S_IFREG, !entry.isDataless else {
+                return
+            }
             let info = entry.info
             guard info.st_dev == device, !ownedOnly || info.st_uid == owner else { return }
-            if info.st_nlink > 1 && (seen.contains(info.st_ino) || !linked.insert(info.st_ino).inserted) { return }
+            if info.st_nlink > 1 && (seen.contains(info.st_ino) || !linked.insert(info.st_ino).inserted) {
+                return
+            }
             let size = Int64(info.st_blocks) * 512
             bytes += size
             if explained || patterns.contains(where: { fnmatch($0, name, 0) == 0 })

@@ -1022,7 +1022,9 @@ private struct IndexedRoot {
             if position < skip { continue }
             let item = Int32(position)
             let record = index.records[position]
-            var frame = Frame(end: position + Int(record.size), depth: 0, showChildren: true, inBuild: false, child: nil, group: nil)
+            var frame = Frame(
+                end: position + Int(record.size), depth: 0, showChildren: true, inBuild: false, child: nil,
+                group: nil)
             if let parent = stack.last {
                 let name = index.name(item)
                 if record.has(Flag.skipped | Flag.deep) { return false }
@@ -1054,7 +1056,9 @@ private struct IndexedRoot {
                 let group = inBuild && !parent.inBuild ? path() : parent.group?.0
                 frame = Frame(
                     end: frame.end, depth: parent.depth + 1, showChildren: drillDown, inBuild: inBuild,
-                    child: child.map { $0 == parent.child?.0 ? parent.child! : ($0, part.slot(\.children, $0)) },
+                    child: child.map {
+                        $0 == parent.child?.0 ? parent.child! : ($0, part.slot(\.children, $0))
+                    },
                     group: group.map { $0 == parent.group?.0 ? parent.group! : ($0, part.slot(\.groups, $0)) })
             }
             if record.has(Flag.unnamed) { part.record("Skipped an unreadable filename.") }
@@ -1074,14 +1078,17 @@ private struct IndexedRoot {
                 // Files listed by name, and hard links with their names.
                 guard
                     list(
-                        index.path(item), depth: frame.depth, into: part, child: frame.child, group: frame.group,
+                        index.path(item), depth: frame.depth, into: part, child: frame.child,
+                        group: frame.group,
                         totals: false, linked: &linked)
                 else { return false }
             } else {
                 let folder = index.path(item) + "/"
                 for link in index.links[Int(record.linkStart)..<Int(record.linkStart + record.linkCount)]
                 where link.owned != 0 {
-                    let seconds = link.modified >= 0 ? link.modified / 1_000_000_000 : (link.modified + 1) / 1_000_000_000 - 1
+                    let seconds =
+                        link.modified >= 0
+                        ? link.modified / 1_000_000_000 : (link.modified + 1) / 1_000_000_000 - 1
                     add(
                         LinkUse(
                             key: DiskKey(device: device, inode: link.inode), path: folder,
@@ -1098,7 +1105,8 @@ private struct IndexedRoot {
     /// Lists the folder at `path` for what the index doesn't keep by name. With `totals`, files also count toward
     /// the root's totals, for filtered roots the index can't total.
     private func list(
-        _ path: String, depth: Int, into part: Part, child: (String, Slot)?, group: (String, Slot)?, totals: Bool,
+        _ path: String, depth: Int, into part: Part, child: (String, Slot)?, group: (String, Slot)?,
+        totals: Bool,
         linked: inout Set<DiskKey>
     ) -> Bool {
         let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
@@ -1116,7 +1124,9 @@ private struct IndexedRoot {
             if root.scope != .recursive && selected != position { return }
             guard entry.error == 0, entry.type == S_IFREG, selected == nil || selected == position else {
                 if totals && entry.error != 0 {
-                    part.record("\(name) — \(POSIXError(POSIXErrorCode(rawValue: entry.error) ?? .EIO).localizedDescription)")
+                    part.record(
+                        "\(name) — \(POSIXError(POSIXErrorCode(rawValue: entry.error) ?? .EIO).localizedDescription)"
+                    )
                 }
                 return
             }
@@ -1128,7 +1138,8 @@ private struct IndexedRoot {
             if info.st_nlink > 1 {
                 uses.append(
                     LinkUse(
-                        key: DiskKey(info), path: file, tally: tally, hour: hour, child: child?.0, group: group?.0,
+                        key: DiskKey(info), path: file, tally: tally, hour: hour, child: child?.0,
+                        group: group?.0,
                         item: true, topLevel: depth == 0))
                 return
             }
@@ -1137,10 +1148,13 @@ private struct IndexedRoot {
                 part.hours[hour, default: 0] += tally.bytes
             }
             part.items.add(
-                bytes: tally.bytes, tally.item(URL(filePath: file, directoryHint: .notDirectory), directory: false))
+                bytes: tally.bytes,
+                tally.item(URL(filePath: file, directoryHint: .notDirectory), directory: false))
             guard depth == 0 else { return }
             if root.families { part.topFiles[name, default: Tally()].add(tally) }
-            if review, let key, let candidate = InventoryCandidate(root: root, key: key, name: name, info: info, now: now) {
+            if review, let key,
+                let candidate = InventoryCandidate(root: root, key: key, name: name, info: info, now: now)
+            {
                 part.candidateBytes += tally.bytes
                 part.candidateCount += 1
                 part.candidates.add(bytes: tally.bytes, candidate)
