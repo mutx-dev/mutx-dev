@@ -40,6 +40,7 @@ private struct TidyOverviewPanel: View {
     @Environment(TidyModel.self) private var tidy
     @Environment(Monitor.self) private var monitor
     @Environment(Permissions.self) private var permissions
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var plot = TidyPlot.reclaimed
     @State private var reviewing: ReviewRequest?
 
@@ -58,11 +59,21 @@ private struct TidyOverviewPanel: View {
 
     private func summary(_ overview: TidyOverview) -> some View {
         VStack(alignment: .leading, spacing: 17) {
-            ReadoutTitle(
-                value: tidy.survey == nil ? "—" : Readout.size(overview.total),
-                subtitle: tidy.survey == nil
-                    ? (tidy.phase ?? "Not checked yet")
-                    : overview.total == 0 ? "Nothing to tidy right now" : "Ready to tidy now")
+            if tidy.checking {
+                VStack(alignment: .leading, spacing: 9) {
+                    ReadoutTitle(value: "00,0 GB", subtitle: "Ready to tidy now").loading(true)
+                    HStack(spacing: 7) {
+                        ProgressView().controlSize(.mini)
+                        Text("Checking…").fontWeight(.medium)
+                    }.font(.system(size: 12))
+                }
+            } else {
+                ReadoutTitle(
+                    value: tidy.survey == nil ? "—" : Readout.size(overview.total),
+                    subtitle: tidy.survey == nil
+                        ? "Not checked yet"
+                        : overview.total == 0 ? "Nothing to tidy right now" : "Ready to tidy now")
+            }
             VStack(spacing: 9) {
                 split("Automatic", overview.automatic, Ink.orange)
                 split("Needs your review", overview.review, Ink.branch(1))
@@ -87,14 +98,17 @@ private struct TidyOverviewPanel: View {
             }
             AutomaticSwitch()
         }
+        .contentTransition(.numericText()).animation(figures, value: overview.total)
     }
+
+    private var figures: Animation? { reduceMotion ? nil : .smooth(duration: 0.35) }
 
     private func split(_ title: String, _ bytes: Int64, _ tint: Color) -> some View {
         HStack(spacing: 9) {
             Swatch(color: tint)
             Text(title)
             Spacer()
-            Text(Readout.size(bytes)).monospacedDigit().fontWeight(.medium)
+            Text(Readout.size(bytes)).monospacedDigit().fontWeight(.medium).loading(tidy.checking)
         }.font(.system(size: 14))
     }
 
@@ -141,18 +155,20 @@ private struct TidyOverviewPanel: View {
 
     private var stats: some View {
         HStack(spacing: 22) {
-            Metric("Free now", tidy.free.map(Readout.size) ?? "—")
+            let pending = tidy.checking ? "Checking…" : nil
+            Metric("Free now", tidy.free.map(Readout.size) ?? pending ?? "—")
             Metric(
                 "Last tidy",
                 tidy.lastRun.map {
                     "\(TidyFormat.relative($0.started)) · \(TidyFormat.reclaimed($0))"
-                } ?? "Never")
+                } ?? pending ?? "Never")
             Metric("Next run", tidy.nextRun(scheduled: permissions.background == .enabled))
             Metric(
                 "Checked",
-                tidy.survey.map { $0.date.formatted(date: .omitted, time: .shortened) } ?? "—")
-            Metric("In use", tidy.survey.map { liveness($0.liveness) } ?? "—")
+                tidy.survey.map { $0.date.formatted(date: .omitted, time: .shortened) } ?? pending ?? "—")
+            Metric("In use", tidy.survey.map { liveness($0.liveness) } ?? pending ?? "—")
         }.padding(.vertical, 4)
+            .contentTransition(.numericText()).animation(figures, value: tidy.survey?.date)
     }
 
     private func liveness(_ summary: Liveness.Summary) -> String {
@@ -182,8 +198,12 @@ private struct TidyOverviewPanel: View {
                         Spacer()
                         let bytes = statuses.reduce(Int64.zero) { $0 &+ $1.bytes }
                         let count = statuses.reduce(0) { $0 + $1.findings.count }
-                        Text(count == 0 ? "Nothing to tidy" : "\(count) items · \(Readout.size(bytes))")
-                            .font(.system(size: 12)).foregroundStyle(Ink.muted).monospacedDigit()
+                        Text(
+                            count > 0
+                                ? "\(count) items · \(Readout.size(bytes))"
+                                : tidy.checking ? "Checking…" : "Nothing to tidy"
+                        )
+                        .font(.system(size: 12)).foregroundStyle(Ink.muted).monospacedDigit()
                     }.padding(.top, 18).padding(.bottom, 6)
                     ForEach(statuses) { status in
                         Line()
@@ -262,7 +282,9 @@ private struct RuleRow: View {
                         Text(
                             status.mode == .off
                                 ? "Off"
-                                : status.findings.isEmpty ? "Nothing yet" : "\(status.findings.count) items"
+                                : !status.findings.isEmpty
+                                    ? "\(status.findings.count) items"
+                                    : tidy.checking ? "Checking…" : "Nothing yet"
                         )
                         .foregroundStyle(Ink.muted).frame(width: 90, alignment: .trailing)
                         Text(status.findings.isEmpty ? "—" : Readout.size(status.bytes)).fontWeight(.medium)
@@ -976,4 +998,9 @@ extension TidyEntry.State {
         case .restored: "arrow.uturn.backward"
         }
     }
+}
+
+extension TidyModel {
+    /// The first survey of this launch is still running, so there is nothing true to show yet.
+    fileprivate var checking: Bool { survey == nil && phase != nil }
 }

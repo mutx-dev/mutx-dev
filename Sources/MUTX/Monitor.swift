@@ -4,7 +4,7 @@ import Observation
 import UserNotifications
 
 struct MonitorOptions: Codable, Equatable, Sendable {
-    var groups: Set<StorageGroup> = [.codex, .claude, .captures, .temporary]
+    var groups: Set<StorageGroup> = [.codex, .claude, .captures, .temporary, .builds]
     var folders: [URL] = []
     var usage = false
     var menuBar = true
@@ -18,28 +18,55 @@ struct MonitorOptions: Codable, Equatable, Sendable {
     var selected: Set<StorageGroup> { folders.isEmpty ? groups : groups.union([.folders]) }
 }
 
+/// Progress of the scan in flight, for the storage header.
+struct StorageProgress: Equatable, Sendable {
+    var finished = 0
+    var total = 0
+    /// The location being measured and what it holds so far.
+    var name: String?
+    var bytes: Int64 = 0
+    var entries = 0
+}
+
+private enum StorageEvent: Sendable {
+    case row(StorageRow)
+    case progress(String, InventoryProgress)
+}
+
 private actor StorageWorker {
     let home: URL
     let historyFile: URL
+    let summaryFile: URL
     let temporary: URL
     let shared: URL
 
-    init(home: URL, historyFile: URL, temporary: URL, shared: URL) {
+    init(home: URL, historyFile: URL, summaryFile: URL, temporary: URL, shared: URL) {
         self.home = home
         self.historyFile = historyFile
+        self.summaryFile = summaryFile
         self.temporary = temporary
         self.shared = shared
     }
 
-    func measure(
-        _ options: MonitorOptions, clear: Bool, progress: @Sendable (String) -> Void
-    ) throws -> (StorageSnapshot, StorageHistory, String?) {
-        let locations = StorageLocation.locations(
+    nonisolated func locations(_ options: MonitorOptions) -> [StorageLocation] {
+        StorageLocation.locations(
             for: options.selected, folders: options.folders, home: home, temporary: temporary, shared: shared)
+    }
+
+    /// The last complete scan of the locations `options` selects, shown until a new scan replaces it.
+    nonisolated func restore(_ options: MonitorOptions) -> StorageSnapshot? {
+        StoredStorage.load(from: summaryFile)?.snapshot(locations: locations(options))
+    }
+
+    func measure(
+        _ options: MonitorOptions, clear: Bool, events: @escaping @Sendable (StorageEvent) -> Void
+    ) throws -> (StorageSnapshot, StorageHistory, String?) {
+        let locations = locations(options)
         let names = Dictionary(uniqueKeysWithValues: locations.map { ($0.id, $0.name) })
-        let scan = try StorageSnapshot(at: Date(), locations: locations, disk: home) { id in
-            progress(names[id] ?? "Storage")
-        }
+        let scan = try StorageSnapshot(
+            at: Date(), locations: locations, disk: home,
+            detail: { events(.progress(names[$0.root] ?? "Storage", $0)) },
+            completed: { events(.row($0)) })
         try Task.checkCancellation()
         var history = StorageHistory()
         do {
@@ -47,6 +74,7 @@ private actor StorageWorker {
             history.record(scan.sizes, at: scan.date)
             try Task.checkCancellation()
             try history.save(to: historyFile)
+            try StoredStorage(scan).save(to: summaryFile)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -56,8 +84,8 @@ private actor StorageWorker {
     }
 
     func clear() throws {
-        if FileManager.default.fileExists(atPath: historyFile.path) {
-            try FileManager.default.removeItem(at: historyFile)
+        for file in [historyFile, summaryFile] where FileManager.default.fileExists(atPath: file.path) {
+            try FileManager.default.removeItem(at: file)
         }
     }
 
@@ -80,7 +108,11 @@ final class Monitor {
     private var pressure = StoragePressure()
     private var clearBeforeScan = false
     private(set) var options: MonitorOptions?
+    /// The latest measurement. While a scan runs it combines rows measured so far with the previous scan's.
     private(set) var storage: StorageSnapshot?
+    private(set) var progress: StorageProgress?
+    @ObservationIgnored private var streamed:
+        (earlier: StorageSnapshot?, locations: [StorageLocation], fresh: [StorageRow]) = (nil, [], [])
     private(set) var history = StorageHistory()
     private(set) var usage: UsageSnapshot?
     private(set) var rates: [String: ModelRate]
@@ -109,7 +141,10 @@ final class Monitor {
         let file =
             historyFile
             ?? home.appendingPathComponent("Library/Application Support/\(identifier)/Storage.plist")
-        worker = StorageWorker(home: home, historyFile: file, temporary: temporary, shared: shared)
+        worker = StorageWorker(
+            home: home, historyFile: file,
+            summaryFile: file.deletingLastPathComponent().appending(path: "StorageSummary.plist"),
+            temporary: temporary, shared: shared)
         options = defaults.data(forKey: "monitor.options").flatMap {
             try? JSONDecoder().decode(MonitorOptions.self, from: $0)
         }
@@ -117,6 +152,8 @@ final class Monitor {
             defaults.data(forKey: "monitor.rates").flatMap {
                 try? JSONDecoder().decode([String: ModelRate].self, from: $0)
             } ?? [:]
+        // A small file; reading it here lets the first frame show the last numbers instead of a spinner.
+        if let options { storage = worker.restore(options) }
     }
 
     func start() {
@@ -137,7 +174,7 @@ final class Monitor {
     func configure(_ next: MonitorOptions) {
         guard next.canScan, !moving else { return }
         if let options, options.selected != next.selected || options.folders != next.folders {
-            storage = nil
+            storage = worker.restore(next)
             history = StorageHistory()
             storageFilter = nil
             clearBeforeScan = true
@@ -189,6 +226,7 @@ final class Monitor {
         usage = nil
         reader = nil
         storage = nil
+        progress = nil
         storageFilter = nil
         usageFilter = nil
         activity = nil
@@ -209,19 +247,31 @@ final class Monitor {
         let id = ticket
         warnings = []
         phase = "Measuring storage"
+        let locations = worker.locations(options)
+        let earlier = storage
+        streamed = (earlier, locations, [])
+        progress = StorageProgress(total: locations.count)
+        if freeBytes == nil { freeBytes = earlier?.available }
         scan = Task(priority: .utility) {
-            defer { if id == ticket { phase = nil } }
+            defer {
+                if id == ticket {
+                    phase = nil
+                    progress = nil
+                }
+            }
+            if freeBytes == nil {
+                let free = await worker.available()
+                if id == ticket, freeBytes == nil { freeBytes = free }
+            }
             do {
                 let (snapshot, log, issue) = try await worker.measure(options, clear: clearBeforeScan) {
-                    [weak self] name in
-                    Task { @MainActor in
-                        guard let self, self.ticket == id, self.phase != nil else { return }
-                        self.phase = "Measuring \(name)"
-                    }
+                    event in
+                    Task { @MainActor in self.receive(event, ticket: id) }
                 }
                 try Task.checkCancellation()
                 guard id == ticket else { return }
                 clearBeforeScan = false
+                progress = nil
                 storage = snapshot
                 freeBytes = snapshot.available
                 history = log
@@ -252,7 +302,25 @@ final class Monitor {
                 }
             } catch {
                 if !Task.isCancelled, id == ticket { warnings.append(error.localizedDescription) }
+                // A failed scan must not leave half-measured rows labelled as current.
+                if id == ticket, storage?.pending.isEmpty == false { storage = earlier }
             }
+        }
+    }
+
+    /// Shows each location as soon as it is measured, over the previous scan's rows for the rest.
+    private func receive(_ event: StorageEvent, ticket id: Int) {
+        guard ticket == id, phase != nil else { return }
+        switch event {
+        case .row(let row):
+            streamed.fresh.append(row)
+            storage = .progress(
+                streamed.fresh, over: streamed.earlier, locations: streamed.locations, date: .now)
+        case .progress(let name, let detail):
+            phase = "Measuring \(name)"
+            progress = StorageProgress(
+                finished: detail.finished, total: detail.total, name: name, bytes: detail.bytes,
+                entries: detail.entries)
         }
     }
 

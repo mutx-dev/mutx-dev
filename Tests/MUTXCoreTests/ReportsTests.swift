@@ -80,8 +80,9 @@ struct ReportsTests {
         let series = history.series(for: ["a", "b"], dates: dates)
         #expect(series[1] == 71 && series[4] == nil && series[6] == 60)
         #expect(series.compactMap { $0 }.count == 2)
-        let file = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: file) }
+        let folder = try TestScratch.folder()
+        defer { TestScratch.remove(folder) }
+        let file = folder.appendingPathComponent("Storage.plist")
         try history.save(to: file)
         let loaded = try StorageHistory.load(from: file)
         #expect(loaded.series(for: ["a", "b"], dates: dates) == series)
@@ -90,8 +91,8 @@ struct ReportsTests {
     }
 
     @Test func emptyingOrRemovingAFolderCountsAsADecrease() throws {
-        let home = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: home) }
+        let home = try TestScratch.folder()
+        defer { TestScratch.remove(home) }
         let manager = FileManager.default
         for (path, size) in [
             (".claude/debug/a.txt", 40_000), (".claude/projects/p/s.jsonl", 1_000), (".claude/tasks/t", 9_000),
@@ -118,12 +119,85 @@ struct ReportsTests {
         #expect(second.comparable(.codex).isEmpty)
     }
 
+    @Test func storageStreamsRowsThenRestoresTheLastScan() throws {
+        let home = try TestScratch.folder()
+        defer { TestScratch.remove(home) }
+        let manager = FileManager.default
+        for (path, size) in [(".claude/debug/a.txt", 40_000), (".claude/projects/p/s.jsonl", 1_000)] {
+            let file = home.appending(path: path)
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 1, count: size).write(to: file)
+        }
+        let locations = StorageLocation.locations(for: [.claude], home: home)
+        var streamed = [StorageRow]()
+        var details = 0
+        let scan = try StorageSnapshot(
+            at: now, locations: locations, disk: home, detail: { _ in details += 1 },
+            completed: { streamed.append($0) })
+        #expect(Set(streamed.map(\.id)) == Set(locations.map(\.id)))
+        #expect(details > 0)
+        #expect(!scan.updating && scan.pending.isEmpty)
+
+        let first = try #require(streamed.first { $0.id == "claude.debug" })
+        let partial = StorageSnapshot.progress([first], over: nil, locations: locations, date: now)
+        #expect(partial.updating && partial.isPending(.claude))
+        #expect(partial.rows.map(\.id) == ["claude.debug"])
+        #expect(partial.pending == Set(locations.map(\.id)).subtracting(["claude.debug"]))
+
+        let file = home.appending(path: "StorageSummary.plist")
+        try StoredStorage(scan).save(to: file)
+        let restored = try #require(StoredStorage.load(from: file)?.snapshot(locations: locations))
+        #expect(restored.restored && restored.updating)
+        #expect(restored.rows.map(\.id) == scan.rows.map(\.id))
+        #expect(restored.rows.map(\.bytes) == scan.rows.map(\.bytes))
+        #expect(restored.sizes == scan.sizes)
+        #expect(restored.date == scan.date && restored.available == scan.available)
+        // A location no longer selected is left out.
+        let fewer = locations.filter { $0.id != "claude.debug" }
+        #expect(
+            StoredStorage.load(from: file)?.snapshot(locations: fewer)?.rows.map(\.id) == ["claude.projects"])
+
+        // New rows replace restored ones as they arrive; the rest keep the last scan's numbers.
+        try Data(repeating: 1, count: 90_000).write(to: home.appending(path: ".claude/projects/p/s.jsonl"))
+        let next = try StorageSnapshot(at: now.addingTimeInterval(60), locations: locations, disk: home)
+        let projects = try #require(next.rows.first { $0.id == "claude.projects" })
+        let mixed = StorageSnapshot.progress([projects], over: restored, locations: locations, date: now)
+        #expect(!mixed.restored && mixed.updating && !mixed.pending.contains("claude.projects"))
+        #expect(mixed.rows.map(\.id) == ["claude.projects", "claude.debug"])
+        #expect(mixed.sizes["claude.projects"] == projects.bytes)
+        #expect(mixed.sizes["claude.debug"] == scan.sizes["claude.debug"])
+        #expect(mixed.date == restored.date)
+    }
+
+    @Test func aFolderMovedAsideBehindALinkIsMeasuredAtItsSibling() throws {
+        let home = try TestScratch.folder()
+        defer { TestScratch.remove(home) }
+        let manager = FileManager.default
+        let support = home.appending(path: "Library/Application Support/Claude")
+        try manager.createDirectory(
+            at: support.appending(path: "Cache.noindex"), withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 5_000).write(to: support.appending(path: "Cache.noindex/blob"))
+        try manager.createSymbolicLink(
+            atPath: support.appending(path: "Cache").path, withDestinationPath: "Cache.noindex")
+        let outside = home.appending(path: "outside")
+        try manager.createDirectory(at: outside, withIntermediateDirectories: true)
+        try manager.createSymbolicLink(at: support.appending(path: "GPUCache"), withDestinationURL: outside)
+        let locations = StorageLocation.locations(for: [.claude], home: home)
+        let urls = Dictionary(uniqueKeysWithValues: locations.map { ($0.id, $0.root.url) })
+        #expect(urls["claude.desktop.Cache"]?.lastPathComponent == "Cache.noindex")
+        #expect(urls["claude.desktop.GPUCache"]?.lastPathComponent == "GPUCache")
+        let snapshot = try StorageSnapshot(at: now, locations: locations, disk: home)
+        let rows = Dictionary(uniqueKeysWithValues: snapshot.rows.map { ($0.id, $0) })
+        #expect(rows["claude.desktop.Cache"]?.summary.isComplete == true)
+        #expect(rows["claude.desktop.Cache"]?.summary.fileCount == 1)
+        #expect(rows["claude.desktop.GPUCache"]?.summary.isComplete == false)
+    }
+
     @Test func hourlyBucketsFillBinsInHalfHourTimeZones() throws {
         var india = calendar
         india.timeZone = try #require(TimeZone(identifier: "Asia/Kolkata"))
-        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder = try TestScratch.folder()
+        defer { TestScratch.remove(folder) }
         let modified = [
             now.addingTimeInterval(-600), now.addingTimeInterval(-3 * 3_600 - 600),
             now.addingTimeInterval(-40 * 3_600),
