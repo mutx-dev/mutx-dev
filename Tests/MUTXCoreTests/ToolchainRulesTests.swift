@@ -117,6 +117,7 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
 
 @Suite struct ToolchainRulesTests {
     let dependencies = IdleDependenciesRule()
+    let outputs = IdleBuildOutputsRule()
 
     @Test func ignoredUntrackedIdleNodeModulesIsFoundOnceAndRevalidates() async throws {
         let f = try ToolchainFixture()
@@ -221,15 +222,74 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         if !lock.isEmpty { files[lock] = "" }
         try await f.checkout(ignore: folder + "/\n", files: files)
         try f.write("projects/app/\(folder)/inner/file")
-        let findings = try await dependencies.findings(in: f.context())
+        let kind = try #require(DependencyKind.named(folder))
+        let (rule, other): (any DependencyFolderRule, any DependencyFolderRule) =
+            kind.builds ? (outputs, dependencies) : (dependencies, outputs)
+        let findings = try await rule.findings(in: f.context())
         #expect(findings.map(\.path) == [f.repo.appending(path: folder).path])
-        #expect(findings.first?.detail.contains("Restore it with \(rebuild).") == true)
+        let restore = kind.builds ? "The next build recreates it (\(rebuild))." : "Restore it with \(rebuild)."
+        #expect(findings.first?.detail.contains(restore) == true)
+        #expect(try await other.findings(in: f.context()).isEmpty)
+        #expect(rule.territory(in: f.context()).map(\.path) == [f.repo.appending(path: folder).path])
+        #expect(other.territory(in: f.context()).isEmpty)
 
         // Build output counts its own newest write; installed packages don't.
         try f.write("projects/app/\(folder)/inner/file", "new")
         try f.touch("projects/app/\(folder)/inner/file")
-        let kind = try #require(DependencyKind.named(folder))
-        #expect(try await dependencies.findings(in: f.context()).isEmpty == kind.builds)
+        #expect(try await rule.findings(in: f.context()).isEmpty == kind.builds)
+    }
+
+    @Test func buildOutputIsRegenerableAndGoesAfterThreeIdleDays() async throws {
+        #expect(
+            outputs.safety == .regenerable && outputs.defaultMode == .automatic && outputs.defaultHours == 72)
+        #expect(dependencies.safety == .recoverable && dependencies.defaultMode == .review)
+        #expect(
+            DependencyKind.all.filter(\.builds).map(\.name).sorted() == [
+                ".build", ".gradle", ".next", ".nuxt", ".parcel-cache", ".svelte-kit", ".turbo", "DerivedData",
+                "target",
+            ])
+        let f = try ToolchainFixture()
+        try await f.checkout(
+            ignore: "node_modules/\n.build/\n",
+            files: ["package.json": "{}", "package-lock.json": "{}", "Package.swift": ""])
+        try f.write("projects/app/node_modules/left-pad/index.js")
+        try f.write("projects/app/.build/debug/app.o")
+        let build = f.repo.appending(path: ".build").path
+
+        // Four idle days: build output qualifies, dependencies wait for two weeks.
+        try f.age(to: f.now.addingTimeInterval(-4 * 86_400))
+        let context = f.context()
+        let found = try await outputs.findings(in: context)
+        #expect(found.map(\.path) == [build])
+        #expect(try await dependencies.findings(in: context).isEmpty)
+        let finding = try #require(found.first)
+        #expect(finding.action == .trash && finding.owner == "SwiftPM" && finding.bytes > 0)
+        #expect(finding.fingerprint == (try Fingerprint.of(URL(filePath: build))))
+        try await outputs.revalidate(finding, in: context)
+
+        // Two idle days are too few, and a process in the checkout keeps it.
+        try f.age(to: f.now.addingTimeInterval(-2 * 86_400))
+        #expect(try await outputs.findings(in: f.context()).isEmpty)
+        try f.age()
+        let held = f.context(holders: [Liveness.Holder(pid: 3, name: "swift-build", path: f.repo.path)])
+        #expect(try await outputs.findings(in: held).isEmpty)
+        await #expect(throws: Failure.self) { try await outputs.revalidate(finding, in: held) }
+
+        // A tree MUTX can't read completely has no trustworthy newest write.
+        let locked = f.url("projects/app/.build/locked")
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try #require(chmod(locked.path, 0) == 0)
+        defer { chmod(locked.path, 0o755) }
+        #expect(try await outputs.findings(in: f.context()).isEmpty)
+        try #require(chmod(locked.path, 0o755) == 0)
+        try f.age()
+        #expect(try await outputs.findings(in: f.context()).map(\.path) == [build])
+
+        // The manifest must be tracked.
+        try await f.git("rm", "-q", "--cached", "--", "Package.swift")
+        try await f.git("commit", "-qm", "Untrack")
+        try f.age()
+        #expect(try await outputs.findings(in: f.context()).isEmpty)
     }
 
     @Test func virtualEnvironmentNeedsALockfile() async throws {
@@ -250,14 +310,17 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         try f.write("tmp/wt/.build/debug/app.o")
         try f.link("tmp/wt/node_modules", to: "projects/app/node_modules")
 
-        let found = try await dependencies.findings(in: f.context()).compactMap(\.path)
         #expect(
-            found.sorted() == [
-                f.repo.appending(path: "node_modules").path, worktree.appending(path: ".build").path,
+            try await dependencies.findings(in: f.context()).map(\.path) == [
+                f.repo.appending(path: "node_modules").path
             ])
+        #expect(
+            try await outputs.findings(in: f.context()).map(\.path) == [worktree.appending(path: ".build").path]
+        )
 
         let held = f.context(holders: [Liveness.Holder(pid: 7, name: "node", path: worktree.path)])
         #expect(try await dependencies.findings(in: held).isEmpty)
+        #expect(try await outputs.findings(in: held).isEmpty)
 
         try f.write("tmp/wt/notes.md")
         try f.touch("tmp/wt/notes.md")

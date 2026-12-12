@@ -64,6 +64,12 @@ A finding qualifies only if all of these hold:
 
 Landed worktrees qualify after 24 idle hours and the rest after a week, or after 48 hours in a temporary folder, where macOS starts deleting files untouched for three days. Both rules are `recoverable`, so they run automatically only once the person turns them on.
 
+**Dependencies and build output.** Two rules share one walk of the project folders and the same evidence for every folder. Git ignores it and tracks nothing inside it. Git tracks the manifest beside it (`package.json`, `Package.swift`, `Cargo.toml`, …). Where the kind has lockfiles, one pins what an install would restore. No process works anywhere in the checkout or in a worktree that links to the folder. The checkout has no edit, index change or untracked file newer than the rule's idle time. For build output, MUTX read the whole tree, so its newest write counts as activity.
+
+- `idle-dependencies` (`recoverable`, two weeks): `node_modules`, `.venv`, `venv` and `Pods`. Restoring them takes a lockfile install (`npm ci`, `uv sync`, `pod install`), which the finding names. Packages installed by hand don't come back.
+- `idle-build-outputs` (`regenerable`, 72 hours): `.build`, `target`, `DerivedData` inside a checkout, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache` and `.gradle`. The build command people already run recreates them with no extra step, so they're tidied automatically. 72 hours outlasts a weekend away (Friday evening to Monday morning is about 63 hours), so returning to a checkout doesn't start with a full rebuild. It also matches the Trash grace, so an automatic removal can be undone for as long as the checkout had been idle, and macOS's own three-day cleanup of temporary files. 48 hours would empty most build folders every weekend. A week would hardly differ from dependencies. A Rust `target` can take long to rebuild; raise the rule's hours or protect the checkout where that matters.
+- `build-caches` still takes stale compiler and bundler caches inside the build folders of checkouts in use.
+
 **New rules:** a rule an update adds that is `regenerable` joins automatic tidying when the master switch is on, and the app names it. Any other new rule suggests until the person chooses.
 
 **Grace:** items trashed by automatic runs stay in Trash for `policy.graceHours` (72 by default). After that, MUTX permanently removes only the items it moved itself, matched by identity. Items a person trashed after review stay until the person empties Trash.

@@ -222,25 +222,55 @@ struct Checkout: Sendable {
     }
 }
 
-struct IdleDependenciesRule: TidyRule {
+/// Installed dependencies: restoring them takes a lockfile install, so they are `recoverable`.
+struct IdleDependenciesRule: DependencyFolderRule {
     var roots: @Sendable (TidyContext) -> [URL] = { DependencyScan.defaultRoots($0) }
 
     let id = "idle-dependencies"
     let title = "Idle dependency folders"
     let summary =
-        "node_modules, virtual environments and build folders that Git ignores, in checkouts nobody touched for two weeks."
+        "node_modules, virtual environments and Pods that Git ignores, in checkouts nobody touched for two weeks."
     let group = TidyGroup.dependencies
     let safety = TidySafety.recoverable
     let defaultHours = 336
+    let builds = false
+}
 
+/// Build output (`.build`, `target`, `.next`, …): the build command people already run recreates it with no extra
+/// step, so it is `regenerable` and goes sooner. Three days outlasts a weekend away, so returning to a checkout
+/// after one doesn't start with a full rebuild, and matches the Trash grace and how long macOS keeps temporary files.
+struct IdleBuildOutputsRule: DependencyFolderRule {
+    var roots: @Sendable (TidyContext) -> [URL] = { DependencyScan.defaultRoots($0) }
+
+    let id = "idle-build-outputs"
+    let title = "Idle build output"
+    let summary =
+        "Build folders such as .build, target, .next and DerivedData that Git ignores, in checkouts nobody touched for three days."
+    let group = TidyGroup.dependencies
+    let safety = TidySafety.regenerable
+    let defaultHours = 72
+    let builds = true
+}
+
+/// Folders found by `DependencyScan` beside a tracked manifest. Each rule takes the kinds whose `builds` matches its
+/// own; the evidence is the same for both.
+protocol DependencyFolderRule: TidyRule {
+    var roots: @Sendable (TidyContext) -> [URL] { get }
+    /// True for build output kinds, false for installed dependencies.
+    var builds: Bool { get }
+}
+
+extension DependencyFolderRule {
     func territory(in context: TidyContext) -> [URL] {
-        DependencyScan.discovered(roots(context), context: context).folders
+        DependencyScan.discovered(roots(context), context: context).folders.filter(takes)
     }
+
+    func takes(_ folder: URL) -> Bool { DependencyKind.named(folder.lastPathComponent)?.builds == builds }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
         let discovery = try await DependencyScan.discover(roots(context), context: context)
         var findings = [TidyFinding]()
-        for folder in discovery.folders {
+        for folder in discovery.folders where takes(folder) {
             try Task.checkCancellation()
             if let finding = try? await evaluate(folder, context: context, discovery: discovery, measure: true)
             {
@@ -272,8 +302,8 @@ struct IdleDependenciesRule: TidyRule {
     func evaluate(_ folder: URL, context: TidyContext, discovery: DependencyDiscovery, measure: Bool)
         async throws -> TidyFinding
     {
-        guard let kind = DependencyKind.named(folder.lastPathComponent) else {
-            throw Failure("MUTX doesn’t recognize this dependency folder.")
+        guard let kind = DependencyKind.named(folder.lastPathComponent), kind.builds == builds else {
+            throw Failure("MUTX doesn’t recognize this \(builds ? "build" : "dependency") folder.")
         }
         let parent = folder.deletingLastPathComponent()
         guard
@@ -344,7 +374,7 @@ struct IdleDependenciesRule: TidyRule {
         return TidyFinding(
             rule: id, path: folder.path, title: "\(kind.name) in \(name)",
             detail:
-                "Git ignores it and tracks nothing inside, and the checkout hasn’t changed in \(Toolchain.days(since: newest, context)) days. Restore it with \(rebuild).\(kind.note)",
+                "Git ignores it and tracks nothing inside, and the checkout hasn’t changed in \(Toolchain.days(since: newest, context)) days. \(kind.builds ? "The next build recreates it (\(rebuild))." : "Restore it with \(rebuild).")\(kind.note)",
             bytes: stats.bytes, lastActivity: newest, owner: kind.owner, action: .trash,
             fingerprint: fingerprint)
     }
@@ -363,7 +393,7 @@ struct BuildCachesRule: TidyRule {
     let defaultHours = 336
     static let groups: Set<String> = [".next", ".turbo", ".build", "target"]
 
-    // The idle-dependencies territory already contains every cache folder.
+    // The idle-build-outputs territory already contains every cache folder.
     func territory(in context: TidyContext) -> [URL] { [] }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {

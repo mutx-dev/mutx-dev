@@ -5,9 +5,10 @@ import os
 extension TidyEngine {
     static var toolchainRules: [any TidyRule] {
         [
-            IdleDependenciesRule(), BuildCachesRule(), XcodeDerivedDataRule(), XcodeDeviceSupportRule(),
-            SimulatorRule(unavailable: true), SimulatorRule(unavailable: false), PlaywrightBrowsersRule(),
-            PuppeteerBrowsersRule(), PackageManagerCachesRule(), DockerBuildCacheRule(), HomebrewCacheRule(),
+            IdleDependenciesRule(), IdleBuildOutputsRule(), BuildCachesRule(), XcodeDerivedDataRule(),
+            XcodeDeviceSupportRule(), SimulatorRule(unavailable: true), SimulatorRule(unavailable: false),
+            PlaywrightBrowsersRule(), PuppeteerBrowsersRule(), PackageManagerCachesRule(),
+            DockerBuildCacheRule(), HomebrewCacheRule(),
         ]
     }
 }
