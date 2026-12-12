@@ -340,6 +340,11 @@ struct DiskKey: Hashable, Sendable {
         device = info.st_dev
         inode = info.st_ino
     }
+
+    init(device: dev_t, inode: ino_t) {
+        self.device = device
+        self.inode = inode
+    }
 }
 
 func openRoot(_ url: URL) throws -> (Int32, DiskKey) {

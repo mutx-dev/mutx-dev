@@ -222,14 +222,19 @@ package struct PathIdentity: Codable, Sendable, Hashable {
 }
 
 /// Reads the FSEvents history: which folders changed since an event id.
-enum DiskChanges {
-    struct Found: Sendable {
+package enum DiskChanges {
+    package struct Found: Sendable {
         /// Folders whose direct contents changed, folded.
-        var folders = Set<String>()
+        package var folders = Set<String>()
         /// Folders FSEvents could only say something below changed.
-        var scans = Set<String>()
+        package var scans = Set<String>()
         /// History was lost; nothing can be trusted.
-        var everything = false
+        package var everything = false
+        /// `folders` and `scans` as FSEvents reported them, unfolded, for walking the index's names.
+        package var reportedFolders = Set<String>()
+        package var reportedScans = Set<String>()
+
+        package init() {}
     }
 
     /// The FSEvents database id of `device`, or nil when it keeps no history.
@@ -308,8 +313,10 @@ enum DiskChanges {
                 let folded = SurveyCache.fold(path)
                 if flags & FSEventStreamEventFlags(whole) != 0 {
                     found.scans.insert(folded)
+                    found.reportedScans.insert(path)
                 } else {
                     found.folders.insert(folded)
+                    found.reportedFolders.insert(path)
                 }
                 if id > start && folded == marker { marked = true }
             }
