@@ -4,18 +4,32 @@ import Foundation
 /// Installed copies of an npm package, for censuses of what they still need.
 /// The census follows links (pnpm links packages): reading more installs only keeps more.
 enum NodeInstalls {
-    static let globals = ["/opt/homebrew/lib/node_modules", "/usr/local/lib/node_modules"]
+    static func children(_ url: URL) -> [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? []).sorted()
+    }
 
-    static func find(_ package: String, roots: [URL], context: TidyContext) -> [URL] {
-        let files = FileManager.default
-        func children(_ url: URL) -> [String] {
-            ((try? files.contentsOfDirectory(atPath: url.path)) ?? []).sorted()
-        }
+    /// Global package folders: Homebrew's and /usr/local's npm, bun, pnpm, nvm and Volta.
+    static func globals(home: URL) -> [URL] {
+        let versioned = [
+            ("Library/pnpm/global", "node_modules"), (".local/share/pnpm/global", "node_modules"),
+            (".nvm/versions/node", "lib/node_modules"), (".volta/tools/image/node", "lib/node_modules"),
+            (".volta/tools/image/packages", "lib/node_modules"),
+        ]
+        return ["/opt/homebrew/lib/node_modules", "/usr/local/lib/node_modules"].map { URL(filePath: $0) }
+            + [home.appending(path: ".bun/install/global/node_modules")]
+            + versioned.flatMap { parent, inner in
+                children(home.appending(path: parent)).map { home.appending(path: "\(parent)/\($0)/\(inner)") }
+            }
+    }
+
+    static func find(_ package: String, roots: [URL], context: TidyContext) async throws -> [URL] {
         let npx = context.home.appending(path: ".npm/_npx", directoryHint: .isDirectory)
         let modules =
-            DependencyScan.folders(in: roots).filter { $0.lastPathComponent == "node_modules" }
+            try await DependencyScan.discover(roots, context: context).folders.filter {
+                $0.lastPathComponent == "node_modules"
+            }
             + children(npx).map { npx.appending(path: "\($0)/node_modules", directoryHint: .isDirectory) }
-            + globals.map { URL(filePath: $0, directoryHint: .isDirectory) }
+            + globals(home: context.home)
         var installs = [URL]()
         for folder in modules {
             installs.append(folder.appending(path: package))
@@ -30,7 +44,7 @@ enum NodeInstalls {
                 installs.append(pnpm.appending(path: "\(entry)/node_modules/\(package)"))
             }
         }
-        return installs.filter { files.fileExists(atPath: $0.path) }
+        return installs.filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     /// The file's contents, or a `Failure` so an unreadable install never looks like one that needs nothing.
@@ -41,7 +55,7 @@ enum NodeInstalls {
         return data
     }
 
-    /// Keep every referenced version and the newest one of each browser.
+    /// Keep every referenced `browser/version` and the newest version of each browser.
     static func unused(_ versions: [(browser: String, version: String, url: URL)], referenced: Set<String>)
         -> [URL]
     {
@@ -49,7 +63,7 @@ enum NodeInstalls {
             group.map(\.version).max { Toolchain.newer($1, $0) }
         }
         return versions.filter {
-            newest[$0.browser] != $0.version && !referenced.contains($0.url.lastPathComponent)
+            newest[$0.browser] != $0.version && !referenced.contains("\($0.browser)/\($0.version)")
         }
         .map(\.url)
     }
@@ -57,6 +71,7 @@ enum NodeInstalls {
 
 struct PlaywrightBrowsersRule: TidyRule {
     var roots: @Sendable (TidyContext) -> [URL] = { DependencyScan.defaultRoots($0) }
+    static let census = SurveyMemo<Set<String>>()
 
     let id = "playwright-browsers"
     let title = "Unused Playwright browsers"
@@ -73,7 +88,7 @@ struct PlaywrightBrowsersRule: TidyRule {
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
         var findings = [TidyFinding]()
-        for url in try unused(context) {
+        for url in try await unused(context) {
             try Task.checkCancellation()
             if let finding = try? evaluate(url, context: context) { findings.append(finding) }
         }
@@ -82,12 +97,12 @@ struct PlaywrightBrowsersRule: TidyRule {
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
         guard finding.rule == id, let url = finding.url,
-            try unused(context).contains(where: { $0.path == url.path })
+            try await unused(context).contains(where: { $0.path == url.path })
         else { throw Failure("A Playwright install needs it now, or it’s the newest revision.") }
         try Toolchain.confirm(try evaluate(url, context: context), matches: finding)
     }
 
-    func unused(_ context: TidyContext) throws -> [URL] {
+    func unused(_ context: TidyContext) async throws -> [URL] {
         let versions = Toolchain.list(cache(context)).compactMap { entry -> (String, String, URL)? in
             guard entry.isDirectory, let match = entry.name.wholeMatch(of: /([a-z_]+)-([0-9]+)/) else {
                 return nil
@@ -95,12 +110,15 @@ struct PlaywrightBrowsersRule: TidyRule {
             return (String(match.1), String(match.2), entry.url)
         }
         guard !versions.isEmpty else { return [] }
-        return NodeInstalls.unused(versions, referenced: try referenced(context))
+        let referenced = try await Self.census.value(Toolchain.key(roots(context), context)) {
+            try await referenced(context)
+        }
+        return NodeInstalls.unused(versions, referenced: referenced)
     }
 
-    /// Folder names (`chromium_headless_shell-1248`) any installed playwright-core lists in browsers.json.
-    func referenced(_ context: TidyContext) throws -> Set<String> {
-        var installs = NodeInstalls.find("playwright-core", roots: roots(context), context: context)
+    /// `browser/revision` pairs (`chromium_headless_shell/1248`, named as cache folders) any installed playwright-core lists.
+    func referenced(_ context: TidyContext) async throws -> Set<String> {
+        var installs = try await NodeInstalls.find("playwright-core", roots: roots(context), context: context)
         // Each Playwright that installs browsers leaves a link file naming its package folder.
         for link in Toolchain.list(cache(context).appending(path: ".links")) where link.isFile {
             let text = String(decoding: try NodeInstalls.read(link.url), as: UTF8.self)
@@ -128,7 +146,7 @@ struct PlaywrightBrowsersRule: TidyRule {
             for browser in manifest.browsers {
                 let folder = browser.name.replacingOccurrences(of: "-", with: "_")
                 for revision in [browser.revision] + (browser.revisionOverrides ?? [:]).values {
-                    names.insert("\(folder)-\(revision)")
+                    names.insert("\(folder)/\(revision)")
                 }
             }
         }
@@ -149,6 +167,7 @@ struct PlaywrightBrowsersRule: TidyRule {
 
 struct PuppeteerBrowsersRule: TidyRule {
     var roots: @Sendable (TidyContext) -> [URL] = { DependencyScan.defaultRoots($0) }
+    static let census = SurveyMemo<Set<String>>()
 
     let id = "puppeteer-browsers"
     let title = "Unused Puppeteer browsers"
@@ -165,7 +184,7 @@ struct PuppeteerBrowsersRule: TidyRule {
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
         var findings = [TidyFinding]()
-        for url in try unused(context) {
+        for url in try await unused(context) {
             try Task.checkCancellation()
             if let finding = try? evaluate(url, context: context) { findings.append(finding) }
         }
@@ -174,13 +193,13 @@ struct PuppeteerBrowsersRule: TidyRule {
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
         guard finding.rule == id, let url = finding.url,
-            try unused(context).contains(where: { $0.path == url.path })
+            try await unused(context).contains(where: { $0.path == url.path })
         else { throw Failure("A Puppeteer install needs it now, or it’s the newest build.") }
         try Toolchain.confirm(try evaluate(url, context: context), matches: finding)
     }
 
     /// Cache layout: `<browser>/<platform>-<buildId>`.
-    func unused(_ context: TidyContext) throws -> [URL] {
+    func unused(_ context: TidyContext) async throws -> [URL] {
         var versions = [(browser: String, version: String, url: URL)]()
         for browser in Toolchain.list(cache(context)) where browser.isDirectory {
             for entry in Toolchain.list(browser.url) where entry.isDirectory {
@@ -189,16 +208,16 @@ struct PuppeteerBrowsersRule: TidyRule {
             }
         }
         guard !versions.isEmpty else { return [] }
-        let pinned = try referenced(context)
-        let referenced = Set(
-            versions.filter { pinned.contains("\($0.browser)/\($0.version)") }.map(\.url.lastPathComponent))
+        let referenced = try await Self.census.value(Toolchain.key(roots(context), context)) {
+            try await referenced(context)
+        }
         return NodeInstalls.unused(versions, referenced: referenced)
     }
 
     /// `browser/buildId` pairs from every installed puppeteer-core's PUPPETEER_REVISIONS.
-    func referenced(_ context: TidyContext) throws -> Set<String> {
+    func referenced(_ context: TidyContext) async throws -> Set<String> {
         var pins = Set<String>()
-        for install in NodeInstalls.find("puppeteer-core", roots: roots(context), context: context) {
+        for install in try await NodeInstalls.find("puppeteer-core", roots: roots(context), context: context) {
             let file = install.appending(path: "lib/cjs/puppeteer/revisions.js")
             let text = String(decoding: try NodeInstalls.read(file), as: UTF8.self)
             guard let start = text.range(of: "PUPPETEER_REVISIONS"),

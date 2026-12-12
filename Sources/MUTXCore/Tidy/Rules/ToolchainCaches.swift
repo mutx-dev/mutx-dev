@@ -203,7 +203,12 @@ struct HomebrewCacheRule: TidyRule {
             let info = Toolchain.info(url), info.st_mode & S_IFMT == S_IFREG
         else { throw Failure("It isn’t a finished Homebrew download.") }
         try Toolchain.check(url, context)
-        let modified = modifiedDate(info)
+        // curl --remote-time gives downloads the server's date, so the rename from .incomplete (ctime) or the
+        // file's creation is when Homebrew fetched it.
+        let date = { (time: timespec) in
+            Date(timeIntervalSince1970: Double(time.tv_sec) + Double(time.tv_nsec) / 1e9)
+        }
+        let modified = max(date(info.st_mtimespec), date(info.st_ctimespec), date(info.st_birthtimespec))
         guard modified <= Toolchain.cutoff(self, context) else {
             throw Failure("Homebrew downloaded it in the last \(context.hours(for: self)) hours.")
         }

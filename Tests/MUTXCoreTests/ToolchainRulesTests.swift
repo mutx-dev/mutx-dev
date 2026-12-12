@@ -31,41 +31,79 @@ private final class ToolchainFixture: Sendable {
         try Data(text.utf8).write(to: file)
     }
 
+    func link(_ path: String, to target: String) throws {
+        try FileManager.default.createSymbolicLink(at: url(path), withDestinationURL: url(target))
+    }
+
+    func executable(_ path: String, _ script: String = "#!/bin/sh\nexit 1\n") throws {
+        try write(path, script)
+        try #require(chmod(url(path).path, 0o755) == 0)
+    }
+
     func git(_ arguments: String...) async throws {
         _ = try await Git(at: repo).run(arguments, timeout: 5)
     }
 
-    /// A committed checkout with a tracked manifest and lockfile.
-    func checkout(ignore: String = "node_modules/\n") async throws {
+    /// A committed checkout with tracked files. A nil value is written but left untracked.
+    func checkout(
+        ignore: String = "node_modules/\n",
+        files: [String: String] = ["package.json": "{}", "package-lock.json": "{}"]
+    )
+        async throws
+    {
         try write("projects/app/.gitignore", ignore)
-        try write("projects/app/package.json", "{}")
-        try write("projects/app/package-lock.json", "{}")
+        for (name, text) in files { try write("projects/app/" + name, text) }
         try await git("init", "-q")
-        try await git("add", "--", ".gitignore", "package.json", "package-lock.json")
+        try await git(["add", "--", ".gitignore"] + files.keys.sorted())
         try await git("commit", "-qm", "Fixture")
     }
 
-    /// Ages every item below `path`, deepest first, so directory times stay old too.
+    func git(_ arguments: [String]) async throws {
+        _ = try await Git(at: repo).run(arguments, timeout: 5)
+    }
+
+    /// Ages every item below `path`, deepest first and without following links, so folder times stay old too.
     func age(_ path: String = "", to date: Date? = nil) throws {
         let start = path.isEmpty ? root : url(path)
         let items =
             (FileManager.default.enumerator(at: start, includingPropertiesForKeys: nil)?.allObjects as? [URL])
             ?? []
+        let seconds = (date ?? old).timeIntervalSince1970
+        let time = timeval(tv_sec: Int(seconds), tv_usec: 0)
         for item in items.sorted(by: { $0.path.count > $1.path.count }) + [start] {
-            try FileManager.default.setAttributes([.modificationDate: date ?? old], ofItemAtPath: item.path)
+            try #require(lutimes(item.path, [time, time]) == 0)
         }
     }
 
-    func context(holders: [Liveness.Holder] = []) -> TidyContext {
+    func context(
+        holders: [Liveness.Holder] = [], programs: Set<String> = [], now: Date = Date()
+    ) -> TidyContext {
         TidyContext(
-            home: home, temporary: root, now: Date(),
-            liveness: Liveness(holders: holders, programs: [], complete: true),
+            home: home, temporary: root, now: now,
+            liveness: Liveness(holders: holders, programs: programs, complete: true),
             policy: TidyPolicy(), projectFolders: [projects])
     }
 }
 
+/// The command shapes the engine's executor allows. After tidy/engine lands, assert `TidyExecutor.allowed` instead.
+private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
+    guard action.kind == .command, let executable = action.arguments.first else { return false }
+    let arguments = Array(action.arguments.dropFirst())
+    switch executable {
+    case Toolchain.xcrun:
+        return arguments.count == 3 && arguments.prefix(2) == ["simctl", "delete"]
+            && SimulatorDevice.isUDID(arguments[2])
+    case _ where DockerBuildCacheRule.executables.contains(executable):
+        return arguments == DockerBuildCacheRule.arguments
+    default:
+        return CacheTool.all.contains {
+            $0.executables(home: home).contains(executable) && $0.arguments == arguments
+        }
+    }
+}
+
 @Suite struct ToolchainRulesTests {
-    let dependencies = IdleDependenciesRule(roots: { $0.projectFolders })
+    let dependencies = IdleDependenciesRule()
 
     @Test func ignoredUntrackedIdleNodeModulesIsFoundOnceAndRevalidates() async throws {
         let f = try ToolchainFixture()
@@ -101,7 +139,7 @@ private final class ToolchainFixture: Sendable {
         #expect(try await dependencies.findings(in: f.context()).isEmpty)
     }
 
-    @Test func unignoredOrRecentOrUnlockedNodeModulesIsKept() async throws {
+    @Test func unignoredOrUnlockedNodeModulesIsKept() async throws {
         let f = try ToolchainFixture()
         try await f.checkout(ignore: "")
         try f.write("projects/app/node_modules/left-pad/index.js")
@@ -111,12 +149,121 @@ private final class ToolchainFixture: Sendable {
         try f.write("projects/app/.gitignore", "node_modules/\n")
         try f.age()
         #expect(try await dependencies.findings(in: f.context()).count == 1)
-        try f.write("projects/app/node_modules/.package-lock.json")
-        #expect(try await dependencies.findings(in: f.context()).isEmpty)
 
         try FileManager.default.removeItem(at: f.repo.appending(path: "package-lock.json"))
         try f.age()
         #expect(try await dependencies.findings(in: f.context()).isEmpty)
+    }
+
+    @Test func editsAndToolCachesKeepTheCheckoutActive() async throws {
+        let f = try ToolchainFixture()
+        try await f.checkout(files: ["package.json": "{}", "package-lock.json": "{}", "src/index.js": "a"])
+        try f.write("projects/app/node_modules/left-pad/index.js")
+        try f.age()
+        #expect(try await dependencies.findings(in: f.context()).count == 1)
+
+        // An editor saves a tracked file in place. No Git command runs and no stamped folder changes.
+        try f.write("projects/app/src/index.js", "b")
+        #expect(try await dependencies.findings(in: f.context()).isEmpty)
+        try f.age()
+        #expect(try await dependencies.findings(in: f.context()).count == 1)
+
+        try f.write("projects/app/src/new.js")
+        #expect(try await dependencies.findings(in: f.context()).isEmpty)
+        try f.age()
+
+        // A dev server writes its cache below node_modules, not to node_modules itself.
+        try f.write("projects/app/node_modules/.vite/deps/old.js")
+        try f.age()
+        #expect(try await dependencies.findings(in: f.context()).count == 1)
+        try f.write("projects/app/node_modules/.vite/deps/react.js")
+        #expect(try await dependencies.findings(in: f.context()).isEmpty)
+        try f.age()
+        try f.write("projects/app/node_modules/.package-lock.json")
+        #expect(try await dependencies.findings(in: f.context()).isEmpty)
+    }
+
+    @Test func lockfileAtTheCheckoutTopCounts() async throws {
+        let f = try ToolchainFixture()
+        try await f.checkout(files: [
+            "package.json": "{}", "pnpm-lock.yaml": "", "packages/web/package.json": "{}",
+        ])
+        try f.write("projects/app/packages/web/node_modules/react/index.js")
+        try f.age()
+        let findings = try await dependencies.findings(in: f.context())
+        #expect(findings.map(\.path) == [f.repo.appending(path: "packages/web/node_modules").path])
+        #expect(findings.first?.title == "node_modules in app/packages/web")
+        #expect(findings.first?.detail.contains("pnpm install --frozen-lockfile") == true)
+    }
+
+    @Test(arguments: [
+        (".venv", "pyproject.toml", "uv.lock", "uv sync"),
+        ("venv", "requirements.txt", "requirements.txt", "pip install -r requirements.txt"),
+        (".build", "Package.swift", "", "swift build"),
+        ("target", "Cargo.toml", "", "cargo build"),
+        ("Pods", "Podfile.lock", "", "pod install"),
+        (".gradle", "build.gradle", "", "./gradlew build"),
+        (".next", "package.json", "", "next build"),
+    ])
+    func otherKinds(folder: String, manifest: String, lock: String, rebuild: String) async throws {
+        let f = try ToolchainFixture()
+        var files = [manifest: ""]
+        if !lock.isEmpty { files[lock] = "" }
+        try await f.checkout(ignore: folder + "/\n", files: files)
+        try f.write("projects/app/\(folder)/inner/file")
+        try f.age()
+        let findings = try await dependencies.findings(in: f.context())
+        #expect(findings.map(\.path) == [f.repo.appending(path: folder).path])
+        #expect(findings.first?.detail.contains("Restore it with \(rebuild).") == true)
+
+        // Build output counts its own newest write; installed packages don't.
+        try f.write("projects/app/\(folder)/inner/file", "new")
+        let kind = try #require(DependencyKind.named(folder))
+        #expect(try await dependencies.findings(in: f.context()).isEmpty == kind.builds)
+    }
+
+    @Test func virtualEnvironmentNeedsALockfile() async throws {
+        let f = try ToolchainFixture()
+        try await f.checkout(ignore: ".venv/\n", files: ["pyproject.toml": ""])
+        try f.write("projects/app/.venv/pyvenv.cfg")
+        try f.age()
+        #expect(try await dependencies.findings(in: f.context()).isEmpty)
+    }
+
+    @Test func linkedWorktreesAreSearchedAndLinkedFoldersCountTheirUsers() async throws {
+        let f = try ToolchainFixture()
+        try await f.checkout(
+            ignore: "node_modules\n.build/\n",
+            files: ["package.json": "{}", "package-lock.json": "{}", "Package.swift": ""])
+        let worktree = f.url("tmp/wt")
+        try await f.git("worktree", "add", "-q", "--detach", worktree.path)
+        try f.write("projects/app/node_modules/left-pad/index.js")
+        try f.write("tmp/wt/.build/debug/app.o")
+        try f.link("tmp/wt/node_modules", to: "projects/app/node_modules")
+        try f.age()
+
+        let found = try await dependencies.findings(in: f.context()).compactMap(\.path)
+        #expect(
+            found.sorted() == [
+                f.repo.appending(path: "node_modules").path, worktree.appending(path: ".build").path,
+            ])
+
+        let held = f.context(holders: [Liveness.Holder(pid: 7, name: "node", path: worktree.path)])
+        #expect(try await dependencies.findings(in: held).isEmpty)
+
+        try f.write("tmp/wt/notes.md")
+        #expect(try await dependencies.findings(in: f.context()).isEmpty)
+    }
+
+    @Test func discoveryReportsWhereItStopped() throws {
+        let f = try ToolchainFixture()
+        for name in ["a", "b", "c", "d"] { try f.write("projects/\(name)/x/file") }
+        try f.link("projects/a/node_modules", to: "projects/b")
+        let full = DependencyScan.walk([f.projects])
+        #expect(full.stopped == nil)
+        #expect(full.links(to: f.url("projects/b")).map(\.lastPathComponent) == ["node_modules"])
+        #expect(full.folders.isEmpty)
+        #expect(DependencyScan.walk([f.projects], budget: 3).stopped != nil)
     }
 
     @Test func buildCachesWrapBuildReview() async throws {
@@ -124,9 +271,10 @@ private final class ToolchainFixture: Sendable {
         try await f.checkout(ignore: ".next/\n")
         try f.write("projects/app/.next/cache/webpack/client-production/index.pack.gz")
         try f.age()
-        let rule = BuildCachesRule(roots: { $0.projectFolders })
+        let rule = BuildCachesRule()
         let findings = try await rule.findings(in: f.context())
         #expect(findings.map(\.path) == [f.repo.appending(path: ".next/cache/webpack").path])
+        #expect(findings.first?.detail.contains("60 days") == true)
         try await rule.revalidate(try #require(findings.first), in: f.context())
     }
 
@@ -144,7 +292,7 @@ private final class ToolchainFixture: Sendable {
             #"{"browsers":[{"name":"chromium","revision":"9100"},{"name":"chromium-headless-shell","revision":"9100"}]}"#
         )
         try f.age()
-        let rule = PlaywrightBrowsersRule(roots: { $0.projectFolders })
+        let rule = PlaywrightBrowsersRule()
         let names = { try await rule.findings(in: f.context()).compactMap { $0.url?.lastPathComponent } }
         #expect(try await names() == ["chromium-9000", "ffmpeg-9011"])
 
@@ -155,23 +303,85 @@ private final class ToolchainFixture: Sendable {
         try f.age()
         #expect(try await names() == ["chromium-9000"])
 
+        try f.write(
+            "home/.bun/install/global/node_modules/playwright-core/browsers.json",
+            #"{"browsers":[{"name":"chromium","revision":"9000"}]}"#)
+        #expect(try await names().isEmpty)
+
         try f.write("projects/app/node_modules/playwright-core/browsers.json", "not json")
         await #expect(throws: Failure.self) { try await rule.findings(in: f.context()) }
     }
 
-    @Test func deviceSupportKeepsTheNewestTwo() async throws {
+    @Test func puppeteerKeepsPinnedAndNewestBuilds() async throws {
+        let f = try ToolchainFixture()
+        let cache = "home/.cache/puppeteer/"
+        for name in [
+            "chrome/mac_arm-120.0.1", "chrome/mac_arm-121.0.2", "chrome/mac_arm-122.0.3",
+            "chrome-headless-shell/mac_arm-119.0.1", "chrome-headless-shell/mac_arm-121.0.2",
+        ] {
+            try f.write(cache + name + "/chrome")
+        }
+        let revisions = "projects/app/node_modules/puppeteer-core/lib/cjs/puppeteer/revisions.js"
+        try f.write(
+            revisions,
+            "exports.PUPPETEER_REVISIONS = Object.freeze({ chrome: '120.0.1', 'chrome-headless-shell': '121.0.2', firefox: 'stable_1' });"
+        )
+        try f.age()
+        let rule = PuppeteerBrowsersRule()
+        let found = try await rule.findings(in: f.context())
+        #expect(
+            found.compactMap(\.path) == [
+                f.url(cache + "chrome/mac_arm-121.0.2").path,
+                f.url(cache + "chrome-headless-shell/mac_arm-119.0.1").path,
+            ])
+        try await rule.revalidate(try #require(found.first), in: f.context())
+
+        try f.write(revisions, "module.exports = {}")
+        await #expect(throws: Failure.self) { try await rule.findings(in: f.context()) }
+    }
+
+    @Test func derivedDataWaitsForXcodeBuilds() async throws {
+        let f = try ToolchainFixture()
+        let root = "home/Library/Developer/Xcode/DerivedData/"
+        try f.write(root + "App-abcdefghijklmnopqrstuvwxyzab/Build/Products/app.o")
+        try f.write(root + "ModuleCache.noindex/x.pcm")
+        try f.age()
+        let rule = XcodeDerivedDataRule()
+        let found = try await rule.findings(in: f.context())
+        #expect(found.map(\.title) == ["DerivedData for App"])
+        let finding = try #require(found.first)
+        try await rule.revalidate(finding, in: f.context())
+        for builder in ["xcodebuild", "XCBBuildService", "SWBBuildService"] {
+            let building = f.context(programs: [builder])
+            #expect(try await rule.findings(in: building).isEmpty)
+            await #expect(throws: Failure.self) { try await rule.revalidate(finding, in: building) }
+        }
+        let path = try #require(finding.path)
+        let held = f.context(holders: [Liveness.Holder(pid: 9, name: "SourceKitService", path: path)])
+        #expect(try await rule.findings(in: held).isEmpty)
+    }
+
+    @Test func deviceSupportKeepsTheNewestTwoVersions() async throws {
         let f = try ToolchainFixture()
         let platform = "home/Library/Developer/Xcode/iOS DeviceSupport/"
         let versions = [
-            "iPhone16,2 17.0 (21A1)", "iPhone16,2 18.0 (22A1)", "iPhone16,2 19.0 (23A1)",
-            "iPhone16,2 20.0 (24A1)",
+            "iPhone16,2 17.0 (21A1)", "iPhone16,2 18.0 (22A1)", "19.0 (23A1)", "iPhone16,2 20.0 (24A1) arm64e",
         ]
+        // The oldest version was copied last, as when an old test device connects.
         for (offset, version) in versions.enumerated() {
             try f.write(platform + version + "/Symbols/dyld")
-            try f.age(platform + version, to: f.old.addingTimeInterval(Double(offset) * 3600))
+            try f.age(platform + version, to: f.old.addingTimeInterval(-Double(offset) * 3600))
         }
-        let findings = try await XcodeDeviceSupportRule().findings(in: f.context())
-        #expect(findings.compactMap { $0.url?.lastPathComponent }.sorted() == Array(versions.prefix(2)))
+        let rule = XcodeDeviceSupportRule()
+        let names = {
+            try await rule.findings(in: f.context()).compactMap { $0.url?.lastPathComponent }.sorted()
+        }
+        #expect(try await names() == Array(versions.prefix(2)))
+
+        // Without readable versions, the most recently copied folders stay.
+        try f.write(platform + "Unknown/Symbols/dyld")
+        try f.age(platform + "Unknown", to: f.old.addingTimeInterval(-86_400))
+        #expect(try await names() == [versions[2], "Unknown", versions[3]])
     }
 
     static let simctl = Data(
@@ -179,7 +389,8 @@ private final class ToolchainFixture: Sendable {
         {"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-0":[
           {"udid":"A37CF0A6-A86D-4875-8729-81D17BA7C2B3","name":"Booted","state":"Booted","isAvailable":true,"lastUsedAt":"2026-01-01T00:00:00Z"},
           {"udid":"A0DDC522-4FDB-4C4D-922D-969AA40CABEF","name":"Old","state":"Shutdown","isAvailable":true,"lastBootedAt":"2026-01-01T00:00:00Z"},
-          {"udid":"F5460FB2-D039-4933-B203-E19958D09F13","name":"Recent","state":"Shutdown","isAvailable":true,"lastUsedAt":"2099-01-01T00:00:00Z"},
+          {"udid":"F5460FB2-D039-4933-B203-E19958D09F13","name":"Recent","state":"Shutdown","isAvailable":true,"lastUsedAt":"2099-01-01T00:00:00.250Z"},
+          {"udid":"0D3E3C2A-5C4B-4B0B-9E55-0A9B4C1E2F30","name":"Odd date","state":"Shutdown","isAvailable":true,"lastUsedAt":"yesterday"},
           {"udid":"246F9ECD-6D3C-404D-A01B-F1FD1014E3C0","name":"Fresh iPad","state":"Shutdown","isAvailable":true},
           {"udid":"931B94CA-26F1-40E1-8411-A1DCBC048DB7","name":"Orphan","state":"Shutdown","isAvailable":false},
           {"udid":"../../escape","name":"Bad","state":"Shutdown","isAvailable":false},
@@ -190,9 +401,11 @@ private final class ToolchainFixture: Sendable {
     @Test func simctlDevicesParseAndQualify() async throws {
         let devices = try SimulatorDevice.parse(Self.simctl)
         #expect(devices.count == 5)
+        #expect(!devices.contains { $0.name == "Odd date" })
         let old = try #require(devices.first { $0.name == "Old" })
         #expect(old.runtime == "com.apple.CoreSimulator.SimRuntime.iOS-27-0")
         #expect(old.lastUsed == (try Date("2026-01-01T00:00:00Z", strategy: .iso8601)))
+        #expect(devices.first { $0.name == "Recent" }?.lastUsed != nil)
         #expect(devices.first { $0.name == "Fresh iPad" }?.lastUsed == nil)
 
         let f = try ToolchainFixture()
@@ -212,7 +425,8 @@ private final class ToolchainFixture: Sendable {
                 [Toolchain.xcrun, "simctl", "delete", "931B94CA-26F1-40E1-8411-A1DCBC048DB7"]
             ])
         for finding in found + orphan {
-            #expect(Toolchain.allowlisted(finding.action, home: f.home))
+            #expect(allowlisted(finding.action, home: f.home))
+            #expect(finding.detail.contains("can’t be undone"))
             try await (finding.rule == unused.id ? unused : unavailable).revalidate(finding, in: context)
         }
         #expect(try await SimulatorRule(unavailable: false, list: { _ in nil }).findings(in: context).isEmpty)
@@ -220,28 +434,41 @@ private final class ToolchainFixture: Sendable {
 
     @Test func commandFindingsUseOnlyAllowlistedExecutables() async throws {
         let f = try ToolchainFixture()
-        try f.write("home/.local/bin/uv", "#!/bin/sh\nexit 1\n")
-        try #require(chmod(f.url("home/.local/bin/uv").path, 0o755) == 0)
+        try f.executable("home/.local/bin/uv")
         try f.write("home/.cache/uv/wheels/a.whl")
         let findings = try await PackageManagerCachesRule().findings(in: f.context())
         let uv = try #require(findings.first { $0.owner == "uv" })
         #expect(uv.action.arguments.dropFirst().elementsEqual(["cache", "prune"]))
         #expect(uv.bytes > 0)
-        for finding in findings { #expect(Toolchain.allowlisted(finding.action, home: f.home)) }
+        for finding in findings { #expect(allowlisted(finding.action, home: f.home)) }
         try await PackageManagerCachesRule().revalidate(uv, in: f.context())
 
-        #expect(!Toolchain.allowlisted(TidyAction(.command, ["/bin/rm", "-rf", "/"]), home: f.home))
+        #expect(!allowlisted(TidyAction(.command, ["/bin/rm", "-rf", "/"]), home: f.home))
+        #expect(!allowlisted(TidyAction(.command, [Toolchain.xcrun, "simctl", "delete", "all"]), home: f.home))
         #expect(
-            !Toolchain.allowlisted(
-                TidyAction(.command, [Toolchain.xcrun, "simctl", "delete", "all"]), home: f.home))
-        #expect(
-            !Toolchain.allowlisted(
+            !allowlisted(
                 TidyAction(.command, [f.url("home/.local/bin/uv").path, "cache", "clean"]), home: f.home))
         #expect(
-            Toolchain.allowlisted(
+            allowlisted(
                 TidyAction(.command, ["/opt/homebrew/bin/docker"] + DockerBuildCacheRule.arguments),
                 home: f.home))
         #expect(try await DockerBuildCacheRule(candidates: []).findings(in: f.context()).isEmpty)
+    }
+
+    @Test func dockerReportsItsImageWhenTheDaemonIsDown() async throws {
+        let f = try ToolchainFixture()
+        try f.executable("bin/docker")
+        let rule = DockerBuildCacheRule(candidates: [f.url("bin/docker").path])
+        #expect(try await rule.findings(in: f.context()).isEmpty)
+
+        try f.write("home/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw")
+        let findings = try await rule.findings(in: f.context())
+        #expect(findings.count == 1)
+        #expect(findings.first?.action == .report)
+        #expect(findings.first?.bytes ?? 0 > 0)
+        await #expect(throws: Failure.self) {
+            try await rule.revalidate(try #require(findings.first), in: f.context())
+        }
     }
 
     @Test func dockerSizesParse() {
@@ -256,14 +483,20 @@ private final class ToolchainFixture: Sendable {
         #expect(DockerBuildCacheRule.bytes("0B") == 0)
     }
 
-    @Test func homebrewKeepsRecentAndIncompleteDownloads() async throws {
+    @Test func homebrewDatesDownloadsByArrivalNotServerTime() async throws {
         let f = try ToolchainFixture()
         let downloads = "home/Library/Caches/Homebrew/downloads/"
         try f.write(downloads + "abc--jq-1.7.bottle.tar.gz")
         try f.write(downloads + "def--yq-4.0.bottle.tar.gz.incomplete")
-        try f.age()
         try f.write(downloads + "123--gh-2.0.bottle.tar.gz")
-        let findings = try await HomebrewCacheRule().findings(in: f.context())
-        #expect(findings.map(\.title) == ["jq-1.7.bottle.tar.gz"])
+        let later = Date().addingTimeInterval(60 * 86_400)
+        try f.age(downloads + "123--gh-2.0.bottle.tar.gz", to: later.addingTimeInterval(-86_400))
+        let rule = HomebrewCacheRule()
+        #expect(try await rule.findings(in: f.context(now: later)).map(\.title) == ["jq-1.7.bottle.tar.gz"])
+        #expect(try await rule.findings(in: f.context(programs: ["brew"], now: later)).isEmpty)
+
+        // curl --remote-time sets an old modification date on a file that just arrived.
+        try f.age(downloads)
+        #expect(try await rule.findings(in: f.context()).isEmpty)
     }
 }

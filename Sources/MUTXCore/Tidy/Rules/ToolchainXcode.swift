@@ -13,11 +13,14 @@ struct XcodeDerivedDataRule: TidyRule {
         context.home.appending(path: "Library/Developer/Xcode/DerivedData", directoryHint: .isDirectory)
     }
 
+    /// xcodebuild, and Xcode's build services for builds started in Xcode, may write to any project's folder
+    /// before they open files there.
+    static let builders: Set<String> = ["xcodebuild", "XCBBuildService", "SWBBuildService"]
+
     func territory(in context: TidyContext) -> [URL] { [root(context)] }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        // A running xcodebuild may write to any project's folder before it opens files there.
-        guard !context.liveness.running(["xcodebuild"]) else { return [] }
+        guard !context.liveness.running(Self.builders) else { return [] }
         var findings = [TidyFinding]()
         for entry in Toolchain.list(root(context)) where entry.isDirectory {
             try Task.checkCancellation()
@@ -30,7 +33,7 @@ struct XcodeDerivedDataRule: TidyRule {
         guard finding.rule == id, let url = finding.url else {
             throw Failure("This finding belongs to another rule.")
         }
-        guard !context.liveness.running(["xcodebuild"]) else { throw Failure("xcodebuild is running.") }
+        guard !context.liveness.running(Self.builders) else { throw Failure("An Xcode build is running.") }
         try Toolchain.confirm(try evaluate(url, context: context), matches: finding)
     }
 
@@ -50,7 +53,7 @@ struct XcodeDerivedDataRule: TidyRule {
 struct XcodeDeviceSupportRule: TidyRule {
     let id = "xcode-device-support"
     let title = "Old device support files"
-    let summary = "Symbols Xcode copied from older OS versions, keeping the two most recent per platform."
+    let summary = "Symbols Xcode copied from older OS versions, keeping the two newest per platform."
     let group = TidyGroup.simulators
     let safety = TidySafety.recoverable
     let defaultHours = 720
@@ -81,17 +84,28 @@ struct XcodeDeviceSupportRule: TidyRule {
         let platform = url.deletingLastPathComponent()
         guard platforms(context).contains(where: { $0.path == platform.path }),
             older(in: platform).contains(where: { $0.path == url.path })
-        else { throw Failure("It’s now one of the two most recent versions.") }
+        else { throw Failure("It’s now one of the two newest versions.") }
         try Toolchain.confirm(try evaluate(url, context: context), matches: finding)
     }
 
-    /// Every version folder except the two most recently written. Nothing when any of them can't be fully read.
+    /// The OS version and build in a folder name such as `iPhone16,2 17.0 (21A1)` or `17.0 (21A1) arm64e`.
+    static func version(_ name: String) -> String? {
+        name.firstMatch(of: /(?:^|\s)([0-9]+(?:\.[0-9]+)+) \(([0-9A-Za-z]+)\)/).map { "\($0.1) \($0.2)" }
+    }
+
+    /// Every version folder except the two newest OS versions. When a name doesn't parse, ranks by the newest
+    /// write inside instead, and returns nothing when any folder can't be fully read.
     func older(in platform: URL) -> [URL] {
+        let folders = Toolchain.list(platform).filter(\.isDirectory).map(\.url)
+        let versions = folders.compactMap { url in Self.version(url.lastPathComponent).map { (url, $0) } }
+        if versions.count == folders.count {
+            return versions.sorted { Toolchain.newer($0.1, $1.1) }.dropFirst(Self.keep).map(\.0)
+        }
         var ranked = [(url: URL, newest: Date)]()
-        for entry in Toolchain.list(platform) where entry.isDirectory {
-            let stats = TreeStats.measure(entry.url, deadline: Date().addingTimeInterval(20))
+        for url in folders {
+            let stats = TreeStats.measure(url, deadline: Date().addingTimeInterval(20))
             guard stats.complete, let newest = stats.newest else { return [] }
-            ranked.append((entry.url, newest))
+            ranked.append((url, newest))
         }
         ranked.sort { $0.newest == $1.newest ? $0.url.path > $1.url.path : $0.newest > $1.newest }
         return ranked.dropFirst(Self.keep).map(\.url)

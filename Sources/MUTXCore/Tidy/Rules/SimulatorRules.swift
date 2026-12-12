@@ -14,6 +14,11 @@ struct SimulatorDevice: Sendable, Hashable {
         text.wholeMatch(of: /[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}/) != nil
     }
 
+    static func date(_ text: String) -> Date? {
+        (try? Date(text, strategy: .iso8601))
+            ?? (try? Date(text, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+    }
+
     /// Devices with a well-formed UDID and an explicit availability, sorted by UDID.
     static func parse(_ data: Data) throws -> [Self] {
         struct Raw: Decodable {
@@ -29,9 +34,10 @@ struct SimulatorDevice: Sendable, Hashable {
         return list.devices.flatMap { runtime, devices in
             devices.compactMap { raw -> Self? in
                 guard isUDID(raw.udid), let available = raw.isAvailable else { return nil }
-                let dates = [raw.lastBootedAt, raw.lastUsedAt].compactMap { text in
-                    text.flatMap { try? Date($0, strategy: .iso8601) }
-                }
+                // A date that is present but unreadable must not look like "never booted".
+                let texts = [raw.lastBootedAt, raw.lastUsedAt].compactMap { $0 }
+                let dates = texts.compactMap(date)
+                guard dates.count == texts.count else { return nil }
                 return Self(
                     udid: raw.udid, name: raw.name, runtime: runtime, state: raw.state, available: available,
                     lastUsed: dates.max())
@@ -107,8 +113,8 @@ struct SimulatorRule: TidyRule {
             Self.devices(context.home).appending(path: device.udid, directoryHint: .isDirectory), rule: self,
             context: context, title: "\(device.name) (\(device.runtime.split(separator: ".").last ?? ""))",
             detail: unavailable
-                ? "Its runtime is no longer installed, so it can’t boot. simctl deletes it."
-                : "\(used) simctl deletes it with its apps and data; Xcode can create it again.",
+                ? "Its runtime is no longer installed, so it can’t boot. simctl deletes it with its apps and data, which bypasses the Trash and can’t be undone."
+                : "\(used) simctl deletes it with its apps and data, which bypasses the Trash and can’t be undone. Xcode can create an empty one again.",
             owner: "Simulator",
             action: TidyAction(.command, [Toolchain.xcrun, "simctl", "delete", device.udid]))
     }

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 extension TidyEngine {
     static var toolchainRules: [any TidyRule] {
@@ -18,6 +19,40 @@ struct ToolchainEntry: Sendable {
     var name: String { url.lastPathComponent }
     var isDirectory: Bool { info.st_mode & S_IFMT == S_IFDIR }
     var isFile: Bool { info.st_mode & S_IFMT == S_IFREG }
+    var isLink: Bool { info.st_mode & S_IFMT == S_IFLNK }
+}
+
+/// Shares one expensive result between the rules of one survey, identified by its `context.now`.
+/// Acting builds a fresh context, so revalidation never reuses a survey's result. Entries expire after two minutes.
+final class SurveyMemo<Value: Sendable>: Sendable {
+    private struct Entry: Sendable {
+        let key: String
+        let made: ContinuousClock.Instant
+        let task: Task<Value, any Error>
+        var value: Value?
+    }
+    private let entry = OSAllocatedUnfairLock<Entry?>(initialState: nil)
+
+    func value(_ key: String, _ make: @escaping @Sendable () async throws -> Value) async throws -> Value {
+        let task = entry.withLock { entry in
+            if let current = entry, current.key == key, current.made.duration(to: .now) < .seconds(120) {
+                return current.task
+            }
+            let task = Task.detached { try await make() }
+            entry = Entry(key: key, made: .now, task: task)
+            return task
+        }
+        let value = try await task.value
+        entry.withLock { if $0?.key == key { $0?.value = value } }
+        return value
+    }
+
+    /// The value for `key` if it already finished.
+    func finished(_ key: String) -> Value? {
+        entry.withLock {
+            $0?.key == key && $0.map({ $0.made.duration(to: .now) < .seconds(120) }) == true ? $0?.value : nil
+        }
+    }
 }
 
 enum Toolchain {
@@ -26,8 +61,10 @@ enum Toolchain {
     ]
     static let xcrun = "/usr/bin/xcrun"
 
-    /// Entries sorted by name. Empty when `url` is missing, unreadable or reached through a symbolic link.
-    static func list(_ url: URL, directoriesOnly: Bool = false) -> [ToolchainEntry] {
+    /// Entries sorted by name, filtered by name and `d_type` before any stat. Empty when `url` is missing,
+    /// unreadable or reached through a symbolic link.
+    static func list(_ url: URL, where include: (String, Int32) -> Bool = { _, _ in true }) -> [ToolchainEntry]
+    {
         let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard fd >= 0 else { return [] }
         guard let stream = fdopendir(fd) else {
@@ -39,12 +76,14 @@ enum Toolchain {
         guard fstat(fd, &root) == 0 else { return [] }
         var entries = [ToolchainEntry]()
         while let entry = readdir(stream) {
-            if directoriesOnly && Int32(entry.pointee.d_type) != DT_DIR { continue }
             let length = Int(entry.pointee.d_namlen)
             let decoded = withUnsafeBytes(of: &entry.pointee.d_name) {
                 String(bytes: $0.prefix(length), encoding: .utf8)
             }
-            guard let name = decoded, name != ".", name != ".." else { continue }
+            guard let name = decoded, name != ".", name != "..", include(name, Int32(entry.pointee.d_type))
+            else {
+                continue
+            }
             var info = stat()
             guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_dev == root.st_dev else {
                 continue
@@ -70,6 +109,12 @@ enum Toolchain {
         guard let resolved = realpath(url.path, nil) else { return nil }
         defer { free(resolved) }
         return URL(filePath: String(cString: resolved), directoryHint: .isDirectory)
+    }
+
+    /// Identifies one survey's view of `roots`.
+    static func key(_ roots: [URL], _ context: TidyContext) -> String {
+        ([String(context.now.timeIntervalSince1970), context.home.path] + roots.map(\.path)).joined(
+            separator: "\u{0}")
     }
 
     static func cutoff(_ rule: some TidyRule, _ context: TidyContext) -> Date {
@@ -120,21 +165,5 @@ enum Toolchain {
         guard let fresh, fresh.fingerprint == finding.fingerprint, fresh.action == finding.action,
             fresh.path == finding.path
         else { throw Failure("It changed after MUTX found it.") }
-    }
-
-    /// The only commands toolchain rules propose. The engine can refuse anything else.
-    static func allowlisted(_ action: TidyAction, home: URL) -> Bool {
-        guard action.kind == .command, let executable = action.arguments.first else { return false }
-        let arguments = Array(action.arguments.dropFirst())
-        if executable == xcrun {
-            return arguments.count == 3 && arguments.prefix(2) == ["simctl", "delete"]
-                && SimulatorDevice.isUDID(arguments[2])
-        }
-        if DockerBuildCacheRule.executables.contains(executable) {
-            return arguments == DockerBuildCacheRule.arguments
-        }
-        return CacheTool.all.contains {
-            $0.executables(home: home).contains(executable) && $0.arguments == arguments
-        }
     }
 }
