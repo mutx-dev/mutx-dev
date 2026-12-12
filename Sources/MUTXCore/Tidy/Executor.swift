@@ -57,7 +57,9 @@ struct TidyExecutor: Sendable {
             defer { withExtendedLifetime(lock) {} }
             _ = await journal.reconcile(trash: trashFolder)
             if context.policy.automatic {
-                _ = await journal.purge(graceHours: context.policy.graceHours, now: clock())
+                let shorter = Dictionary(
+                    rules.compactMap { rule in rule.graceHours.map { (rule.id, $0) } }, uniquingKeysWith: min)
+                _ = await journal.purge(graceHours: context.policy.graceHours, now: clock(), shorter: shorter)
                 let automatic = survey.findings.filter { finding in
                     rules.first { $0.id == finding.rule }.map {
                         context.policy.unattendedMode(for: $0) == .automatic

@@ -238,7 +238,9 @@ struct IdleDependenciesRule: DependencyFolderRule {
 
 /// Build output (`.build`, `target`, `.next`, …): the build command people already run recreates it with no extra
 /// step, so it is `regenerable` and goes sooner. Three days outlasts a weekend away, so returning to a checkout
-/// after one doesn't start with a full rebuild, and matches the Trash grace and how long macOS keeps temporary files.
+/// after one doesn't start with a full rebuild, and matches how long macOS keeps temporary files. Build folders are
+/// often the largest items MUTX removes and a build brings them back, so automatic runs empty them from Trash at the
+/// next unattended run instead of keeping them for the policy's grace period.
 struct IdleBuildOutputsRule: DependencyFolderRule {
     var roots: @Sendable (TidyContext) -> [URL] = { DependencyScan.defaultRoots($0) }
 
@@ -249,6 +251,7 @@ struct IdleBuildOutputsRule: DependencyFolderRule {
     let group = TidyGroup.dependencies
     let safety = TidySafety.regenerable
     let defaultHours = 72
+    let graceHours: Int? = 0
     let builds = true
 }
 

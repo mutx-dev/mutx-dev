@@ -138,6 +138,9 @@ package protocol TidyRule: Sendable {
     var defaultMode: TidyMode { get }
     /// Minimum idle time before something qualifies. Policy can raise or lower it.
     var defaultHours: Int { get }
+    /// Hours this rule's automatically trashed items stay in Trash, when shorter than the policy's grace period.
+    /// 0 empties them at the next unattended run. Nil uses the policy's.
+    var graceHours: Int? { get }
     /// Folders this rule understands, whether or not it finds anything. Coverage counts bytes under these as explained.
     func territory(in context: TidyContext) -> [URL]
     /// Find candidates. Must not modify anything. Must skip protected paths (`context.policy.protects`) and live paths (`context.liveness.holder(of:)`).
@@ -148,6 +151,7 @@ package protocol TidyRule: Sendable {
 
 extension TidyRule {
     package var defaultMode: TidyMode { safety == .regenerable ? .automatic : .review }
+    package var graceHours: Int? { nil }
 }
 
 /// The result of running every enabled rule once.

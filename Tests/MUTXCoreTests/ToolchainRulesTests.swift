@@ -243,6 +243,7 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         #expect(
             outputs.safety == .regenerable && outputs.defaultMode == .automatic && outputs.defaultHours == 72)
         #expect(dependencies.safety == .recoverable && dependencies.defaultMode == .review)
+        #expect(outputs.graceHours == 0 && dependencies.graceHours == nil)
         #expect(
             DependencyKind.all.filter(\.builds).map(\.name).sorted() == [
                 ".build", ".gradle", ".next", ".nuxt", ".parcel-cache", ".svelte-kit", ".turbo", "DerivedData",

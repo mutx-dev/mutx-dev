@@ -217,15 +217,17 @@ package actor TidyJournal {
 
     /// Permanently remove MUTX's own trashed items older than the grace period. Only items MUTX moved during
     /// unattended runs, verified by identity. Items a person trashed after review stay until they empty Trash.
-    /// A worktree's Git folder goes with it, which is what `git worktree prune` would have done.
-    package func purge(graceHours: Int, now: Date) async -> Int64 {
+    /// A worktree's Git folder goes with it, which is what `git worktree prune` would have done. `shorter` maps rule
+    /// ids to a shorter grace period of their own; a policy grace of 0 still leaves Trash alone.
+    package func purge(graceHours: Int, now: Date, shorter: [String: Int] = [:]) async -> Int64 {
         guard graceHours > 0 else { return 0 }
         refresh()
-        let cutoff = now.addingTimeInterval(-Double(graceHours) * 3600)
         var bytes: Int64 = 0
         for id in itemIDs {
             guard let item = items[id], item.unattended, item.entry.state == .trashed,
-                item.entry.date <= cutoff,
+                item.entry.date
+                    <= now.addingTimeInterval(
+                        -Double(min(graceHours, shorter[item.entry.rule] ?? graceHours)) * 3600),
                 let trashed = item.entry.trashed, let identity = item.identity,
                 Self.remove(URL(filePath: trashed), identity)
             else { continue }
