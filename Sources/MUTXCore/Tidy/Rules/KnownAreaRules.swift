@@ -365,9 +365,6 @@ extension IdleCacheRule {
                 path: "Library/Caches/typescript", owner: "TypeScript",
                 detail: "Type definitions the TypeScript server fetched for editors. It fetches them again."),
             CacheArea(
-                path: "Library/Caches/go-build", owner: "Go",
-                detail: "Go’s build cache. The next build rebuilds it."),
-            CacheArea(
                 path: "Library/Caches/ms-playwright-mcp", owner: "Playwright MCP",
                 detail: "Browser profiles of the Playwright MCP server. It creates new ones."),
             CacheArea(
@@ -380,9 +377,6 @@ extension IdleCacheRule {
             "Package, header and update downloads that no tool used for a month. Tools download them again when needed.",
         safety: .recoverable, defaultHours: 720,
         areas: [
-            CacheArea(
-                path: "Library/Caches/pip", owner: "pip",
-                detail: "pip downloads packages again when it needs them."),
             CacheArea(
                 path: "Library/Caches/pipx", owner: "pipx",
                 detail: "pipx downloads packages again when it needs them."),
@@ -399,14 +393,8 @@ extension IdleCacheRule {
                 path: "Library/Caches/bun", owner: "Bun",
                 detail: "Bun downloads packages again when it needs them."),
             CacheArea(
-                path: ".bun/install/cache", owner: "Bun",
-                detail: "Bun downloads packages again when it needs them."),
-            CacheArea(
                 path: "Library/Caches/deno", owner: "Deno",
                 detail: "Deno downloads modules again when it needs them."),
-            CacheArea(
-                path: "Library/Caches/Yarn", owner: "Yarn",
-                detail: "Yarn downloads packages again when it needs them."),
             CacheArea(
                 path: ".yarn/berry/cache", owner: "Yarn",
                 detail: "Yarn downloads packages again when it needs them."),
@@ -425,9 +413,6 @@ extension IdleCacheRule {
             CacheArea(
                 path: ".cargo/git/db", owner: "Cargo",
                 detail: "Git dependencies Cargo cloned. Builds clone them again."),
-            CacheArea(
-                path: ".gradle/caches", owner: "Gradle",
-                detail: "Gradle downloads dependencies again on the next build."),
             CacheArea(
                 path: "Library/Caches/com.anthropic.claudefordesktop.ShipIt", owner: "Claude",
                 apps: ["Claude", "ShipIt"],

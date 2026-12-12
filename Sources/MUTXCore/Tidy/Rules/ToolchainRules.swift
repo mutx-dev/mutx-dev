@@ -7,8 +7,8 @@ extension TidyEngine {
         [
             IdleDependenciesRule(), IdleBuildOutputsRule(), BuildCachesRule(), XcodeDerivedDataRule(),
             XcodeDeviceSupportRule(), SimulatorRule(unavailable: true), SimulatorRule(unavailable: false),
-            PlaywrightBrowsersRule(), PuppeteerBrowsersRule(), PackageManagerCachesRule(),
-            DockerBuildCacheRule(), HomebrewCacheRule(),
+            PlaywrightBrowsersRule(), PuppeteerBrowsersRule(), CacheToolRule.packageManagers,
+            CacheToolRule.downloads, CacheToolRule.builds, DockerBuildCacheRule(), HomebrewCacheRule(),
         ]
     }
 }

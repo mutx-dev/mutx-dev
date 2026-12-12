@@ -505,12 +505,12 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         let f = try ToolchainFixture()
         try f.executable("home/.local/bin/uv")
         try f.write("home/.cache/uv/wheels/a.whl")
-        let findings = try await PackageManagerCachesRule().findings(in: f.context())
+        let findings = try await CacheToolRule.packageManagers.findings(in: f.context())
         let uv = try #require(findings.first { $0.owner == "uv" })
         #expect(uv.action.arguments.dropFirst().elementsEqual(["cache", "prune"]))
         #expect(uv.bytes > 0)
         for finding in findings { #expect(allowlisted(finding.action, home: f.home)) }
-        try await PackageManagerCachesRule().revalidate(uv, in: f.context())
+        try await CacheToolRule.packageManagers.revalidate(uv, in: f.context())
 
         #expect(!allowlisted(TidyAction(.command, ["/bin/rm", "-rf", "/"]), home: f.home))
         #expect(!allowlisted(TidyAction(.command, [Toolchain.xcrun, "simctl", "delete", "all"]), home: f.home))
@@ -522,6 +522,90 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
                 TidyAction(.command, ["/opt/homebrew/bin/docker"] + DockerBuildCacheRule.arguments),
                 home: f.home))
         #expect(try await DockerBuildCacheRule(candidates: []).findings(in: f.context()).isEmpty)
+    }
+
+    @Test func everyCacheToolNamesOnlyItsOwnCache() {
+        let home = URL(filePath: "/Users/me", directoryHint: .isDirectory)
+        for tool in CacheTool.all {
+            let cache = CacheTool.expand("~/" + tool.cache, home: home)
+            for argument in tool.arguments + Array(tool.environment.values) where argument.hasPrefix("~/") {
+                #expect(CacheTool.expand(argument, home: home) == cache, "\(tool.owner)")
+            }
+            #expect(tool.candidates.isEmpty == tool.arguments.isEmpty, "\(tool.owner)")
+            #expect(tool.candidates.allSatisfy { $0.hasPrefix("/") || $0.hasPrefix("~/") })
+            for executable in tool.executables(home: home) {
+                let command = [executable] + tool.arguments.map { CacheTool.expand($0, home: home) }
+                #expect(TidyExecutor.allowed(command, home: home.path), "\(command)")
+                #expect(CacheTool.matching(command, home: home)?.owner == tool.owner)
+            }
+            #expect(tool.owner == "uv" || tool.owner == "npm" || !tool.users.isEmpty, "\(tool.owner)")
+        }
+        let owners = CacheTool.all.map(\.owner)
+        #expect(Set(owners).count == owners.count)
+        // The idle area rules no longer claim the folders these tools clear.
+        let areas = (IdleCacheRule.appCaches.areas + IdleCacheRule.downloadCaches.areas).map(\.path)
+        #expect(Set(areas).isDisjoint(with: CacheTool.all.map(\.cache)))
+    }
+
+    @Test func idleToolCachesUseTheirCommandOrTrashAndWaitForTheirUsers() async throws {
+        let f = try ToolchainFixture()
+        try f.executable("home/bin/pip3")
+        let pip = CacheTool(
+            owner: "pip", title: "Purge the pip cache", cache: "Library/Caches/pip", candidates: ["~/bin/pip3"],
+            arguments: ["--cache-dir", "~/Library/Caches/pip", "cache", "purge"], detail: "", users: ["pip"])
+        let rule = CacheToolRule(
+            id: "test-caches", title: "", summary: "", safety: .recoverable, defaultHours: 720,
+            tools: [pip] + CacheTool.downloads.filter { $0.candidates.isEmpty })
+        try f.write("home/Library/Caches/pip/http-v2/a/b")
+        try f.write("home/.bun/install/cache/left-pad@1.0.0/index.js")
+        try f.write("home/.gradle/caches/modules-2/files-2.1/a.jar")
+        let context = f.context()
+        let found = try await rule.findings(in: context)
+        #expect(found.compactMap(\.owner).sorted() == ["Bun", "Gradle", "pip"])
+        let purge = try #require(found.first { $0.owner == "pip" })
+        #expect(
+            purge.action.arguments == [
+                f.url("home/bin/pip3").path, "--cache-dir", f.url("home/Library/Caches/pip").path, "cache",
+                "purge",
+            ])
+        #expect(found.filter { $0.owner != "pip" }.allSatisfy { $0.action == .trash && $0.bytes > 0 })
+        for finding in found { try await rule.revalidate(finding, in: context) }
+
+        // A Gradle daemon runs as java; the census names it by its main class.
+        let daemon = Liveness.programs(name: "java") {
+            [
+                "-Xmx512m", "-cp", "/x/gradle-daemon-main-8.10.jar",
+                "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+            ]
+        }
+        let pip3 = Liveness.programs(name: "Python") { ["/opt/homebrew/bin/pip3", "install", "x"] }
+        let busy = f.context(programs: daemon.union(pip3))
+        #expect(try await rule.findings(in: busy).compactMap(\.owner) == ["Bun"])
+        let gradle = try #require(found.first { $0.owner == "Gradle" })
+        await #expect(throws: Failure.self) { try await rule.revalidate(gradle, in: busy) }
+
+        // Used within the month: kept.
+        try f.touch("home/.bun/install/cache/left-pad@1.0.0/index.js")
+        #expect(try await rule.findings(in: f.context()).compactMap(\.owner).sorted() == ["Gradle", "pip"])
+    }
+
+    @Test func sharedBuildCachesAreRegenerableAndWaitForTheSimulator() async throws {
+        let rule = CacheToolRule.builds
+        #expect(rule.safety == .regenerable && rule.defaultMode == .automatic && rule.defaultHours == 168)
+        #expect(
+            CacheToolRule.downloads.safety == .recoverable && CacheToolRule.downloads.defaultMode == .review)
+        let f = try ToolchainFixture()
+        try f.write("home/Library/Developer/CoreSimulator/Caches/dyld/24A1/dyld_sim_shared_cache_arm64e")
+        let simulator = try #require(try await rule.findings(in: f.context()).first { $0.owner == "Simulator" })
+        #expect(simulator.action == .trash)
+        for program in ["launchd_sim", "Simulator"] {
+            #expect(
+                try await rule.findings(in: f.context(programs: [program])).allSatisfy {
+                    $0.owner != "Simulator"
+                })
+        }
+        let go = try #require(CacheTool.builds.first { $0.owner == "Go" })
+        #expect(go.environment == ["GOCACHE": "~/Library/Caches/go-build", "GOTOOLCHAIN": "local"])
     }
 
     @Test func dockerReportsItsImageWhenTheDaemonIsDown() async throws {

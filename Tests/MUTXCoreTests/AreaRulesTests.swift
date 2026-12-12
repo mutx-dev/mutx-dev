@@ -68,13 +68,13 @@ struct AreaRulesTests {
 
     @Test func downloadCachesWaitAMonthAndNeedReview() async throws {
         let f = try Fixture()
-        try f.file("Library/Caches/pip/http-v2/a/b", size: 20_000)
+        try f.file("Library/Caches/pipx/a/b", size: 20_000)
         let rule = IdleCacheRule.downloadCaches
         #expect(rule.safety == .recoverable && rule.defaultMode == .review)
         #expect(try await rule.findings(in: f.context(days: 10)).isEmpty)
         let found = try await rule.findings(in: f.context(days: 31))
-        #expect(found.compactMap(\.path) == [f.url("Library/Caches/pip").path])
-        #expect(found.first?.owner == "pip")
+        #expect(found.compactMap(\.path) == [f.url("Library/Caches/pipx").path])
+        #expect(found.first?.owner == "pipx")
     }
 
     @Test func reportsListModelsAndOldToolchainsButNeverAct() async throws {

@@ -42,7 +42,7 @@ A finding qualifies only if all of these hold:
    - not inside an iCloud-synced folder (`~/Desktop`, `~/Documents`, `~/Library/Mobile Documents`)
    - not a Time Machine or Archives folder
    - not a Git-tracked path
-3. **Not live.** No process of the user has its working directory or an open file at or under the path, and no Bollard workload runs there. If the census is incomplete, everything counts as live.
+3. **Not live.** No process of the user has its working directory or an open file at or under the path, and no Bollard workload runs there. If the census is incomplete, everything counts as live. Rules that wait for a program by name also see tools that run under an interpreter: the census names `node`, `python`, `ruby`, `perl`, `bun`, `deno` and `java` processes by their script or main class as well, without a script extension or version suffix. So `yarn.js` counts as `yarn`, `pip3.12` and `python -m pip` as `pip`, and a Gradle daemon (`java … GradleDaemon`) as `GradleDaemon`.
 4. **Idle.** The newest modification inside the item is older than the rule's idle time.
 5. **Rule evidence.** The rule's own test passes. For example, a pytest base temp that isn't the newest three, a clean agent worktree whose changes landed, or a Playwright revision no install references.
 
@@ -69,6 +69,21 @@ Landed worktrees qualify after 24 idle hours and the rest after a week, or after
 - `idle-dependencies` (`recoverable`, two weeks): `node_modules`, `.venv`, `venv` and `Pods`. Restoring them takes a lockfile install (`npm ci`, `uv sync`, `pod install`), which the finding names. Packages installed by hand don't come back.
 - `idle-build-outputs` (`regenerable`, 72 hours): `.build`, `target`, `DerivedData` inside a checkout, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache` and `.gradle`. The build command people already run recreates them with no extra step, so they're tidied automatically. 72 hours outlasts a weekend away (Friday evening to Monday morning is about 63 hours), so returning to a checkout doesn't start with a full rebuild. It also matches the Trash grace, so an automatic removal can be undone for as long as the checkout had been idle, and macOS's own three-day cleanup of temporary files. 48 hours would empty most build folders every weekend. A week would hardly differ from dependencies. A Rust `target` can take long to rebuild; raise the rule's hours or protect the checkout where that matters.
 - `build-caches` still takes stale compiler and bundler caches inside the build folders of checkouts in use.
+
+**Tool caches.** A cache in home that one tool owns is cleared with that tool's own command when it has one that works outside a project, and moved to Trash otherwise. Each command is on the executor's allowlist, runs from `/` with a fixed environment, and names the cache folder explicitly, so a location in the tool's own configuration can't send it somewhere MUTX didn't check. A Corepack shim never counts as the tool, because it may download a package manager first. Each cache waits while a program that writes it runs.
+
+| Rule | Class, idle | Cache | Action | Waits for |
+|---|---|---|---|---|
+| `package-manager-caches` | `recoverable`, none: the tool keeps what installs need | uv, npm | `uv cache prune`, `npm cache verify` | |
+| `tool-download-caches` | `recoverable`, a month | `~/Library/Caches/pip` | `pip3 --cache-dir … cache purge` | pip |
+| | | `~/Library/Caches/Yarn` (Yarn 1) | `yarn cache clean --cache-folder …` | yarn |
+| | | `~/Library/Caches/org.swift.swiftpm` | `swift package --cache-path … purge-cache` | SwiftPM, sourcekit-lsp, Xcode, xcodebuild |
+| | | `~/.bun/install/cache` | Trash: `bun pm cache rm` refuses to run outside a project | bun |
+| | | `~/.gradle/caches` | Trash: Gradle has no cleanup command | a Gradle daemon, wrapper or client |
+| `tool-build-caches` | `regenerable`, a week | `~/Library/Caches/go-build` | `go clean -cache`, with `GOCACHE` set and `GOTOOLCHAIN=local` | go |
+| | | `~/Library/Developer/CoreSimulator/Caches` | Trash: simctl has no command for it | `launchd_sim`, Simulator |
+
+A command's removal can't be undone from Trash. The journal records it as removed.
 
 **New rules:** a rule an update adds that is `regenerable` joins automatic tidying when the master switch is on, and the app names it. Any other new rule suggests until the person chooses.
 
@@ -105,7 +120,7 @@ Some folders macOS denies to every app, such as `$TMPDIR/TemporaryItems`. Granti
 
 `mutx --coverage [--json]` prints the same report. It reads metadata only.
 
-Rules that explain without acting (`.report` findings) list what they keep with its size: `local-models` (LM Studio, Ollama, Hugging Face, PyTorch, Whisper), `vm-disks` (Claude's VM bundle, OrbStack, Colima, Lima, Tart), `installed-toolchains` (rustup toolchains other than the default, uv, pipx, pnpm, Go modules, editor extensions, agent runtimes) and `agent-app-data` (agent histories and app profiles). Each names the vendor's own way to shrink it. Reports never count toward pending bytes. `app-caches` (browser-engine and compiler caches of agent and editor apps, a week idle with the app closed), `download-caches` (pip, Bun, Deno, Yarn, CocoaPods, Cargo, Gradle and app update downloads, a month idle) and `agent-app-logs` (the Codex and Claude apps' logs) act.
+Rules that explain without acting (`.report` findings) list what they keep with its size: `local-models` (LM Studio, Ollama, Hugging Face, PyTorch, Whisper), `vm-disks` (Claude's VM bundle, OrbStack, Colima, Lima, Tart), `installed-toolchains` (rustup toolchains other than the default, uv, pipx, pnpm, Go modules, editor extensions, agent runtimes) and `agent-app-data` (agent histories and app profiles). Each names the vendor's own way to shrink it. Reports never count toward pending bytes. `app-caches` (browser-engine and compiler caches of agent and editor apps, a week idle with the app closed), `download-caches` (pipx, `~/Library/Caches/bun`, Yarn 2's global cache, Deno, CocoaPods, Cargo and app update downloads, a month idle) and `agent-app-logs` (the Codex and Claude apps' logs) act. The pip, Yarn 1, Bun install, Gradle and Go caches belong to the tool cache rules above.
 
 ### Temporary folders on macOS
 

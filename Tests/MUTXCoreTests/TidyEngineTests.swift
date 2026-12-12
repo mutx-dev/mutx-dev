@@ -261,6 +261,13 @@ struct TidyEngineTests {
             ["/usr/local/bin/docker", "image", "prune", "-a", "-f", "--filter", "until=24h"],
             ["/opt/homebrew/bin/uv", "cache", "prune"], [home + "/.local/bin/uv", "cache", "prune"],
             ["/opt/homebrew/bin/npm", "cache", "verify"],
+            ["/opt/homebrew/bin/pip3", "--cache-dir", home + "/Library/Caches/pip", "cache", "purge"],
+            ["/opt/homebrew/bin/yarn", "cache", "clean", "--cache-folder", home + "/Library/Caches/Yarn"],
+            [
+                "/usr/bin/swift", "package", "--cache-path", home + "/Library/Caches/org.swift.swiftpm",
+                "purge-cache",
+            ],
+            ["/opt/homebrew/bin/go", "clean", "-cache"], ["/usr/local/go/bin/go", "clean", "-cache"],
         ] {
             #expect(TidyExecutor.allowed(allowed, home: home), "\(allowed)")
         }
@@ -273,6 +280,10 @@ struct TidyEngineTests {
             ["/opt/homebrew/bin/docker", "image", "prune", "--filter", "until=1h", "--volumes"],
             ["/opt/homebrew/bin/uv", "cache", "clean"], ["/tmp/uv", "cache", "prune"],
             ["/opt/homebrew/bin/npm", "cache", "clean", "--force"], [],
+            ["/opt/homebrew/bin/pip3", "cache", "purge"],
+            ["/opt/homebrew/bin/pip3", "--cache-dir", "/", "cache", "purge"],
+            ["/usr/bin/swift", "package", "purge-cache"], ["/opt/homebrew/bin/go", "clean", "-modcache"],
+            ["/opt/homebrew/bin/yarn", "cache", "clean"], ["/tmp/go", "clean", "-cache"],
             ["/opt/homebrew/bin/docker", "builder", "prune", "--filter", "until=0s"],
             ["/opt/homebrew/bin/docker", "builder", "prune", "--filter", "until=23h"],
             ["/opt/homebrew/bin/docker", "builder", "prune", "--filter", "until=2024-01-01"],

@@ -340,7 +340,8 @@ struct TidyExecutor: Sendable {
             do {
                 let result = try await Command.run(
                     arguments[0], Array(arguments.dropFirst()), in: URL(filePath: "/"),
-                    environment: Self.environment(context.home), timeout: 900, limit: 1024 * 1024)
+                    environment: Self.environment(context.home, for: arguments), timeout: 900,
+                    limit: 1024 * 1024)
                 guard result.status == 0 else {
                     throw Failure(
                         "\(URL(filePath: arguments[0]).lastPathComponent) exited with status \(result.status).")
@@ -489,11 +490,13 @@ struct TidyExecutor: Sendable {
         guard device?.state == "Shutdown" else { throw Failure("The simulator isn’t shut down.") }
     }
 
-    private static func environment(_ home: URL) -> [String: String] {
-        [
+    /// A fixed environment, plus what a cache tool's command needs to address the folder MUTX checked.
+    private static func environment(_ home: URL, for arguments: [String] = []) -> [String: String] {
+        let extra = CacheTool.matching(arguments, home: home)?.environment ?? [:]
+        return extra.mapValues { CacheTool.expand($0, home: home) }.merging([
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin", "HOME": home.path,
             "LC_ALL": "C",
-        ]
+        ]) { $1 }
     }
 
     /// True when `url` is one of `folders` or inside one, comparing physical paths by whole components.
@@ -537,12 +540,8 @@ struct TidyExecutor: Sendable {
                 }
             }
             return until
-        case "/opt/homebrew/bin/uv", home + "/.local/bin/uv":
-            return rest == ["cache", "prune"]
-        case "/opt/homebrew/bin/npm", "/usr/local/bin/npm":
-            return rest == ["cache", "verify"]
         default:
-            return false
+            return CacheTool.matching(arguments, home: URL(filePath: home, directoryHint: .isDirectory)) != nil
         }
     }
 
