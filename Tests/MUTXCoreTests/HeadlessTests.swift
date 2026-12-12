@@ -172,14 +172,36 @@ struct HeadlessTests {
                 == .tidy(.hook, scope: "/p", json: false))
         #expect(try Headless.parse(["--hook-snippet", "codex"]) == .hookSnippet(.codex))
         #expect(try Headless.parse(["--explain", "relative/path"]) == .explain("relative/path", json: false))
+        #expect(try Headless.parse(["--coverage", "--json"]) == .coverage(json: true))
         for invalid in [
             ["--tidy", "--trigger", "mcp"], ["--tidy", "--trigger", "manual"], ["--apply"],
             ["--apply", "--json"],
             ["--status", "--rule", "x"], ["--plan", "--scope", "/a", "--scope", "/b"], ["--frobnicate"],
-            ["--rules", "extra"], ["--hook-snippet", "cursor"], ["open", "--status"], ["--plan", "--rule"],
+            ["--rules", "extra"], ["--coverage", "--rule", "x"], ["--hook-snippet", "cursor"],
+            ["open", "--status"], ["--plan", "--rule"],
         ] {
             #expect(throws: (any Error).self, "\(invalid)") { try Headless.parse(invalid) }
         }
+    }
+
+    @Test func coverageReportsRulesAndProjectWorkApart() async throws {
+        let fixture = try Fixture()
+        var environment = fixture.environment
+        environment.coverage = { context, rules in
+            #expect(rules.map(\.id) == ["scratch", "checkouts", "elsewhere"])
+            return CoverageReport(
+                date: context.now, used: 900, free: 100, measured: 400, explained: 100, project: 200,
+                areas: [], unexplained: [.init(path: "/x", bytes: 300, explained: 0, project: 200, rules: [])],
+                unreadable: ["/locked"])
+        }
+        let report = await Tidier(environment: environment).coverage()
+        #expect(report.code == HeadlessReport.done)
+        let object = try object(report)
+        #expect(object["ratio"] as? Double == 0.25)
+        #expect(object["projectRatio"] as? Double == 0.5)
+        let first = try #require((object["unexplained"] as? [[String: Any]])?.first)
+        #expect(first["unexplained"] as? Int == 100)
+        #expect(report.text.contains("Known project work\t50%"))
     }
 
     @Test func scopesAreBoundedByWholePathComponents() throws {

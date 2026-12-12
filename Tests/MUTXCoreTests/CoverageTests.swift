@@ -242,6 +242,35 @@ struct CoverageTests {
         await #expect(throws: CancellationError.self) { try await task.value }
     }
 
+    @Test func checkoutsAndRepositoriesCountAsProjectWorkApartFromRules() async throws {
+        let f = try CoverageFixture()
+        let head = try f.file("home/Code/app/.git/HEAD", size: 100)
+        let source = try f.file("home/Code/app/src/main.swift", size: 20_000)
+        let modules = try f.file("home/Code/app/node_modules/x/index.js", size: 30_000)
+        // A linked worktree's `.git` is a file.
+        let linked =
+            try f.file("home/Code/tree/.git", size: 50) + f.file("home/Code/tree/a.swift", size: 10_000)
+        let bare =
+            try f.file("home/Mirrors/m.git/HEAD", size: 100)
+            + f.file("home/Mirrors/m.git/objects/p", size: 40_000)
+            + f.file("home/Mirrors/m.git/refs/heads/main", size: 100)
+        // Half a bare layout isn't a repository, and a dotfiles repository in home doesn't make home project work.
+        let partial = try f.file("home/Odd/HEAD", size: 100) + f.file("home/Odd/refs/x", size: 100)
+        let dotfiles = try f.file("home/.git/HEAD", size: 100)
+        let notes = try f.file("home/Notes/n.txt", size: 50_000)
+        let inTemporary = try f.file("shared/scratch/.git/HEAD", size: 100)
+        let rule = TerritoryRule(id: "deps", paths: [f.home.appending(path: "Code/app/node_modules")])
+
+        let report = try await CoverageReport.measure(
+            f.context, rules: [rule], shared: f.shared, fullDiskAccess: true)
+        #expect(report.explained == modules)
+        #expect(report.project == head + source + linked + bare + inTemporary)
+        #expect(report.measured == report.explained + report.project + partial + dotfiles + notes)
+        #expect(report.unexplained.first?.path == f.home.appending(path: "Notes").path)
+        #expect(report.unexplained.first?.unexplained == notes)
+        #expect(!report.unexplained.contains { $0.path.hasPrefix(f.home.appending(path: "Code").path) })
+    }
+
     /// Timing only, read-only: `MUTX_BENCH=real swift test --filter realHome` measures this Mac's home and temporary folders.
     @Test(.enabled(if: ProcessInfo.processInfo.environment["MUTX_BENCH"] == "real")) func realHome()
         async throws
@@ -258,13 +287,14 @@ struct CoverageTests {
         print(
             "COVERAGE \(String(format: "%.1f", Date().timeIntervalSince(start))) s, measured \(gib(report.measured)),"
                 + " explained \(gib(report.explained)) (\(String(format: "%.1f", report.ratio * 100)) %),"
+                + " project work \(gib(report.project)) (\(String(format: "%.1f", report.projectRatio * 100)) %),"
                 + " used \(gib(report.used)), free \(gib(report.free)), \(report.areas.count) areas,"
                 + " \(report.unreadable.count) unreadable")
         for area in report.areas {
             print("COVERAGE area", gib(area.bytes), "explained", gib(area.explained), area.rules, area.path)
         }
         for area in report.unexplained {
-            print("COVERAGE unexplained", gib(area.bytes - area.explained), "of", gib(area.bytes), area.path)
+            print("COVERAGE unexplained", gib(area.unexplained), "of", gib(area.bytes), area.path)
         }
         for path in report.unreadable { print("COVERAGE unreadable", path) }
         print("COVERAGE system protected \(report.systemProtected)")

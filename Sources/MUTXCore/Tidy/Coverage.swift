@@ -42,16 +42,21 @@ package struct CoverageReport: Sendable {
         package let bytes: Int64
         /// Bytes of this area inside a rule's territory or a storage location.
         package let explained: Int64
+        /// Bytes of this area inside a Git checkout or repository that no rule explains: known project work.
+        package let project: Int64
         /// Rules whose territory contains this area or lies inside it. A rule listed here may explain none of
         /// its bytes, and storage locations explain bytes without a rule; `explained` says how much is covered.
         package let rules: [String]
         package var id: String { path }
-        package init(path: String, bytes: Int64, explained: Int64 = 0, rules: [String]) {
+        package init(path: String, bytes: Int64, explained: Int64 = 0, project: Int64 = 0, rules: [String]) {
             self.path = path
             self.bytes = bytes
             self.explained = explained
+            self.project = project
             self.rules = rules
         }
+        /// Bytes neither a rule nor known project work accounts for.
+        package var unexplained: Int64 { bytes - explained - project }
     }
     package let date: Date
     /// Bytes used on the data volume (statfs).
@@ -61,6 +66,9 @@ package struct CoverageReport: Sendable {
     package let measured: Int64
     /// Bytes inside some rule's territory or a storage location.
     package let explained: Int64
+    /// Bytes inside Git checkouts and repositories that no rule explains. MUTX understands them as a person's
+    /// project work but has no rule for them, so they count apart from `explained`.
+    package let project: Int64
     /// Largest areas, explained or not, most bytes first.
     package let areas: [Area]
     /// Areas with the most bytes no rule or storage location explains, most unexplained bytes first.
@@ -80,7 +88,8 @@ package struct CoverageReport: Sendable {
     package let complete: Bool
 
     package init(
-        date: Date, used: Int64, free: Int64, measured: Int64, explained: Int64, areas: [Area],
+        date: Date, used: Int64, free: Int64, measured: Int64, explained: Int64, project: Int64 = 0,
+        areas: [Area],
         unexplained: [Area] = [], unreadable: [String], unreadableOmitted: Int = 0,
         systemProtected: [String] = [],
         fullDiskAccess: Bool = true, complete: Bool = true
@@ -90,6 +99,7 @@ package struct CoverageReport: Sendable {
         self.free = free
         self.measured = measured
         self.explained = explained
+        self.project = project
         self.areas = areas
         self.unexplained = unexplained
         self.unreadable = unreadable
@@ -100,6 +110,8 @@ package struct CoverageReport: Sendable {
     }
 
     package var ratio: Double { measured > 0 ? Double(explained) / Double(measured) : 0 }
+    /// Share of the measured bytes that is known project work.
+    package var projectRatio: Double { measured > 0 ? Double(project) / Double(measured) : 0 }
 
     /// Measure home (one filesystem, no symlinks), `$TMPDIR` and `/private/tmp`, then attribute areas to rule territories.
     /// Bytes inside a territory or a storage location count as explained. Without Full Disk Access, folders whose
@@ -166,17 +178,14 @@ package struct CoverageReport: Sendable {
         let block = Int64(volume.f_bsize)
         let all = found.areas().map { area in
             Area(
-                path: area.path, bytes: area.bytes, explained: area.explained,
+                path: area.path, bytes: area.bytes, explained: area.explained, project: area.project,
                 rules: Set(
                     territories.filter { contains($0.path, area.path) || contains(area.path, $0.path) }.map(
                         \.rule)
                 ).sorted())
         }
-        let unexplained = all.filter { $0.bytes > $0.explained }
-            .sorted {
-                let (a, b) = ($0.bytes - $0.explained, $1.bytes - $1.explained)
-                return a == b ? $0.path < $1.path : a > b
-            }
+        let unexplained = all.filter { $0.unexplained > 0 }
+            .sorted { $0.unexplained == $1.unexplained ? $0.path < $1.path : $0.unexplained > $1.unexplained }
             .prefix(20)
         // Shallowest first, so a denied ~/Library/Mail outranks one more container; nested paths fold into a kept ancestor.
         var kept = Set<String>()
@@ -198,7 +207,8 @@ package struct CoverageReport: Sendable {
             date: context.now,
             used: measuredVolume ? (Int64(volume.f_blocks) - Int64(volume.f_bfree)) * block : 0,
             free: measuredVolume ? Int64(volume.f_bavail) * block : 0, measured: found.total.bytes,
-            explained: found.total.explained, areas: Array(all.prefix(60)), unexplained: Array(unexplained),
+            explained: found.total.explained, project: found.total.project, areas: Array(all.prefix(60)),
+            unexplained: Array(unexplained),
             unreadable: Array(unreadable.prefix(50)), unreadableOmitted: max(0, unreadable.count - 50),
             systemProtected: systemProtected, fullDiskAccess: fullDiskAccess, complete: !found.deep)
     }
@@ -231,10 +241,12 @@ package struct CoverageReport: Sendable {
 private final class AreaTally {
     var bytes: Int64 = 0
     var explained: Int64 = 0
+    var project: Int64 = 0
 
     func add(_ other: AreaTally) {
         bytes += other.bytes
         explained += other.explained
+        project += other.project
     }
 }
 
@@ -252,7 +264,7 @@ private struct CoverageResult {
     var deep = false
 
     /// Splits every area holding at least 1 % of the bytes into its sub-areas, largest first.
-    func areas() -> [(path: String, bytes: Int64, explained: Int64)] {
+    func areas() -> [(path: String, bytes: Int64, explained: Int64, project: Int64)] {
         var subtree = [String: AreaTally]()
         var children = [String: Set<String>]()
         func add(_ tally: AreaTally, to path: String) {
@@ -289,7 +301,7 @@ private struct CoverageResult {
         }
         return areas.filter { $0.tally.bytes > 0 }
             .sorted { $0.tally.bytes == $1.tally.bytes ? $0.path < $1.path : $0.tally.bytes > $1.tally.bytes }
-            .map { ($0.path, $0.tally.bytes, $0.tally.explained) }
+            .map { ($0.path, $0.tally.bytes, $0.tally.explained, $0.tally.project) }
     }
 }
 
@@ -300,6 +312,7 @@ private struct CoverageUnit {
     let depth: Int
     let area: String
     let explained: Bool
+    let project: Bool
 }
 
 private struct Stopped: Error {}
@@ -360,7 +373,7 @@ private final class CoverageWalk: @unchecked Sendable {
             pool.add(
                 CoverageUnit(
                     root: index, fd: fd, path: root.path, depth: 0, area: root.path,
-                    explained: known.contains(root.path)))
+                    explained: known.contains(root.path), project: false))
         }
         defer {
             for unit in pool.drain() { close(unit.fd) }
@@ -370,6 +383,13 @@ private final class CoverageWalk: @unchecked Sendable {
         if pool.isStopped { throw CancellationError() }
         return lock.withLock { result }
     }
+
+    /// `.git` (a folder, or a file in linked worktrees and submodules) marks a checkout; `HEAD`, `objects` and `refs`
+    /// together mark a bare repository.
+    static let repositoryMarkers: [String: Set<mode_t>] = [
+        ".git": [S_IFDIR, S_IFREG], "HEAD": [S_IFREG], "objects": [S_IFDIR], "refs": [S_IFDIR],
+    ]
+    static let bareBits = ["HEAD": 1, "objects": 2, "refs": 4]
 
     /// Admits each hard-linked inode once across all workers.
     private func first(_ key: DiskKey) -> Bool {
@@ -383,14 +403,19 @@ private final class CoverageWalk: @unchecked Sendable {
         let depth: Int
         let area: (String, AreaTally)
         let explained: Bool
+        /// Inside a Git checkout or repository. Settled once the folder's own entries are read.
+        var project: Bool
         var pending: [(String, DiskKey)] = []
 
-        init(_ fd: Int32, path: String, depth: Int, area: (String, AreaTally), explained: Bool) {
+        init(
+            _ fd: Int32, path: String, depth: Int, area: (String, AreaTally), explained: Bool, project: Bool
+        ) {
             self.fd = fd
             self.path = path
             self.depth = depth
             self.area = area
             self.explained = explained
+            self.project = project
         }
 
         deinit { close(fd) }
@@ -426,10 +451,18 @@ private final class CoverageWalk: @unchecked Sendable {
         func list(_ folder: Frame) throws {
             let filePatterns = patterns[folder.path] ?? []
             let lookUp = parents.contains(folder.path)
+            // File bytes of this folder that no rule explains, and the entries that make it a repository.
+            var loose: Int64 = 0
+            var markers = 0
             let failure = try reader.read(folder.fd) { entry in
                 visited += 1
                 if visited & 4_095 == 0 && pool.isStopped { throw Stopped() }
                 guard let name = entry.name else { return }
+                if let marker = Self.repositoryMarkers[name], entry.error == 0,
+                    marker.contains(entry.type)
+                {
+                    markers |= name == ".git" ? 8 : Self.bareBits[name, default: 0]
+                }
                 guard entry.error == 0 else {
                     if entry.error == EACCES || entry.error == EPERM { denied(folder.path + "/" + name) }
                     return
@@ -454,16 +487,21 @@ private final class CoverageWalk: @unchecked Sendable {
                         || (lookUp && known.contains(folder.path + "/" + name))
                     {
                         folder.area.1.explained += bytes
+                    } else {
+                        loose += bytes
                     }
                 default:
                     return
                 }
             }
             if failure == EACCES || failure == EPERM { denied(folder.path) }
+            // A walk root is never a checkout of its own: a dotfiles repository in home isn't all of home.
+            if !folder.project, folder.depth > 0, markers & 8 != 0 || markers & 7 == 7 { folder.project = true }
+            if folder.project { folder.area.1.project += loose }
         }
         let start = Frame(
             unit.fd, path: unit.path, depth: unit.depth, area: (unit.area, tally(unit.area)),
-            explained: unit.explained)
+            explained: unit.explained, project: unit.project)
         var stack = [start]
         do {
             try list(start)
@@ -493,13 +531,14 @@ private final class CoverageWalk: @unchecked Sendable {
                 if pool.wantsWork {
                     pool.add(
                         CoverageUnit(
-                            root: unit.root, fd: fd, path: path, depth: depth, area: area, explained: explained)
-                    )
+                            root: unit.root, fd: fd, path: path, depth: depth, area: area, explained: explained,
+                            project: folder.project))
                     continue
                 }
                 let child = Frame(
                     fd, path: path, depth: depth,
-                    area: area == folder.area.0 ? folder.area : (area, tally(area)), explained: explained)
+                    area: area == folder.area.0 ? folder.area : (area, tally(area)), explained: explained,
+                    project: folder.project)
                 stack.append(child)
                 try list(child)
             }

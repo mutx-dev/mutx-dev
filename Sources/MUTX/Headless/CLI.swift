@@ -14,6 +14,7 @@ enum HeadlessCommand: Equatable {
     case explain(String, json: Bool)
     case rules(json: Bool)
     case worktrees(json: Bool)
+    case coverage(json: Bool)
     case usage(json: Bool, range: TimeRange)
     case hookSnippet(HookHarness)
     case mcp
@@ -115,6 +116,8 @@ enum Headless {
             (report, json) = (tidier.rules(), asJSON)
         case .worktrees(let asJSON):
             (report, json) = (await tidier.worktrees(), asJSON)
+        case .coverage(let asJSON):
+            (report, json) = (await tidier.coverage(), asJSON)
         case .usage(let asJSON, let range):
             (report, json) = (await tidier.usage(range: range), asJSON)
         }
@@ -177,6 +180,9 @@ enum Headless {
         case "--worktrees":
             allowed = ["--json"]
             command = .worktrees(json: false)
+        case "--coverage":
+            allowed = ["--json"]
+            command = .coverage(json: false)
         case "--usage":
             allowed = ["--json", "--range"]
             command = .usage(json: false, range: .week)
@@ -227,6 +233,7 @@ enum Headless {
         case .explain(let path, _): return .explain(path, json: json)
         case .rules: return .rules(json: json)
         case .worktrees: return .worktrees(json: json)
+        case .coverage: return .coverage(json: json)
         case .usage: return .usage(json: json, range: range ?? .week)
         default: return command
         }
@@ -308,6 +315,7 @@ enum Headless {
           mutx --explain <path> [--json]     which rules cover it, what protects or holds it, and its finding
           mutx --rules [--json]              every rule with its safety class, mode and idle hours
           mutx --worktrees [--json]          worktree findings
+          mutx --coverage [--json]           what rules explain, known project work and what neither covers
           mutx --usage [--range 24h|7d|30d|90d] [--json]
                                              local token counts, an API price estimate and limits, if
                                              usage reading is on; 7d by default
