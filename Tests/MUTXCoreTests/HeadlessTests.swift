@@ -191,7 +191,8 @@ struct HeadlessTests {
             ["--tidy", "--trigger", "mcp"], ["--tidy", "--trigger", "manual"], ["--apply"],
             ["--apply", "--json"],
             ["--status", "--rule", "x"], ["--plan", "--scope", "/a", "--scope", "/b"], ["--frobnicate"],
-            ["--rules", "extra"], ["--coverage", "--rule", "x"], ["--index", "--fresh"], ["--hook-snippet", "cursor"],
+            ["--rules", "extra"], ["--coverage", "--rule", "x"], ["--index", "--fresh"],
+            ["--hook-snippet", "cursor"],
             ["open", "--status"], ["--plan", "--rule"],
         ] {
             #expect(throws: (any Error).self, "\(invalid)") { try Headless.parse(invalid) }

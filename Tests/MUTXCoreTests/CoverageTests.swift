@@ -300,4 +300,37 @@ struct CoverageTests {
         print("COVERAGE system protected \(report.systemProtected)")
         print("COVERAGE unreadable omitted \(report.unreadableOmitted)")
     }
+
+    @Test func aReplayedIndexAnswersExactlyLikeAColdWalk() async throws {
+        let f = try CoverageFixture()
+        let support = f.base.appending(path: "support")
+        var context = f.context
+        context.caches = support
+        try f.file("home/Library/Caches/Foo/a", size: 20_000)
+        try f.file("home/Developer/Code/Repos/Y/src/deep/x", size: 30_000)
+        try f.file("home/gone/b", size: 9_000)
+        try f.file("T/pytest-of-me/t", size: 2_000)
+        let rules = [TerritoryRule(id: "caches", paths: [f.home.appending(path: "Library/Caches/Foo")])]
+        _ = try await CoverageReport.measure(context, rules: rules, shared: f.shared, fullDiskAccess: true)
+        #expect(FileManager.default.fileExists(atPath: support.appending(path: DiskIndex.fileName).path))
+
+        try f.file("home/Library/Caches/Foo/new/c", size: 40_000)
+        try f.file("home/Developer/Code/Repos/Y/src/deep/x", size: 60_000)
+        try FileManager.default.removeItem(at: f.home.appending(path: "gone"))
+        try FileManager.default.moveItem(
+            at: f.temporary.appending(path: "pytest-of-me"),
+            to: f.home.appending(path: "Library/Caches/Foo/moved"))
+        let now = FSEventsGetCurrentEventId()
+        _ = DiskChanges.since(now, after: now, marker: f.base.appending(path: "settle"), timeout: 10)
+
+        let warm = try await CoverageReport.measure(
+            context, rules: rules, shared: f.shared, fullDiskAccess: true)
+        let cold = try await CoverageReport.measure(
+            f.context, rules: rules, shared: f.shared, fullDiskAccess: true)
+        #expect(
+            warm.measured == cold.measured && warm.explained == cold.explained && warm.project == cold.project)
+        #expect(warm.areas == cold.areas && warm.unexplained == cold.unexplained)
+        #expect(warm.unreadable == cold.unreadable)
+        #expect(warm.areas.first { $0.path == f.home.appending(path: "gone").path } == nil)
+    }
 }
