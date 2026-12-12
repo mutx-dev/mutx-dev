@@ -80,12 +80,12 @@ Landed worktrees qualify after 24 idle hours and the rest after a week, or after
 - **Menu bar:** free space, reclaimed today, the next run and the last run's result.
 - **Schedule:** a LaunchAgent (`SMAppService.agent`) runs `MUTX --tidy --trigger scheduled` hourly, even when the app is closed. It has no UI and makes no network calls.
 - **CLI** (bundle executable, symlinked as `mutx` by the user):
-  - `--status`, `--plan [--cached]`, `--apply <plan-id>`, `--tidy`, `--undo <run-id>`, `--protect <path>`, `--explain <path>`, `--coverage`
+  - `--status`, `--plan [--cached]`, `--apply <plan-id>`, `--tidy`, `--undo <run-id>`, `--protect <path>`, `--explain <path>`, `--rules`, `--worktrees`, `--coverage`, `--usage`, `--hook-snippet claude|codex`
   - `--json` everywhere
   - Exit codes: 0 done, 2 refused or partial, 3 nothing to do, 1 error
 - **MCP** (`MUTX --mcp`, stdio):
   - `tidy_status`, `tidy_plan`, `tidy_apply` (automatic findings only, unless a plan id from a person is given)
-  - `explain_path`, `protect_path`, `worktrees`
+  - `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary`
 - **Hooks:** a harness can run `mutx --tidy --trigger hook --scope <cwd>` when a session ends. That cleans what the session left behind, deterministically, with no model call.
 - **Bollard:** MUTX reads `bollard --json` workload directories, including project roots and every member's working directory. Bollard can read `~/Library/Application Support/dev.mutx.desktop/status.json` to show reclaimable bytes per project.
 
