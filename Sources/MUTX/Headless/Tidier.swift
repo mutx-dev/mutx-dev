@@ -1,0 +1,477 @@
+import Darwin
+import Foundation
+import MUTXCore
+
+/// Everything headless runs depend on, so tests can substitute disposable stand-ins for the machine.
+struct HeadlessEnvironment: Sendable {
+    var support: URL
+    var policyFile: URL
+    var now: @Sendable () -> Date
+    var rules: @Sendable () -> [any TidyRule]
+    var context: @Sendable () async -> TidyContext
+    var survey: @Sendable (TidyContext, [any TidyRule]) async -> TidySurvey
+    var apply: @Sendable (TidyPlan, TidyTrigger, TidyContext) async -> TidyRun
+    var tidy: @Sendable (TidyTrigger, TidyContext) async -> (TidySurvey, TidyRun)
+    var runs: @Sendable () async -> [TidyRun]
+    var restore: @Sendable (TidyEntry) async throws -> Void
+    var reclaimed: @Sendable (Date) async -> Int64
+    var free: @Sendable () -> Int64?
+    var schedule: @Sendable () -> String
+
+    static var live: Self {
+        Self(
+            support: TidyJournal.directory, policyFile: TidyPolicy.file, now: { Date() },
+            rules: { TidyEngine.rules },
+            context: {
+                // The CLI and the LaunchAgent share the app's defaults domain, so they see the same folders.
+                let defaults = UserDefaults.standard
+                let roots = (defaults.stringArray(forKey: "workspace.roots") ?? []).map {
+                    URL(filePath: $0, directoryHint: .isDirectory)
+                }
+                let options = defaults.data(forKey: "monitor.options").flatMap {
+                    try? JSONDecoder().decode(MonitorOptions.self, from: $0)
+                }
+                return await TidyEngine.context(
+                    bollard: options?.bollard ?? false, projectFolders: roots + (options?.folders ?? []))
+            },
+            survey: { await TidyEngine.survey($0, rules: $1) },
+            apply: { await TidyEngine.apply($0, trigger: $1, context: $2) },
+            tidy: { await TidyEngine.tidy(trigger: $0, context: $1) },
+            runs: { await TidyJournal.shared.runs() },
+            restore: { try await TidyJournal.shared.restore($0) },
+            reclaimed: { await TidyJournal.shared.reclaimed(since: $0) },
+            free: {
+                let home = URL(filePath: NSHomeDirectory(), directoryHint: .isDirectory)
+                return (try? home.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?
+                    .volumeAvailableCapacity.map(Int64.init)
+            },
+            schedule: { TidySchedule.describe(TidySchedule.status) })
+    }
+}
+
+/// The outcome of one headless operation, rendered for people, scripts and MCP alike.
+struct HeadlessReport {
+    static let done: Int32 = 0
+    static let error: Int32 = 1
+    static let refused: Int32 = 2
+    static let nothing: Int32 = 3
+
+    var code: Int32
+    /// JSON-compatible object with stable keys; optional values are `NSNull`.
+    var object: Any
+    var text: String
+
+    static func failure(_ message: String, code: Int32 = error) -> Self {
+        Self(code: code, object: ["error": message], text: message)
+    }
+
+    var json: String {
+        let data =
+            (try? JSONSerialization.data(
+                withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]))
+            ?? Data()
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
+/// The operations behind every CLI command and MCP tool. Rules find, the engine acts; this only selects and reports.
+struct Tidier: Sendable {
+    let environment: HeadlessEnvironment
+
+    // MARK: Reading
+
+    func status(fresh: Bool) async -> HeadlessReport {
+        let now = environment.now()
+        var pending = TidyStatusFile.load(from: environment.support)
+        var notes: [String] = []
+        if fresh {
+            let context = await environment.context()
+            let survey = await environment.survey(context, active(context.policy))
+            pending = record(survey, policy: context.policy, acted: [])
+            if !survey.liveness.complete { notes.append(Self.censusNote) }
+        }
+        let policy = TidyPolicy.load(from: environment.policyFile)
+        let last = await environment.runs().max { $0.started < $1.started }
+        let today = await environment.reclaimed(Calendar.current.startOfDay(for: now))
+        let free = environment.free()
+        let schedule = environment.schedule()
+        let object: [String: Any] = [
+            "free": free.map { $0 as Any } ?? NSNull(),
+            "reclaimedToday": today,
+            "automatic": policy.automatic,
+            "schedule": schedule,
+            "lastRun": last.map(Self.describe) ?? NSNull(),
+            "pending": pending.map { pending -> Any in
+                [
+                    "updated": Self.stamp(pending.updated), "automatic": pending.automatic,
+                    "review": pending.review, "findings": pending.findings, "census": pending.census,
+                ]
+            } ?? NSNull(),
+        ]
+        var lines = [
+            "Free\t\(free.map(Self.size) ?? "unknown")",
+            "Reclaimed today\t\(Self.size(today))",
+            "Automatic tidying\t\(policy.automatic ? "on" : "off") · schedule \(schedule)",
+        ]
+        if let last {
+            lines.append(
+                "Last run\t\(Self.stamp(last.started)) · \(last.trigger.rawValue) · \(last.entries.count) items · "
+                    + "\(Self.size(last.bytes))"
+                    + (last.skipped.isEmpty ? "" : " · \(last.skipped.count) skipped"))
+        } else {
+            lines.append("Last run\tnone")
+        }
+        if let pending {
+            lines.append(
+                "Pending\t\(Self.size(pending.automatic)) automatic · \(Self.size(pending.review)) to review · "
+                    + "as of \(Self.stamp(pending.updated))")
+        } else {
+            lines.append("Pending\tunknown, run mutx --status --fresh")
+        }
+        return HeadlessReport(
+            code: HeadlessReport.done, object: object, text: (lines + notes).joined(separator: "\n"))
+    }
+
+    func rules() -> HeadlessReport {
+        let policy = TidyPolicy.load(from: environment.policyFile)
+        let rows = environment.rules().map { rule -> [String: Any] in
+            [
+                "id": rule.id, "title": rule.title, "summary": rule.summary, "group": rule.group.rawValue,
+                "safety": rule.safety.rawValue, "mode": policy.mode(for: rule).rawValue,
+                "hours": policy.hours[rule.id] ?? rule.defaultHours,
+            ]
+        }
+        let text = environment.rules().map { rule in
+            [
+                rule.id, rule.title, rule.safety.rawValue, policy.mode(for: rule).rawValue,
+                "\(policy.hours[rule.id] ?? rule.defaultHours) h",
+            ].joined(separator: "\t")
+        }
+        return HeadlessReport(
+            code: rows.isEmpty ? HeadlessReport.nothing : HeadlessReport.done, object: rows,
+            text: text.isEmpty ? "No rules." : text.joined(separator: "\n"))
+    }
+
+    func explain(_ argument: String) async -> HeadlessReport {
+        guard let path = Self.physical(argument) else { return .failure("Give an absolute or relative path.") }
+        let url = URL(filePath: path)
+        let context = await environment.context()
+        let rules = environment.rules().filter { rule in
+            rule.territory(in: context).contains { Self.within(path, StorageLocation.physical($0).path) }
+        }
+        let survey = await environment.survey(context, rules)
+        let findings = survey.findings.filter { finding in
+            finding.path.map { Self.within($0, path) || Self.within(path, $0) } ?? false
+        }
+        let holder = context.liveness.holder(of: url)
+        let blocker = context.blocker(for: url)
+        let object: [String: Any] = [
+            "path": path,
+            "protected": context.policy.protects(url),
+            "blocker": blocker ?? NSNull(),
+            "holder": holder.map { ["pid": $0.pid, "name": $0.name, "path": $0.path] as Any } ?? NSNull(),
+            "rules": rules.map(\.id),
+            "findings": findings.map(Self.describe),
+        ]
+        var lines = [path]
+        lines.append(rules.isEmpty ? "No rule covers it." : "Rules: " + rules.map(\.id).joined(separator: ", "))
+        lines.append(blocker.map { "Untouchable: \($0)" } ?? "Nothing protects or holds it.")
+        lines += findings.map { "\($0.rule)\t\(Self.size($0.bytes))\t\($0.path ?? "")\t\($0.detail)" }
+        if findings.isEmpty { lines.append("No finding.") }
+        return HeadlessReport(code: HeadlessReport.done, object: object, text: lines.joined(separator: "\n"))
+    }
+
+    func worktrees() async -> HeadlessReport {
+        let context = await environment.context()
+        let rules = active(context.policy).filter { $0.group == .worktrees }
+        let survey = await environment.survey(context, rules)
+        return listing(survey, policy: context.policy, empty: "No worktree findings.")
+    }
+
+    // MARK: Planning and acting
+
+    func plan(rules ids: [String], scope: String?, creator: SavedPlan.Creator) async -> HeadlessReport {
+        let all = environment.rules()
+        if let unknown = ids.first(where: { id in !all.contains { $0.id == id } }) {
+            return .failure("There’s no rule \(unknown). See mutx --rules.")
+        }
+        var bound: String?
+        if let scope {
+            guard let path = Self.physical(scope) else { return .failure("The scope must be a path.") }
+            bound = path
+        }
+        let context = await environment.context()
+        let rules = active(context.policy).filter { ids.isEmpty || ids.contains($0.id) }
+        let survey = await environment.survey(context, rules)
+        if ids.isEmpty && bound == nil { _ = record(survey, policy: context.policy, acted: []) }
+        let findings = survey.findings.filter { Self.inside($0, bound) }
+        guard !findings.isEmpty else {
+            var report = listing(survey, policy: context.policy, empty: "Nothing to tidy.", only: findings)
+            report.code = HeadlessReport.nothing
+            return report
+        }
+        let plan = TidyPlan(findings: findings, created: environment.now())
+        do {
+            try PlanStore.save(plan, creator: creator, in: environment.support, now: environment.now())
+        } catch {
+            return .failure("Couldn’t save the plan. \(error.localizedDescription)")
+        }
+        var report = listing(survey, policy: context.policy, empty: "", only: plan.findings)
+        report.object = [
+            "plan": plan.id, "created": Self.stamp(plan.created),
+            "expires": Self.stamp(plan.created.addingTimeInterval(PlanStore.lifetime)),
+            "creator": creator.rawValue, "bytes": plan.findings.reduce(Int64(0)) { $0 &+ $1.bytes },
+            "census": survey.liveness.complete, "rules": report.object,
+            "problems": survey.outcomes.compactMap { outcome in
+                outcome.problem.map { ["rule": outcome.rule, "problem": $0] }
+            },
+        ]
+        report.text =
+            "Plan \(plan.id) · \(plan.findings.count) items · \(Self.size(plan.findings.reduce(0) { $0 &+ $1.bytes }))"
+            + "\n" + report.text + "\nApply within an hour with: mutx --apply \(plan.id)"
+        return report
+    }
+
+    /// Applies a saved plan. `agent` is set for MCP: an agent may only apply a plan a person created.
+    func apply(_ id: String, agent: Bool) async -> HeadlessReport {
+        let saved: SavedPlan
+        do {
+            saved = try PlanStore.load(id, from: environment.support, now: environment.now())
+        } catch {
+            return .failure(error.localizedDescription, code: HeadlessReport.refused)
+        }
+        if agent && !saved.creator.isPerson {
+            return .failure(
+                "Plan \(id) was made by an agent. A person must review it and run mutx --apply \(id).",
+                code: HeadlessReport.refused)
+        }
+        guard !saved.plan.findings.isEmpty else {
+            return .failure("Plan \(id) is empty.", code: HeadlessReport.nothing)
+        }
+        let context = await environment.context()
+        let run = await environment.apply(saved.plan, agent ? saved.creator.trigger : .cli, context)
+        return outcome(run)
+    }
+
+    /// Acts on automatic findings only. With a scope, only on findings at or under it (session-end hooks).
+    func tidy(trigger: TidyTrigger, scope: String?) async -> HeadlessReport {
+        // Unattended runs must cost nothing while the master switch is off.
+        let policy = TidyPolicy.load(from: environment.policyFile)
+        guard policy.automatic else {
+            return HeadlessReport(
+                code: HeadlessReport.nothing, object: ["run": NSNull(), "automatic": false],
+                text: "Automatic tidying is off. Turn it on in MUTX → Tidy.")
+        }
+        var bound: String?
+        if let scope {
+            guard let path = Self.physical(scope) else { return .failure("The scope must be a path.") }
+            bound = path
+        }
+        let context = await environment.context()
+        let survey: TidySurvey
+        let run: TidyRun
+        if let bound {
+            survey = await environment.survey(context, active(context.policy))
+            let automatic = survey.findings.filter { finding in
+                Self.inside(finding, bound)
+                    && environment.rules().first { $0.id == finding.rule }.map {
+                        context.policy.mode(for: $0) == .automatic
+                    } == true
+            }
+            guard !automatic.isEmpty else {
+                return HeadlessReport(
+                    code: HeadlessReport.nothing, object: ["run": NSNull(), "automatic": true],
+                    text: "Nothing to tidy under \(bound).")
+            }
+            run = await environment.apply(TidyPlan(findings: automatic, created: context.now), trigger, context)
+        } else {
+            (survey, run) = await environment.tidy(trigger, context)
+            _ = record(survey, policy: context.policy, acted: Set(run.entries.map(\.original)))
+        }
+        return outcome(run)
+    }
+
+    func undo(_ id: String) async -> HeadlessReport {
+        guard let run = await environment.runs().first(where: { $0.id == id }) else {
+            return .failure("There’s no run \(id).")
+        }
+        let entries = run.entries.filter { $0.state == .trashed }
+        guard !entries.isEmpty else {
+            return .failure("Run \(id) has nothing left in Trash to put back.", code: HeadlessReport.nothing)
+        }
+        var restored: [String] = []
+        var failed: [[String: String]] = []
+        for entry in entries {
+            do {
+                try await environment.restore(entry)
+                restored.append(entry.original)
+            } catch {
+                failed.append(["path": entry.original, "reason": error.localizedDescription])
+            }
+        }
+        let lines =
+            restored.map { "Restored\t\($0)" }
+            + failed.map { "Not restored\t\($0["path"] ?? "")\t\($0["reason"] ?? "")" }
+        return HeadlessReport(
+            code: failed.isEmpty ? HeadlessReport.done : HeadlessReport.refused,
+            object: ["run": id, "restored": restored, "failed": failed], text: lines.joined(separator: "\n"))
+    }
+
+    /// Adds a path to the policy's protected list. Both the given and the physical path are kept,
+    /// so `/tmp/x` also protects `/private/tmp/x`.
+    func protect(_ argument: String) -> HeadlessReport {
+        guard let physical = Self.physical(argument), let given = Self.absolute(argument) else {
+            return .failure("Give an absolute or relative path.")
+        }
+        var policy = TidyPolicy.load(from: environment.policyFile)
+        let added = [given, physical].reduce(into: [String]()) { list, path in
+            if !policy.protected.contains(path) && !list.contains(path) { list.append(path) }
+        }
+        guard !added.isEmpty else {
+            return HeadlessReport(
+                code: HeadlessReport.nothing, object: ["protected": [String](), "path": physical],
+                text: "\(physical) is already protected.")
+        }
+        policy.protected += added
+        do {
+            try policy.save(to: environment.policyFile)
+        } catch {
+            return .failure("Couldn’t save the policy. \(error.localizedDescription)")
+        }
+        return HeadlessReport(
+            code: HeadlessReport.done, object: ["protected": added, "path": physical],
+            text: "MUTX will never touch \(physical) or anything inside it.")
+    }
+
+    // MARK: Helpers
+
+    static let censusNote = "MUTX couldn’t inspect every process, so it treats everything as in use."
+
+    private func active(_ policy: TidyPolicy) -> [any TidyRule] {
+        environment.rules().filter { policy.mode(for: $0) != .off }
+    }
+
+    /// Saves what an unfiltered survey left pending. Status is best effort; a failed write never fails a run.
+    private func record(_ survey: TidySurvey, policy: TidyPolicy, acted: Set<String>) -> TidyStatusFile {
+        var status = TidyStatusFile(
+            updated: survey.date, automatic: 0, review: 0, findings: 0, census: survey.liveness.complete)
+        let rules = environment.rules()
+        for finding in survey.findings where !acted.contains(finding.path ?? "") {
+            guard let rule = rules.first(where: { $0.id == finding.rule }) else { continue }
+            status.findings += 1
+            if policy.mode(for: rule) == .automatic {
+                status.automatic &+= finding.bytes
+            } else {
+                status.review &+= finding.bytes
+            }
+        }
+        try? status.save(in: environment.support)
+        return status
+    }
+
+    /// Findings grouped by rule, in rule order.
+    private func listing(
+        _ survey: TidySurvey, policy: TidyPolicy, empty: String, only: [TidyFinding]? = nil
+    ) -> HeadlessReport {
+        let findings = only ?? survey.findings
+        var groups: [[String: Any]] = []
+        var lines: [String] = []
+        for rule in environment.rules() {
+            let items = findings.filter { $0.rule == rule.id }
+            guard !items.isEmpty else { continue }
+            let bytes = items.reduce(Int64(0)) { $0 &+ $1.bytes }
+            groups.append([
+                "id": rule.id, "title": rule.title, "safety": rule.safety.rawValue,
+                "mode": policy.mode(for: rule).rawValue, "bytes": bytes, "findings": items.map(Self.describe),
+            ])
+            lines.append(
+                "\(rule.id)\t\(rule.title)\t\(rule.safety.rawValue)\t\(policy.mode(for: rule).rawValue)\t"
+                    + "\(items.count) items\t\(Self.size(bytes))")
+            lines += items.map {
+                "  \(Self.size($0.bytes))\t\($0.path ?? $0.action.arguments.joined(separator: " "))"
+            }
+        }
+        if lines.isEmpty && !empty.isEmpty { lines.append(empty) }
+        for outcome in survey.outcomes {
+            if let problem = outcome.problem { lines.append("\(outcome.rule): \(problem)") }
+        }
+        if !survey.liveness.complete { lines.append(Self.censusNote) }
+        return HeadlessReport(
+            code: groups.isEmpty ? HeadlessReport.nothing : HeadlessReport.done, object: groups,
+            text: lines.joined(separator: "\n"))
+    }
+
+    private func outcome(_ run: TidyRun) -> HeadlessReport {
+        let code: Int32 =
+            !run.skipped.isEmpty
+            ? HeadlessReport.refused : run.entries.isEmpty ? HeadlessReport.nothing : HeadlessReport.done
+        var lines = run.entries.map { "\($0.state.rawValue)\t\(Self.size($0.bytes))\t\($0.original)" }
+        lines += run.skipped.map {
+            "skipped\t\($0.finding.replacingOccurrences(of: "\u{1F}", with: " "))\t\($0.reason)"
+        }
+        lines.append(
+            "Run \(run.id) · \(run.entries.count) items · \(Self.size(run.bytes))"
+                + (run.entries.contains { $0.state == .trashed } ? " · undo with mutx --undo \(run.id)" : ""))
+        return HeadlessReport(code: code, object: Self.describe(run), text: lines.joined(separator: "\n"))
+    }
+
+    static func describe(_ finding: TidyFinding) -> [String: Any] {
+        [
+            "rule": finding.rule, "path": finding.path ?? NSNull(), "title": finding.title,
+            "detail": finding.detail,
+            "bytes": finding.bytes, "lastActivity": finding.lastActivity.map(stamp) ?? NSNull(),
+            "owner": finding.owner ?? NSNull(), "action": finding.action.kind.rawValue,
+            "arguments": finding.action.arguments,
+        ]
+    }
+
+    static func describe(_ run: TidyRun) -> [String: Any] {
+        [
+            "run": run.id, "trigger": run.trigger.rawValue, "started": stamp(run.started),
+            "finished": run.finished.map(stamp) ?? NSNull(), "bytes": run.bytes,
+            "entries": run.entries.map { entry -> [String: Any] in
+                [
+                    "rule": entry.rule, "path": entry.original, "bytes": entry.bytes,
+                    "state": entry.state.rawValue,
+                    "trashed": entry.trashed ?? NSNull(), "restore": entry.restore ?? NSNull(),
+                ]
+            },
+            "skipped": run.skipped.map { ["finding": $0.finding, "reason": $0.reason] },
+        ]
+    }
+
+    static func stamp(_ date: Date) -> String { date.formatted(.iso8601) }
+
+    static func size(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+
+    /// True when `path` is `bound` or inside it, by whole path components.
+    static func within(_ path: String, _ bound: String) -> Bool {
+        bound == "/" || path == bound || path.hasPrefix(bound + "/")
+    }
+
+    static func inside(_ finding: TidyFinding, _ bound: String?) -> Bool {
+        guard let bound else { return true }
+        return finding.path.map { within($0, bound) } ?? false
+    }
+
+    /// The argument as a standardized absolute path, relative paths taken from the working directory.
+    static func absolute(_ argument: String) -> String? {
+        let expanded = (argument as NSString).expandingTildeInPath
+        guard !expanded.isEmpty, !expanded.utf8.contains(0) else { return nil }
+        let base =
+            expanded.hasPrefix("/") ? expanded : FileManager.default.currentDirectoryPath + "/" + expanded
+        return URL(filePath: base).standardized.path
+    }
+
+    /// The physical path findings use: symlinks such as `/tmp` resolved when the path exists.
+    static func physical(_ argument: String) -> String? {
+        guard let path = absolute(argument) else { return nil }
+        guard let resolved = realpath(path, nil) else {
+            return StorageLocation.physical(URL(filePath: path)).path
+        }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
+}

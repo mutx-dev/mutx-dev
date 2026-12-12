@@ -1,0 +1,245 @@
+import Foundation
+import MUTXCore
+
+/// A command-line request. Parsed without side effects so tests can cover every form.
+enum HeadlessCommand: Equatable {
+    case help
+    case version
+    case status(json: Bool, fresh: Bool)
+    case plan(json: Bool, rules: [String], scope: String?)
+    case apply(String, json: Bool)
+    case tidy(TidyTrigger, scope: String?, json: Bool)
+    case undo(String, json: Bool)
+    case protect(String, json: Bool)
+    case explain(String, json: Bool)
+    case rules(json: Bool)
+    case worktrees(json: Bool)
+    case hookSnippet(HookHarness)
+    case mcp
+}
+
+enum HookHarness: String, Equatable, CaseIterable {
+    case claude, codex
+}
+
+/// The app binary's command-line and MCP modes. They never touch AppKit, so the LaunchAgent stays invisible.
+enum Headless {
+    static var version: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development"
+    }
+
+    /// Call before any AppKit or SwiftUI setup. Returns only when the arguments ask for the app.
+    static func launchIfRequested(_ arguments: [String] = CommandLine.arguments) {
+        let arguments = Array(arguments.dropFirst())
+        guard arguments.contains(where: { $0.hasPrefix("--") || $0 == "-h" }) else { return }
+        reexecuteThroughSymlink()
+        Task.detached { exit(await run(arguments) ?? 0) }
+        dispatchMain()
+    }
+
+    /// Run as `mutx`, a symlink, the process can't find its bundle: no version, defaults or LaunchAgent.
+    /// Starting again from the real path fixes all three.
+    private static func reexecuteThroughSymlink() {
+        var size: UInt32 = 0
+        _ = _NSGetExecutablePath(nil, &size)
+        var buffer = [CChar](repeating: 0, count: Int(size))
+        guard _NSGetExecutablePath(&buffer, &size) == 0, let real = realpath(buffer, nil) else { return }
+        defer { free(real) }
+        guard strcmp(real, buffer) != 0, String(cString: real).hasSuffix(".app/Contents/MacOS/MUTX") else {
+            return
+        }
+        execv(real, CommandLine.unsafeArgv)
+    }
+
+    /// Runs a headless request and returns its exit code, or nil when the arguments ask for the app.
+    static func run(_ arguments: [String], environment: HeadlessEnvironment = .live) async -> Int32? {
+        let command: HeadlessCommand
+        do {
+            guard let parsed = try parse(arguments) else { return nil }
+            command = parsed
+        } catch {
+            FileHandle.standardError.write(Data("\(error.localizedDescription)\nSee mutx --help.\n".utf8))
+            return HeadlessReport.error
+        }
+        let tidier = Tidier(environment: environment)
+        let report: HeadlessReport
+        let json: Bool
+        switch command {
+        case .help:
+            print(help)
+            return HeadlessReport.done
+        case .version:
+            print(version)
+            return HeadlessReport.done
+        case .mcp:
+            await MCPServer.serve(environment: environment)
+            return HeadlessReport.done
+        case .hookSnippet(let harness):
+            let executable =
+                Bundle.main.executableURL?.resolvingSymlinksInPath().path
+                ?? "/Applications/MUTX.app/Contents/MacOS/MUTX"
+            let snippet = hookSnippet(harness, executable: executable)
+            print(snippet.json)
+            FileHandle.standardError.write(Data((snippet.note + "\n").utf8))
+            return HeadlessReport.done
+        case .status(let asJSON, let fresh):
+            (report, json) = (await tidier.status(fresh: fresh), asJSON)
+        case .plan(let asJSON, let rules, let scope):
+            (report, json) = (await tidier.plan(rules: rules, scope: scope, creator: .cli), asJSON)
+        case .apply(let id, let asJSON):
+            (report, json) = (await tidier.apply(id, agent: false), asJSON)
+        case .tidy(let trigger, let scope, let asJSON):
+            (report, json) = (await tidier.tidy(trigger: trigger, scope: scope), asJSON)
+        case .undo(let id, let asJSON):
+            (report, json) = (await tidier.undo(id), asJSON)
+        case .protect(let path, let asJSON):
+            (report, json) = (tidier.protect(path), asJSON)
+        case .explain(let path, let asJSON):
+            (report, json) = (await tidier.explain(path), asJSON)
+        case .rules(let asJSON):
+            (report, json) = (tidier.rules(), asJSON)
+        case .worktrees(let asJSON):
+            (report, json) = (await tidier.worktrees(), asJSON)
+        }
+        if json {
+            print(report.json)
+        } else if report.code == HeadlessReport.error {
+            FileHandle.standardError.write(Data((report.text + "\n").utf8))
+        } else {
+            print(report.text)
+        }
+        return report.code
+    }
+
+    /// Nil when no argument starts with `--`, so Finder and Xcode launches (`-psn_…`, `-NS…`) reach the app.
+    static func parse(_ arguments: [String]) throws -> HeadlessCommand? {
+        guard let first = arguments.first(where: { $0.hasPrefix("--") || $0 == "-h" }) else { return nil }
+        guard arguments.first == first else { throw Failure("Put the command first: \(first).") }
+        var rest = Array(arguments.dropFirst())
+        var json = false
+        var fresh = false
+        var rules: [String] = []
+        var scope: String?
+        var trigger: TidyTrigger?
+        var allowed: Set<String> = []
+        func value(_ flag: String) throws -> String {
+            guard !rest.isEmpty, !rest[0].hasPrefix("--") else { throw Failure("\(flag) needs a value.") }
+            return rest.removeFirst()
+        }
+        func subject() throws -> String { try value(first) }
+        let command: HeadlessCommand
+        switch first {
+        case "--help", "-h": command = .help
+        case "--version": command = .version
+        case "--mcp": command = .mcp
+        case "--status":
+            allowed = ["--json", "--fresh"]
+            command = .status(json: false, fresh: false)
+        case "--plan":
+            allowed = ["--json", "--rule", "--scope"]
+            command = .plan(json: false, rules: [], scope: nil)
+        case "--apply":
+            allowed = ["--json"]
+            command = .apply(try subject(), json: false)
+        case "--tidy":
+            allowed = ["--json", "--scope", "--trigger"]
+            command = .tidy(.cli, scope: nil, json: false)
+        case "--undo":
+            allowed = ["--json"]
+            command = .undo(try subject(), json: false)
+        case "--protect":
+            allowed = ["--json"]
+            command = .protect(try subject(), json: false)
+        case "--explain":
+            allowed = ["--json"]
+            command = .explain(try subject(), json: false)
+        case "--rules":
+            allowed = ["--json"]
+            command = .rules(json: false)
+        case "--worktrees":
+            allowed = ["--json"]
+            command = .worktrees(json: false)
+        case "--hook-snippet":
+            let name = try subject()
+            guard let harness = HookHarness(rawValue: name) else {
+                throw Failure("Use --hook-snippet claude|codex.")
+            }
+            command = .hookSnippet(harness)
+        default: throw Failure("Unknown option \(first).")
+        }
+        while !rest.isEmpty {
+            let flag = rest.removeFirst()
+            guard allowed.contains(flag) else {
+                throw Failure(flag.hasPrefix("--") ? "\(first) doesn’t take \(flag)." : "Unexpected \(flag).")
+            }
+            switch flag {
+            case "--json": json = true
+            case "--fresh": fresh = true
+            case "--rule": rules.append(try value(flag))
+            case "--scope":
+                guard scope == nil else { throw Failure("Give one --scope.") }
+                scope = try value(flag)
+            default:
+                guard trigger == nil else { throw Failure("Give one --trigger.") }
+                let name = try value(flag)
+                // Agents and the app have their own entry points; the command line can only claim these.
+                guard let parsed = TidyTrigger(rawValue: name), [.scheduled, .hook, .cli].contains(parsed)
+                else {
+                    throw Failure("Use --trigger scheduled, hook or cli.")
+                }
+                trigger = parsed
+            }
+        }
+        switch command {
+        case .status: return .status(json: json, fresh: fresh)
+        case .plan: return .plan(json: json, rules: rules, scope: scope)
+        case .apply(let id, _): return .apply(id, json: json)
+        case .tidy: return .tidy(trigger ?? .cli, scope: scope, json: json)
+        case .undo(let id, _): return .undo(id, json: json)
+        case .protect(let path, _): return .protect(path, json: json)
+        case .explain(let path, _): return .explain(path, json: json)
+        case .rules: return .rules(json: json)
+        case .worktrees: return .worktrees(json: json)
+        default: return command
+        }
+    }
+
+    /// Session-end hooks have a budget of seconds, so the tidy runs detached and the hook returns at once.
+    static func hookSnippet(_ harness: HookHarness, executable: String) -> (json: String, note: String) {
+        let quoted = "'" + executable.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let directory = harness == .claude ? "\"$CLAUDE_PROJECT_DIR\"" : "\"$PWD\""
+        let command =
+            "/usr/bin/nohup \(quoted) --tidy --trigger hook --scope \(directory) >/dev/null 2>&1 &"
+        let object = ["hooks": ["SessionEnd": [["hooks": [["type": "command", "command": command]]]]]]
+        let data =
+            (try? JSONSerialization.data(
+                withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]))
+            ?? Data()
+        let note =
+            harness == .claude
+            ? "Merge into ~/.claude/settings.json. It tidies automatic findings under the project when a session ends."
+            : "Merge into ~/.codex/hooks.json, then review and trust it with /hooks in Codex. "
+                + "It tidies automatic findings under the session's directory when a session ends."
+        return (String(decoding: data, as: UTF8.self), note)
+    }
+
+    static var help: String {
+        """
+        MUTX \(version) — deterministic cleanup for Macs that run coding agents
+          mutx --status [--fresh] [--json]   free space, last run and what is pending; --fresh surveys now
+          mutx --plan [--rule id]… [--scope path] [--json]
+                                             survey and save a plan of findings grouped by rule
+          mutx --apply <plan-id> [--json]    apply a saved plan made within the last hour, review items included
+          mutx --tidy [--trigger scheduled|hook|cli] [--scope path] [--json]
+                                             act on automatic findings now, if automatic tidying is on
+          mutx --undo <run-id> [--json]      put a run's trashed items back
+          mutx --protect <path>              never touch this path or anything inside it
+          mutx --explain <path> [--json]     which rules cover it, what protects or holds it, and its finding
+          mutx --rules [--json]              every rule with its safety class, mode and idle hours
+          mutx --worktrees [--json]          worktree findings
+          mutx --hook-snippet claude|codex   print a session-end hook that tidies after each agent session
+          mutx --mcp                         Model Context Protocol server on stdio, for coding agents
+        Exit codes: 0 done, 2 refused or partial, 3 nothing to do, 1 error.
+        """
+    }
+}
