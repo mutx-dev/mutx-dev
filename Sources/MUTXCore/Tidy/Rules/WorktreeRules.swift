@@ -59,7 +59,10 @@ func worktreeHolds(
     } else if let blocker = context.blocker(for: record.path) {
         holds.append(.init(.protected, blocker == "It’s protected." ? "Protected" : String(blocker.dropLast())))
     }
-    holds += record.holds
+    // Removal keeps a branch's commits in the repository, and the executor pins a detached HEAD under refs/mutx/
+    // first, so neither loses anything while the repository is durable. In a temporary folder the volatile hold
+    // below keeps them.
+    holds += record.holds.filter { $0.kind != .unpushed && $0.kind != .detached }
     if let place = volatileLocation(record.path, context, shared: shared) {
         if record.dirty {
             holds.append(.init(.volatile, "In \(place): uncommitted work is lost when macOS clears it"))
@@ -165,11 +168,11 @@ struct AgentWorktreeRule: TidyRule {
     var summary: String {
         kind == .landed
             ? "Clean agent worktrees whose changes are already in the default branch, including squash merges."
-            : "Clean agent worktrees whose commits are all on a remote but never landed, idle for two weeks."
+            : "Clean agent worktrees that never landed, idle for a week. Their commits stay on their branch in the repository."
     }
     let group = TidyGroup.worktrees
     let safety = TidySafety.recoverable
-    var defaultHours: Int { kind == .landed ? 72 : 336 }
+    var defaultHours: Int { kind == .landed ? 24 : 168 }
 
     func territory(in context: TidyContext) -> [URL] { MUTXCore.territory(context) }
 
@@ -216,17 +219,25 @@ struct AgentWorktreeRule: TidyRule {
             }
         case .abandoned:
             if record.landed { return "It already landed." }
-            if record.unpushed > 0 { return "\(record.unpushed) commits aren’t on any remote." }
         }
         return nil
     }
 
     private func evidence(_ record: WorktreeRecord, _ context: TidyContext) -> String {
         let quiet = idle(context.now.timeIntervalSince(record.lastActivity ?? context.now))
+        let kept =
+            record.unpushed == 0
+            ? "every commit is on a remote"
+            : record.branch.map {
+                let branch = $0.hasPrefix("refs/heads/") ? String($0.dropFirst(11)) : $0
+                return record.unpushed == 1
+                    ? "1 unpushed commit stays on \(branch)"
+                    : "\(record.unpushed) unpushed commits stay on \(branch)"
+            }
+                ?? "MUTX pins its commits under refs/mutx/"
         let state =
             kind == .landed
-            ? "landed in \(checked(record, context))"
-            : "every commit is on a remote, not in \(checked(record, context))"
+            ? "landed in \(checked(record, context))" : "\(kept), not in \(checked(record, context))"
         let gone = record.upstreamGone ? ", upstream branch gone" : ""
         var parts = ["Clean, \(state)\(gone), idle \(quiet), \(record.harness.origin)"]
         if case .settled(let title, let since, let archived)? = record.t3 {
@@ -300,7 +311,7 @@ struct WorktreeReportRule: TidyRule {
     let id = "worktree-report"
     let title = "Kept agent worktrees"
     let summary =
-        "Agent worktrees with uncommitted or precious files, unpushed commits, a paused Git operation, an active T3 thread, a lock or a process using them. Listed for their size only."
+        "Agent worktrees with uncommitted or precious files, unpushed commits in a temporary repository, a paused Git operation, an active T3 thread, a lock or a process using them. Listed for their size only."
     let group = TidyGroup.worktrees
     let safety = TidySafety.irreplaceable
     let defaultHours = 0

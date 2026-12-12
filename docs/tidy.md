@@ -44,7 +44,7 @@ A finding qualifies only if all of these hold:
    - not a Git-tracked path
 3. **Not live.** No process of the user has its working directory or an open file at or under the path, and no Bollard workload runs there. If the census is incomplete, everything counts as live.
 4. **Idle.** The newest modification inside the item is older than the rule's idle time.
-5. **Rule evidence.** The rule's own test passes. For example, a pytest base temp that isn't the newest three, a worktree that is clean, pushed and landed, or a Playwright revision no install references.
+5. **Rule evidence.** The rule's own test passes. For example, a pytest base temp that isn't the newest three, a clean agent worktree whose changes landed, or a Playwright revision no install references.
 
 **Acting** re-runs the rule's `revalidate` and the liveness check immediately before each item. It compares the identity fingerprint (device, inode, mtime and ctime in nanoseconds) and refuses on any change.
 
@@ -54,6 +54,17 @@ A finding qualifies only if all of these hold:
 - `removeWorktree`: for a clean linked worktree. At plan time MUTX records its commit, branch and a hash of `git status`. Just before acting, under a per-repository lock, it recomputes them, and it refuses if anything changed or Git is mid-operation. It then moves the folder to Trash, then Git's record of the worktree, but only if a dry-run prune lists exactly that entry. It never runs a real prune, `git clean` or `--force`. Undo puts the record back, then the folder, then runs `git worktree repair`.
 - `pruneWorktrees`: removes admin data only.
 - `command`: a short allowlist of vendor commands, such as `xcrun simctl delete <udid>`.
+
+**Agent worktrees.** Removal loses only what exists nowhere else, so MUTX keeps a worktree only for that:
+
+- uncommitted or untracked files, hidden edits, a paused Git operation, nested repositories, unpushed submodules
+- ignored files it can't rebuild, such as `.env` or notes. Dependency and build output, and ignored entries that hold nothing but symbolic links (agents link `.context` and `node_modules` to the main checkout), lose nothing.
+- a lock, a process using it, an active T3 thread or a protection
+- unpushed commits only when the repository itself is in a temporary folder. Otherwise the commits stay on their branch, and the executor pins a detached HEAD under `refs/mutx/` before removal.
+
+Landed worktrees qualify after 24 idle hours and the rest after a week. Both rules are `recoverable`, so they run automatically only once the person turns them on.
+
+**New rules:** a rule an update adds that is `regenerable` joins automatic tidying when the master switch is on, and the app names it. Any other new rule suggests until the person chooses.
 
 **Grace:** items trashed by automatic runs stay in Trash for `policy.graceHours` (72 by default). After that, MUTX permanently removes only the items it moved itself, matched by identity. Items a person trashed after review stay until the person empties Trash.
 

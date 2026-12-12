@@ -63,6 +63,15 @@ struct TidyOverview {
         }
     }
 
+    /// Splits rules an update added. With automatic tidying on, regenerable ones (tool scratch and caches) join it: the
+    /// person already chose to have that class cleaned without asking. The rest suggest until the person chooses.
+    static func admit(_ new: [any TidyRule], policy: TidyPolicy) -> (
+        joining: [any TidyRule], held: [any TidyRule]
+    ) {
+        guard policy.automatic else { return ([], new) }
+        return (new.filter { $0.safety == .regenerable }, new.filter { $0.safety != .regenerable })
+    }
+
     /// What unattended runs finished after `date` reclaimed, for one notification. Nil when nothing new.
     static func announcement(_ runs: [TidyRun], after date: Date)
         -> (bytes: Int64, items: Int, latest: Date, runs: [String])?
@@ -410,22 +419,32 @@ final class TidyModel {
         }
     }
 
+    /// Rules an update adds join automatic tidying or suggest, as `TidyOverview.admit` decides, and the person is told.
     private func holdNewRules() {
         guard defaults.bool(forKey: "tidy.onboarded"), policyProblem == nil else { return }
         let new = TidyOverview.unannounced(TidyEngine.rules, policy: policy)
         guard !new.isEmpty else { return }
+        let (joining, held) = TidyOverview.admit(new, policy: policy)
         // The survey that called this already reflects the new modes, so there is nothing to re-check.
         do {
             policy = try TidyPolicy.update(at: policyFile) { policy in
-                for rule in new { policy.modes[rule.id] = .review }
+                for rule in held { policy.modes[rule.id] = .review }
                 policy.consented = Array(Set(policy.consented).union(new.map(\.id))).sorted()
             }
         } catch {
             notice = "Couldn’t save tidy settings. \(error.localizedDescription)"
             return
         }
-        let names = new.map(\.title).formatted(.list(type: .and))
-        notice = "New: \(names). \(new.count == 1 ? "It suggests" : "They suggest") until you set Automatic."
+        var parts = [String]()
+        if !joining.isEmpty {
+            parts.append("Now tidying automatically: \(joining.map(\.title).formatted(.list(type: .and))).")
+        }
+        if !held.isEmpty {
+            let names = held.map(\.title).formatted(.list(type: .and))
+            parts.append(
+                "New: \(names). \(held.count == 1 ? "It suggests" : "They suggest") until you set Automatic.")
+        }
+        notice = parts.joined(separator: " ")
     }
 
     func setMode(_ mode: TidyMode, for rule: any TidyRule) {

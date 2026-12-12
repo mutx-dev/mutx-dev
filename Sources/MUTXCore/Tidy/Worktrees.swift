@@ -956,7 +956,8 @@ package enum WorktreeCensus {
 
 /// Splits the ignored files `git worktree remove` would delete into rebuildable output and precious files, from a
 /// fixed table. Rebuildable means a package manager, compiler, test runner or generator recreates it from tracked
-/// files. Precious is everything else: `.env*`, `*.local`, `.context` (agent research), keys (`*.pem`, `*.key`,
+/// files, or that it holds nothing but symbolic links, so removal deletes only the links (agents link a worktree's
+/// `.context` or `node_modules` to the main checkout's). Precious is everything else: `.env*`, `*.local`, `.context` (agent research), keys (`*.pem`, `*.key`,
 /// `id_*`), databases (`*.sqlite`, `*.db`), notes and any name MUTX doesn't know.
 package enum IgnoredFiles {
     /// Folders whose whole content is dependency, build or cache output. Matched as any path component, lowercase.
@@ -984,9 +985,10 @@ package enum IgnoredFiles {
         var precious = [String]()
         var rebuildable = [String]()
         for entry in entries {
-            if isRebuildable(entry, in: root)
-                && !(entry.hasSuffix("/")
-                    && holdsCheckout(root.appending(path: entry), deadline: deadline) != false)
+            if onlyLinks(root.appending(path: entry), deadline: deadline) == true
+                || isRebuildable(entry, in: root)
+                    && !(entry.hasSuffix("/")
+                        && holdsCheckout(root.appending(path: entry), deadline: deadline) != false)
             {
                 rebuildable.append(entry)
             } else {
@@ -1032,6 +1034,38 @@ package enum IgnoredFiles {
         let name = name.lowercased()
         return rebuildableDirectories.contains(name)
             || rebuildableDirectorySuffixes.contains(where: name.hasSuffix)
+    }
+
+    /// True when `url` is a symbolic link, or a folder whose every entry below is a link or a folder. Nil when the
+    /// walk couldn't finish by `deadline`. Never follows links, so their targets are never at stake.
+    static func onlyLinks(_ url: URL, deadline: Date) -> Bool? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        switch st.st_mode & S_IFMT {
+        case S_IFLNK: return true
+        case S_IFDIR: break
+        default: return false
+        }
+        let paths = [strdup(url.path), nil]
+        defer { free(paths[0]) }
+        guard
+            let stream = fts_open(
+                paths.map { UnsafeMutablePointer($0) }, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR, nil)
+        else {
+            return nil
+        }
+        defer { fts_close(stream) }
+        var count = 0
+        while let entry = fts_read(stream) {
+            count += 1
+            if count & 1023 == 0, Date() > deadline { return nil }
+            switch Int32(entry.pointee.fts_info) {
+            case FTS_D, FTS_DP, FTS_SL, FTS_SLNONE: continue
+            case FTS_DNR, FTS_ERR, FTS_NS, FTS_DC: return nil
+            default: return false
+            }
+        }
+        return true
     }
 
     /// True when a `.git` entry exists anywhere below `url`, nil when the walk couldn't finish.

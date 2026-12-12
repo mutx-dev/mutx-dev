@@ -122,7 +122,7 @@ struct WorktreeRulesTests {
         #expect(try await fixture.findings(fixture.abandoned, context).isEmpty)
         #expect(try await fixture.findings(fixture.report, context).isEmpty)
 
-        let recent = fixture.context(days: 1)
+        let recent = fixture.context(days: 0.5)
         #expect(try await fixture.findings(fixture.landed, recent).isEmpty)
     }
 
@@ -151,9 +151,13 @@ struct WorktreeRulesTests {
         // A further edit on the branch that the default branch lacks means it hasn't landed.
         try fixture.write("one\nTWO\nthree\nFOUR\nfive\nsix\nseven\n", to: "notes", in: tree)
         try await fixture.commit(tree, "More")
+        // Its commits stay on agent/squash, so once idle it is abandoned rather than kept.
         let later = fixture.context(days: 31)
         #expect(try await fixture.findings(fixture.landed, later).isEmpty)
-        #expect(try await fixture.findings(fixture.report, later).map(\.path) == [tree.path])
+        #expect(try await fixture.findings(fixture.report, later).isEmpty)
+        let abandoned = try await fixture.findings(fixture.abandoned, later)
+        #expect(abandoned.map(\.path) == [tree.path])
+        #expect(abandoned.first?.detail.contains("3 unpushed commits stay on agent/squash") == true)
     }
 
     @Test func uniqueDirtyAndLockedWorktreesAreKeptAndReported() async throws {
@@ -175,26 +179,28 @@ struct WorktreeRulesTests {
         #expect(records.first { $0.path == locked }?.lockReason == "agent running")
 
         #expect(try await fixture.findings(fixture.landed, context).isEmpty)
-        #expect(try await fixture.findings(fixture.abandoned, context).isEmpty)
+        // Unpushed commits on a branch stay in the repository, so they don't keep the checkout.
+        let abandoned = try await fixture.findings(fixture.abandoned, context)
+        #expect(abandoned.map(\.path) == [unique.path])
+        #expect(abandoned.first?.detail.contains("1 unpushed commit stays on cursor/one") == true)
         let report = try await fixture.findings(fixture.report, context)
-        #expect(Set(report.compactMap(\.path)) == [unique.path, dirty.path, locked.path])
+        #expect(Set(report.compactMap(\.path)) == [dirty.path, locked.path])
         #expect(report.allSatisfy { $0.action.kind == .report })
         #expect(report.first { $0.path == locked.path }?.detail.contains("Locked (agent running)") == true)
         #expect(report.first { $0.path == locked.path }?.action.arguments == ["locked"])
         #expect(report.first { $0.path == dirty.path }?.detail.hasPrefix("Kept: 1 uncommitted file.") == true)
-        #expect(report.first { $0.path == unique.path }?.action.arguments == ["unpushed"])
         await #expect(throws: Failure.self) { try await fixture.report.revalidate(report[0], in: context) }
     }
 
-    @Test func pushedButUnmergedWorktreeIsAbandonedAfterTwoWeeks() async throws {
+    @Test func pushedButUnmergedWorktreeIsAbandonedAfterAWeek() async throws {
         let fixture = try await Fixture()
         let tree = try await fixture.worktree("home/.claude/worktrees/idea", branch: "claude/idea")
         try fixture.write("idea\n", to: "idea", in: tree)
         try await fixture.commit(tree, "Idea")
         try await fixture.git(tree).text("push", "-q", "-u", "origin", "claude/idea")
 
-        #expect(try await fixture.findings(fixture.abandoned, fixture.context(days: 10)).isEmpty)
-        let context = fixture.context(days: 15)
+        #expect(try await fixture.findings(fixture.abandoned, fixture.context(days: 5)).isEmpty)
+        let context = fixture.context(days: 8)
         let findings = try await fixture.findings(fixture.abandoned, context)
         #expect(findings.map(\.path) == [tree.path])
         #expect(findings.first?.owner == "Claude Code")
@@ -285,6 +291,33 @@ struct WorktreeRulesTests {
         #expect(
             IgnoredFiles.precious(["node_modules/", ".build/"], in: tree, deadline: .distantFuture)
                 == ["node_modules/"])
+    }
+
+    /// Agents link a worktree's `.context` to the main checkout's. Removal deletes only links, never their targets.
+    @Test func ignoredEntriesHoldingOnlyLinksLoseNothing() throws {
+        let tree = try TestScratch.folder()
+        defer { TestScratch.remove(tree) }
+        let target = tree.appending(path: "target", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data("notes\n".utf8).write(to: target.appending(path: "notes.md"))
+        let manager = FileManager.default
+        try manager.createSymbolicLink(at: tree.appending(path: ".context"), withDestinationURL: target)
+        try manager.createDirectory(
+            at: tree.appending(path: "shared/inner", directoryHint: .isDirectory),
+            withIntermediateDirectories: true)
+        try manager.createSymbolicLink(
+            at: tree.appending(path: "shared/inner/link"), withDestinationURL: target)
+        try manager.createSymbolicLink(
+            at: tree.appending(path: "shared/dangling"), withDestinationURL: tree.appending(path: "gone"))
+        try manager.createDirectory(at: tree.appending(path: "mixed"), withIntermediateDirectories: true)
+        try manager.createSymbolicLink(at: tree.appending(path: "mixed/link"), withDestinationURL: target)
+        try Data("draft\n".utf8).write(to: tree.appending(path: "mixed/draft.md"))
+
+        let (precious, rebuildable) = IgnoredFiles.classify(
+            [".context", "shared/", "mixed/"], in: tree, deadline: .distantFuture)
+        #expect(precious == ["mixed/"])
+        #expect(rebuildable == [".context", "shared/"])
+        #expect(IgnoredFiles.onlyLinks(tree.appending(path: "target"), deadline: .distantFuture) == false)
     }
 
     @Test func liveOrUncheckedWorktreesAreKept() async throws {
@@ -489,7 +522,7 @@ struct WorktreeRulesTests {
         #expect(try await fixture.findings(fixture.landed, fixture.context(days: 31)).isEmpty)
     }
 
-    @Test func detachedCommitsOnNoBranchKeepTheWorktree() async throws {
+    @Test func detachedCommitsOnNoBranchArePinnedNotKept() async throws {
         let fixture = try await Fixture()
         let tree = fixture.root.appending(path: "home/.t3/worktrees/app/loose", directoryHint: .isDirectory)
         try await fixture.repo.text("worktree", "add", "-q", "--detach", tree.path, "main")
@@ -500,8 +533,11 @@ struct WorktreeRulesTests {
         let record = try await fixture.record(tree, context)
         #expect(record.branch == nil && record.unpushed == 1 && !record.landed)
         #expect(record.holds.map(\.text) == ["Detached HEAD with 1 commit on no branch"])
-        #expect(try await fixture.findings(fixture.abandoned, context).isEmpty)
-        #expect(try await fixture.findings(fixture.report, context).first?.action.arguments == ["detached"])
+        // The executor pins the commit under refs/mutx/ before removal, so the checkout isn't needed to keep it.
+        let abandoned = try await fixture.findings(fixture.abandoned, context)
+        #expect(abandoned.map(\.path) == [tree.path])
+        #expect(abandoned.first?.detail.contains("refs/mutx/") == true)
+        #expect(try await fixture.findings(fixture.report, context).isEmpty)
 
         // Once a branch holds the commit, only the missing push keeps it.
         try await fixture.repo.text("branch", "keep", record.head)

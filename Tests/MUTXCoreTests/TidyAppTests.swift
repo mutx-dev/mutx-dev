@@ -346,6 +346,18 @@ struct TidyOverviewTests {
         #expect(held.map(\.id) == ["new"])
     }
 
+    @Test func newRegenerableRulesJoinAutomaticTidyingOnlyWhenItIsOn() {
+        let rules: [any TidyRule] = [FakeRule(id: "cache"), FakeRule(id: "deps", safety: .recoverable)]
+        var policy = TidyPolicy()
+        policy.automatic = false
+        #expect(TidyOverview.admit(rules, policy: policy).joining.isEmpty)
+        #expect(TidyOverview.admit(rules, policy: policy).held.map(\.id) == ["cache", "deps"])
+        policy.automatic = true
+        let (joining, held) = TidyOverview.admit(rules, policy: policy)
+        #expect(joining.map(\.id) == ["cache"])
+        #expect(held.map(\.id) == ["deps"])
+    }
+
     @Test func announcesOnlyUnattendedRunsFinishedSinceTheLastNotice() {
         let since = Date(timeIntervalSince1970: 1_800_000_000)
         func run(_ trigger: TidyTrigger, finished: Date?, bytes: Int64) -> TidyRun {
