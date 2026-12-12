@@ -62,7 +62,7 @@ A finding qualifies only if all of these hold:
 - a lock, a process using it, an active T3 thread or a protection
 - unpushed commits only when the repository itself is in a temporary folder. Otherwise the commits stay on their branch, and the executor pins a detached HEAD under `refs/mutx/` before removal.
 
-Landed worktrees qualify after 24 idle hours and the rest after a week. Both rules are `recoverable`, so they run automatically only once the person turns them on.
+Landed worktrees qualify after 24 idle hours and the rest after a week, or after 48 hours in a temporary folder, where macOS starts deleting files untouched for three days. Both rules are `recoverable`, so they run automatically only once the person turns them on.
 
 **New rules:** a rule an update adds that is `regenerable` joins automatic tidying when the master switch is on, and the app names it. Any other new rule suggests until the person chooses.
 

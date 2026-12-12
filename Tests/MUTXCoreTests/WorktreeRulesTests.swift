@@ -192,6 +192,17 @@ struct WorktreeRulesTests {
         await #expect(throws: Failure.self) { try await fixture.report.revalidate(report[0], in: context) }
     }
 
+    @Test func worktreesInTemporaryFoldersAreAbandonedAfterTwoDays() async throws {
+        let fixture = try await Fixture()
+        let tree = try await fixture.worktree("tmp/agent.Xy34Zw/app", branch: "agent/temp")
+        try fixture.write("temp\n", to: "temp", in: tree)
+        try await fixture.commit(tree, "Temporary work")
+        #expect(try await fixture.findings(fixture.abandoned, fixture.context(days: 1.5)).isEmpty)
+        let findings = try await fixture.findings(fixture.abandoned, fixture.context(days: 2.5))
+        #expect(findings.map(\.path) == [tree.path])
+        #expect(findings.first?.detail.contains("1 unpushed commit stays on agent/temp") == true)
+    }
+
     @Test func pushedButUnmergedWorktreeIsAbandonedAfterAWeek() async throws {
         let fixture = try await Fixture()
         let tree = try await fixture.worktree("home/.claude/worktrees/idea", branch: "claude/idea")

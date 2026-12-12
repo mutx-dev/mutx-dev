@@ -210,7 +210,7 @@ struct AgentWorktreeRule: TidyRule {
         if record.harness == .human { return "A person made this worktree." }
         if let hold = worktreeHolds(record, context, shared: shared).first { return hold.text + "." }
         let quiet = context.now.timeIntervalSince(record.lastActivity ?? context.now)
-        if quiet < TimeInterval(context.hours(for: self)) * 3600 { return "Used \(idle(quiet)) ago." }
+        if quiet < TimeInterval(hours(record, context)) * 3600 { return "Used \(idle(quiet)) ago." }
         switch kind {
         case .landed:
             guard record.landed else {
@@ -221,6 +221,13 @@ struct AgentWorktreeRule: TidyRule {
             if record.landed { return "It already landed." }
         }
         return nil
+    }
+
+    /// Idle hours before `record` qualifies. In a temporary folder at most 48: macOS deletes files there that nobody
+    /// touched for three days, so waiting longer leaves only a broken checkout. Its commits are in the repository.
+    func hours(_ record: WorktreeRecord, _ context: TidyContext) -> Int {
+        let hours = context.hours(for: self)
+        return volatileLocation(record.path, context, shared: shared) == nil ? hours : min(hours, 48)
     }
 
     private func evidence(_ record: WorktreeRecord, _ context: TidyContext) -> String {

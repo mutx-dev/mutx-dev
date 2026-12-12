@@ -21,6 +21,8 @@ struct Onboarding: View {
     @State private var background = true
     @State private var login = true
     @State private var automatic = true
+    /// Finished agent worktrees are recoverable, so they run on their own only when the person turns this on.
+    @State private var worktrees = true
     @State private var grace = 72
 
     private static let headlines = [
@@ -298,6 +300,19 @@ struct Onboarding: View {
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
             .toggleStyle(.switch).padding(14).background(Ink.panel, in: .rect(cornerRadius: 12))
+            Toggle(isOn: $worktrees) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Also remove finished agent worktrees").font(.system(size: 14, weight: .semibold))
+                    Text(
+                        "Clean checkouts agents left behind: a day after their work lands, or a week after they go "
+                            + "quiet. Their branches stay in Git, and each goes to Trash first."
+                    )
+                    .font(.system(size: 12)).foregroundStyle(Ink.muted).fixedSize(
+                        horizontal: false, vertical: true)
+                }.frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .toggleStyle(.switch).padding(14).background(Ink.panel, in: .rect(cornerRadius: 12))
+            .disabled(!automatic)
             VStack(alignment: .leading, spacing: 10) {
                 SectionLabel("RULES THAT RUN ON THEIR OWN")
                 if automaticRules.isEmpty {
@@ -379,8 +394,13 @@ struct Onboarding: View {
     // MARK: Actions
 
     private var automaticRules: [any TidyRule] {
-        TidyEngine.rules.filter { tidy.policy.mode(for: $0) == .automatic }
+        TidyEngine.rules.filter {
+            tidy.policy.mode(for: $0) == .automatic
+                || automatic && worktrees && Self.worktreeRules.contains($0.id)
+        }
     }
+
+    static let worktreeRules: Set = ["landed-agent-worktrees", "abandoned-agent-worktrees"]
 
     /// Detects everything once. Suggested folders are only surveyed here; they're saved when the person finishes.
     private func begin() {
@@ -415,6 +435,9 @@ struct Onboarding: View {
         tidy.update {
             $0.automatic = automatic
             $0.graceHours = grace
+            if automatic && worktrees {
+                for id in Self.worktreeRules { $0.modes[id] = .automatic }
+            }
         }
         var options = monitor.options ?? MonitorOptions()
         options.bollard = useBollard && discovery?.bollard == true
