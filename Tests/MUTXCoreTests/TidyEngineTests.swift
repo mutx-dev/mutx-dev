@@ -488,15 +488,15 @@ struct TidyEngineTests {
         #expect(FileManager.default.fileExists(atPath: secret.appending(path: "secret.env").path))
     }
 
-    /// A clean linked worktree on branch `name`, made from a fresh repository with one commit.
-    private func repositoryWithWorktree(_ fixture: TidyFixture, _ name: String) async throws -> (
-        Git, URL, String
-    ) {
+    /// A clean linked worktree on branch `name`, made from a fresh repository with one commit of `files`.
+    private func repositoryWithWorktree(
+        _ fixture: TidyFixture, _ name: String, files: [String: String] = ["README": "hello"]
+    ) async throws -> (Git, URL, String) {
         let repository = try fixture.folder("home/repo")
         let git = Git(at: repository)
         _ = try await git.run(["init", "-q", "-b", "main"], timeout: 10)
-        try Data("hello".utf8).write(to: repository.appending(path: "README"))
-        _ = try await git.run(["add", "README"], timeout: 10)
+        for (path, text) in files { try Data(text.utf8).write(to: repository.appending(path: path)) }
+        _ = try await git.run(["add"] + files.keys.sorted(), timeout: 10)
         _ = try await git.run(["commit", "-qm", "Fixture"], timeout: 10)
         let url = fixture.root.appending(path: "home/" + name)
         _ = try await git.run(["worktree", "add", "-q", "-b", "agent/" + name, url.path], timeout: 10)
@@ -535,6 +535,40 @@ struct TidyEngineTests {
             TidyPlan(findings: [bare], created: Date()), trigger: .manual, context: fixture.context())
         #expect(
             unplanned.skipped.first?.reason.hasPrefix("MUTX didn’t record this worktree’s Git state") == true)
+    }
+
+    @Test func aWorktreeHoldingOnlyRebuildableIgnoredFilesGoesToTrash() async throws {
+        let fixture = try TidyFixture()
+        let (git, url, common) = try await repositoryWithWorktree(
+            fixture, "built",
+            files: [
+                "README": "hello", "project.yml": "name: App\n",
+                ".gitignore": ".astro/\n*.egg-info/\nout/\nnode_modules\n*.xcodeproj/\n.DS_Store\n",
+            ])
+        // The same entries the worktree rules count as rebuildable: framework caches, Python metadata, build output,
+        // an XcodeGen project beside its manifest, and node_modules linked to the main checkout's.
+        for path in [
+            ".astro/content.json", "tool.egg-info/PKG-INFO", "out/index.html", "App.xcodeproj/project.pbxproj",
+        ] {
+            _ = try fixture.file("home/built/" + path)
+        }
+        _ = try fixture.file("home/repo/node_modules/a/index.js")
+        try FileManager.default.createSymbolicLink(
+            at: url.appending(path: "node_modules"),
+            withDestinationURL: fixture.root.appending(path: "home/repo/node_modules"))
+        let finding = await WorktreeState.attached(
+            try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common])))
+
+        let run = await fixture.executor([worktreeRule()]).apply(
+            TidyPlan(findings: [finding], created: Date()), trigger: .manual, context: fixture.context())
+
+        #expect(run.skipped.map(\.reason) == [])
+        #expect(run.entries.map(\.original) == [url.path])
+        #expect(!(try await listed(git).contains(url.path)))
+        // Only the link went to Trash; the main checkout's dependencies stay.
+        #expect(
+            FileManager.default.fileExists(
+                atPath: fixture.root.appending(path: "home/repo/node_modules/a").path))
     }
 
     @Test func aFailedMoveToTrashLeavesGitsRecordIntact() async throws {

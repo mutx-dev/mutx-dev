@@ -292,7 +292,7 @@ struct TidyExecutor: Sendable {
                 throw Failure("Git is working in it right now.")
             }
             guard try await WorktreeState.capture(url) == state else { throw Failure("Changed since review.") }
-            try await Self.requireOnlyRegenerableIgnoredFiles(checkout)
+            try await Self.requireOnlyRegenerableIgnoredFiles(url)
             let head = Self.line(try await checkout.run(["rev-parse", "--verify", "HEAD"], timeout: 30).out)
             let branch = (try? await checkout.run(["symbolic-ref", "-q", "--short", "HEAD"], timeout: 30))
                 .flatMap { Self.line($0.out) }
@@ -442,28 +442,27 @@ struct TidyExecutor: Sendable {
     }
 
     /// A worktree may go to Trash only if it is clean and its ignored files rebuild themselves: Trash is emptied after
-    /// the grace period, and nothing else in it should be lost then.
-    private static func requireOnlyRegenerableIgnoredFiles(_ checkout: Git) async throws {
+    /// the grace period, and nothing else in it should be lost then. Uses the same status and table as the worktree
+    /// rules, so what they offer is what this accepts.
+    private static func requireOnlyRegenerableIgnoredFiles(_ url: URL) async throws {
+        var checkout = Git(at: url)
+        checkout.settings = ["--git-dir=.git"]
         let status = try await checkout.run(
-            ["status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=all"], timeout: 120)
+            [
+                "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ], timeout: 120)
         guard !status.truncated else { throw Failure("MUTX couldn’t read the worktree’s status.") }
-        for record in status.out.split(separator: 0) {
-            let line = String(decoding: record, as: UTF8.self)
-            guard line.hasPrefix("!! ") else { throw Failure("The worktree has changes or untracked files.") }
-            let parts = line.dropFirst(3).split(separator: "/")
-            guard parts.contains(where: { regenerable.contains($0.lowercased()) }) || parts.last == ".DS_Store"
-            else {
-                throw Failure(
-                    "The worktree has ignored files that don’t rebuild themselves: \(line.dropFirst(3)).")
-            }
+        let (changed, ignored) = try WorktreeCensus.changes(status.out)
+        guard changed == 0 else { throw Failure("The worktree has changes or untracked files.") }
+        let precious = IgnoredFiles.precious(
+            ignored, in: url, deadline: Date().addingTimeInterval(Self.walkSeconds))
+        guard precious.isEmpty else {
+            throw Failure(
+                "The worktree has ignored files that don’t rebuild themselves: \(WorktreeCensus.listed(precious))."
+            )
         }
     }
-
-    private static let regenerable: Set<String> = [
-        "node_modules", ".build", "target", ".venv", "venv", "dist", "build", ".next", ".nuxt", ".turbo",
-        "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".gradle", "deriveddata", ".cache",
-        "coverage",
-    ]
 
     /// The physical common Git directory of the repository `git` runs in.
     private static func commonDirectory(_ git: Git) async throws -> String? {
@@ -648,7 +647,7 @@ struct TidyExecutor: Sendable {
         var adminURL: URL?
         if let admin {
             let repository = URL(filePath: admin.common, directoryHint: .isDirectory)
-            try await Self.requireOnlyRegenerableIgnoredFiles(Git(at: url))
+            try await Self.requireOnlyRegenerableIgnoredFiles(url)
             guard let folder = Self.admin(of: url, common: repository), let spot = TidyJournal.Spot(folder)
             else {
                 throw Failure("Its Git link changed after it was put back.")

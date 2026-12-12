@@ -943,7 +943,7 @@ struct CleanupReportView: View {
             List {
                 if !report.failures.isEmpty {
                     Section("Failed") {
-                        ForEach(Array(report.failures.enumerated()), id: \.offset) { _, skip in skipRow(skip) }
+                        ForEach(rows(report.failures, "failed")) { row in skipRow(row.skip) }
                     }
                 }
                 Section {
@@ -954,13 +954,14 @@ struct CleanupReportView: View {
                         Text("Removed")
                         Spacer()
                         if !trashed.isEmpty {
-                            Button("Put Back All") { Task { await tidy.restore(trashed) } }.disabled(tidy.busy)
+                            Button("Put Back All") { Task { await tidy.restore(trashed) } }.disabled(
+                                tidy.applying)
                         }
                     }
                 }
                 if !report.kept.isEmpty {
                     Section("Kept") {
-                        ForEach(Array(report.kept.enumerated()), id: \.offset) { _, skip in skipRow(skip) }
+                        ForEach(rows(report.kept, "kept")) { row in skipRow(row.skip) }
                     }
                 }
             }
@@ -999,9 +1000,19 @@ struct CleanupReportView: View {
             Spacer()
             Text(Readout.size(entry.bytes)).monospacedDigit()
             if entry.state == .trashed {
-                Button("Undo") { Task { await tidy.restore([entry]) } }.disabled(tidy.busy)
+                Button("Undo") { Task { await tidy.restore([entry]) } }.disabled(tidy.applying)
             }
         }
+    }
+
+    /// Skips carry no id of their own, and List rows need ids that are unique across all sections.
+    private struct SkipRow: Identifiable {
+        let id: String
+        let skip: TidyRun.Skip
+    }
+
+    private func rows(_ skips: [TidyRun.Skip], _ section: String) -> [SkipRow] {
+        skips.enumerated().map { SkipRow(id: "\(section)-\($0.offset)", skip: $0.element) }
     }
 
     private func skipRow(_ skip: TidyRun.Skip) -> some View {

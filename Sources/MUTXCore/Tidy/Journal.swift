@@ -128,7 +128,10 @@ package actor TidyJournal {
         return runIDs.compactMap { id -> TidyRun? in
             guard var run = headers[id] else { return nil }
             run.entries = byRun[id] ?? []
-            for intent in intents[id] ?? [] where items[intent.id] == nil && run.finished == nil {
+            for intent in intents[id] ?? []
+            where items[intent.id] == nil && run.finished == nil
+                && !run.skipped.contains(where: { $0.finding == intent.finding })
+            {
                 run.skipped.append(
                     .init(
                         finding: intent.finding,
