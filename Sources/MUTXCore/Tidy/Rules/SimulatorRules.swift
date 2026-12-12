@@ -47,7 +47,8 @@ struct SimulatorDevice: Sendable, Hashable {
 }
 
 /// Shut-down simulators. Unavailable ones (their runtime is gone) are regenerable; unused ones are a review.
-struct SimulatorRule: TidyRule {
+struct SimulatorRule: TidyRule, TidyActionKinds {
+    let actions: Set<TidyAction.Kind> = [.command]
     let unavailable: Bool
     var list: @Sendable (URL) async throws -> Data? = { try await SimulatorRule.simctl(home: $0) }
 
