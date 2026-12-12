@@ -120,6 +120,9 @@ enum Command {
         let child = [stdin, stdout, stderr]
         let pid = try spawn(executable, arguments, directory, environment, child)
         func reap() throws -> Int32 {
+            // The shell can exit with helpers still in its process group. Stop them
+            // while the unreaped group leader still reserves this PID.
+            kill(-pid, SIGKILL)
             var status: Int32 = 0
             while waitpid(pid, &status, 0) < 0 {
                 if errno != EINTR { throw POSIXError(.init(rawValue: errno) ?? .ECHILD) }
@@ -129,10 +132,7 @@ enum Command {
         }
         var finished = false
         defer {
-            if !finished {
-                kill(-pid, SIGKILL)
-                _ = try? reap()
-            }
+            if !finished { _ = try? reap() }
         }
         for handle in child { try handle.close() }
         let stdoutFD = out.fileDescriptor

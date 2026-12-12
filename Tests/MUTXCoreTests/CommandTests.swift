@@ -79,6 +79,22 @@ struct CommandTests {
         }
     }
 
+    @Test(arguments: [Int32(0), Int32(17)])
+    func returningFromACheckStopsItsBackgroundHelpers(status: Int32) async throws {
+        let result = try await Command.run(
+            "/bin/sh", ["-c", "/bin/sleep 8 & echo $!; exit \(status)"],
+            in: directory, environment: [:], timeout: 3)
+        let child = try #require(
+            Int32(String(decoding: result.out, as: UTF8.self).trimmingCharacters(in: .newlines)))
+        #expect(result.status == status)
+        try await expectExit(child)
+    }
+
+    private func expectExit(_ child: Int32) async throws {
+        for _ in 0..<100 where kill(child, 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(kill(child, 0) == -1 && errno == ESRCH)
+    }
+
     @Test func cancellationStopsTheProcessGroup() async throws {
         let (output, stream) = AsyncStream<Data>.makeStream()
         let task = Task {
@@ -94,7 +110,6 @@ struct CommandTests {
             Int32(String(decoding: first, as: UTF8.self).trimmingCharacters(in: .newlines)))
         task.cancel()
         await #expect(throws: CancellationError.self) { try await task.value }
-        for _ in 0..<50 where kill(child, 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(kill(child, 0) == -1 && errno == ESRCH)
+        try await expectExit(child)
     }
 }
