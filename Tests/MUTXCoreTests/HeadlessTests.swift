@@ -187,13 +187,18 @@ struct HeadlessTests {
         #expect(try Headless.parse(["--coverage", "--json"]) == .coverage(json: true))
         #expect(try Headless.parse(["--index"]) == .index(json: false, verify: false))
         #expect(try Headless.parse(["--index", "--verify", "--json"]) == .index(json: true, verify: true))
+        #expect(try Headless.parse(["--forget-corrections"]) == .forgetCorrections(nil, json: false))
+        #expect(try Headless.parse(["--forget-corrections", "--json"]) == .forgetCorrections(nil, json: true))
+        #expect(
+            try Headless.parse(["--forget-corrections", "scratch", "--json"])
+                == .forgetCorrections("scratch", json: true))
         for invalid in [
             ["--tidy", "--trigger", "mcp"], ["--tidy", "--trigger", "manual"], ["--apply"],
             ["--apply", "--json"],
             ["--status", "--rule", "x"], ["--plan", "--scope", "/a", "--scope", "/b"], ["--frobnicate"],
             ["--rules", "extra"], ["--coverage", "--rule", "x"], ["--index", "--fresh"],
             ["--hook-snippet", "cursor"],
-            ["open", "--status"], ["--plan", "--rule"],
+            ["open", "--status"], ["--plan", "--rule"], ["--forget-corrections", "a", "b"],
         ] {
             #expect(throws: (any Error).self, "\(invalid)") { try Headless.parse(invalid) }
         }
@@ -315,7 +320,9 @@ struct HeadlessTests {
         #expect(
             Set(items[0].keys) == [
                 "rule", "path", "title", "detail", "bytes", "lastActivity", "owner", "action", "arguments",
+                "asksFirst",
             ])
+        #expect(items[0]["asksFirst"] is NSNull)
         // A filtered survey says nothing about the whole disk, so it must not overwrite status.
         #expect(TidyStatus.read(from: fixture.support) == nil)
         // Rules whose territory can't reach the scope aren't surveyed at all.
@@ -471,7 +478,10 @@ struct HeadlessTests {
             at: link, withDestinationURL: fixture.scratch.appending(path: "project"))
         let explained = try object(await fixture.tidier.explain(link.path))
         #expect(
-            Set(explained.keys) == ["path", "physical", "protected", "blocker", "holder", "rules", "findings"])
+            Set(explained.keys) == [
+                "path", "physical", "protected", "blocker", "holder", "rules", "findings", "corrections",
+                "demoted",
+            ])
         #expect(explained["path"] as? String == link.path)
         #expect(explained["physical"] as? String == fixture.scratch.appending(path: "project").path)
         #expect((explained["blocker"] as? String)?.contains("symbolic link") == true)
@@ -509,7 +519,11 @@ struct HeadlessTests {
     @Test func statusRulesAndProtectReportStableKeys() async throws {
         let fixture = try Fixture()
         let status = try object(await fixture.tidier.status(fresh: true))
-        #expect(Set(status.keys) == ["free", "reclaimedToday", "automatic", "schedule", "lastRun", "pending"])
+        #expect(
+            Set(status.keys) == [
+                "free", "reclaimedToday", "automatic", "schedule", "lastRun", "pending", "demotedScopes",
+            ])
+        #expect(status["demotedScopes"] as? Int == 0)
         let pending = try #require(status["pending"] as? [String: Any])
         #expect(pending["automatic"] as? Int == 4096 + 8192)
         #expect(pending["review"] as? Int == 1 << 20)
@@ -524,6 +538,91 @@ struct HeadlessTests {
         #expect(fixture.tidier.protect(target).code == HeadlessReport.done)
         #expect(fixture.tidier.protect(target).code == HeadlessReport.nothing)
         #expect(TidyPolicy.load(from: fixture.policyFile).protects(URL(filePath: target + "/.build")))
+    }
+
+    // MARK: Corrections
+
+    @Test func explainAndStatusShowWhatThePersonCorrected() async throws {
+        let fixture = try Fixture()
+        let projector = fixture.scratch.appending(path: "projector").path
+        try TidyPolicy.update(at: fixture.policyFile) { policy in
+            policy.correct(
+                "scratch", .restored, path: projector, scope: fixture.scratch.path, date: fixture.now)
+            policy.correct(
+                "scratch", .protected, path: fixture.scratch.appending(path: "notes").path,
+                scope: fixture.scratch.path, date: fixture.now)
+        }
+
+        let report = await fixture.tidier.explain(projector)
+        let explained = try object(report)
+        let corrections = try #require(explained["corrections"] as? [[String: Any]])
+        #expect(corrections.map { $0["kind"] as? String } == ["protected", "restored"])
+        #expect(corrections.last?["path"] as? String == projector)
+        #expect(corrections.last?["date"] as? String == Tidier.stamp(fixture.now))
+        let demoted = try #require(explained["demoted"] as? [[String: Any]])
+        #expect(demoted.first?["scope"] as? String == fixture.scratch.path)
+        #expect(demoted.first?["corrections"] as? Int == 2)
+        let findings = try #require(explained["findings"] as? [[String: Any]])
+        #expect((findings.first?["asksFirst"] as? String)?.hasPrefix("You restored this on ") == true)
+        #expect(report.text.contains("You restored \(projector) on "))
+        #expect(report.text.contains("Asks first in "))
+
+        let status = await fixture.tidier.status(fresh: true)
+        #expect(try object(status)["demotedScopes"] as? Int == 1)
+        #expect(status.text.contains("Asks first\t1 place"))
+        // Unattended runs leave the corrected scope to a person; the plan says why.
+        let plan = await fixture.tidier.plan(rules: ["scratch"], scope: nil, creator: .cli)
+        #expect(plan.text.contains("asks first: You restored this on "))
+        _ = await fixture.tidier.tidy(trigger: .hook, scope: fixture.scratch.path)
+        #expect(
+            fixture.calls.applied.map { $0.0.findings.map(\.path) }
+                == [[fixture.scratch.appending(path: "project/.build").path]])
+    }
+
+    @Test func protectingAFindingRecordsACorrection() throws {
+        let fixture = try Fixture()
+        let findings = fixture.findings
+        let now = fixture.now
+        var environment = fixture.environment
+        environment.saved = {
+            TidySurvey(
+                date: now, outcomes: [.init(rule: "scratch", findings: findings, problem: nil, seconds: 0)],
+                liveness: Liveness.Summary(processes: 0, paths: 0, complete: true, bollard: false))
+        }
+        let tidier = Tidier(environment: environment)
+
+        let report = tidier.protect(fixture.scratch.appending(path: "project").path)
+        #expect(try object(report)["corrected"] as? [String] == ["checkouts", "scratch"])
+        let policy = TidyPolicy.load(from: fixture.policyFile)
+        #expect(
+            policy.corrections["scratch"]?.map(\.path) == [
+                fixture.scratch.appending(path: "project/.build").path
+            ])
+        #expect(policy.corrections["checkouts"]?.first?.kind == .protected)
+        // Protecting it again changes nothing, and protecting what nothing found corrects no rule.
+        #expect(
+            try object(tidier.protect(fixture.scratch.appending(path: "project").path))["corrected"]
+                as? [String] == [])
+        #expect(
+            try object(tidier.protect(fixture.root.appending(path: "elsewhere").path))["corrected"] as? [String]
+                == [])
+    }
+
+    @Test func forgettingCorrectionsClearsOneRuleOrAll() throws {
+        let fixture = try Fixture()
+        try TidyPolicy.update(at: fixture.policyFile) { policy in
+            for rule in ["scratch", "retired"] {
+                policy.correct(rule, .restored, path: "/w/x", scope: "/w", date: fixture.now)
+            }
+        }
+        #expect(fixture.tidier.forgetCorrections(rule: "nonexistent").code == HeadlessReport.error)
+        // A rule an update removed can still have its corrections forgotten.
+        let retired = fixture.tidier.forgetCorrections(rule: "retired")
+        #expect(retired.code == HeadlessReport.done && retired.text == "Forgot 1 correction of retired.")
+        #expect(TidyPolicy.load(from: fixture.policyFile).corrections.keys.sorted() == ["scratch"])
+        #expect(try object(fixture.tidier.forgetCorrections(rule: nil))["forgotten"] as? Int == 1)
+        #expect(fixture.tidier.forgetCorrections(rule: nil).code == HeadlessReport.nothing)
+        #expect(TidyPolicy.load(from: fixture.policyFile).automatic)
     }
 
     // MARK: MCP

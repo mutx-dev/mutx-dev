@@ -68,6 +68,14 @@ Landed worktrees qualify after 24 idle hours and the rest after a week, or after
 
 **Grace:** items trashed by automatic runs stay in Trash for `policy.graceHours` (72 by default). After that, MUTX permanently removes only the items it moved itself, matched by identity. Items a person trashed after review stay until the person empties Trash.
 
+**Corrections:** MUTX learns from the person without a model. Putting back an item a rule removed (Undo, `mutx --undo`), or protecting a path a rule found in the last survey, records a correction for that rule in `policy.json` under `corrections`, with the item, its scope and the date. The scope is the item's folder, or for worktree removals the repository (its common Git directory). Corrections only ever make a rule ask first:
+
+- A rule never again acts on its own on an item the person put back. The item appears for review with "You restored this on <date>".
+- A rule with corrections of two or more items in one scope asks first everywhere in that scope; its mode elsewhere is unchanged, and the app says why when it happens.
+- Moving a put-back item to Trash again with Redo takes its correction back.
+
+`--explain` and MCP `explain_path` list the corrections at, around or beside a path, and `--status` and `status.json` (`demotedScopes`) count the scopes where a rule asks first. `mutx --forget-corrections [rule]` or **Forget Corrections** on a rule clears them. Agents can't: MCP has no tool for it. An entry this build can't read is skipped rather than failing the policy file.
+
 **Journal:** `~/Library/Application Support/dev.mutx.desktop/journal.jsonl`, append-only. Undo works across restarts. The journal never stores file contents, commands from repositories or transcripts.
 
 **Survey cache:** a survey keeps what it measured in `survey-cache.plist` beside the journal: tree sizes and dates, folder listings and per-worktree Git results, each with the folders it depends on. The next survey replays FSEvents from the saved event id and measures again only what changed below those folders. Lost or wrapped event history, another volume's history, an event id from the future or a cache over a day old starts over. It holds paths, sizes, dates, file identities and Git-derived names and counts, never file contents. Only finding reads it. Acting checks every item from scratch.
@@ -80,7 +88,7 @@ Landed worktrees qualify after 24 idle hours and the rest after a week, or after
 - **Menu bar:** free space, reclaimed today, the next run and the last run's result.
 - **Schedule:** a LaunchAgent (`SMAppService.agent`) runs `MUTX --tidy --trigger scheduled` hourly, even when the app is closed. It has no UI and makes no network calls.
 - **CLI** (bundle executable, symlinked as `mutx` by the user):
-  - `--status`, `--plan [--cached]`, `--apply <plan-id>`, `--tidy`, `--undo <run-id>`, `--protect <path>`, `--explain <path>`, `--rules`, `--worktrees`, `--coverage`, `--usage`, `--hook-snippet claude|codex`
+  - `--status`, `--plan [--cached]`, `--apply <plan-id>`, `--tidy`, `--undo <run-id>`, `--protect <path>`, `--explain <path>`, `--forget-corrections [rule]`, `--rules`, `--worktrees`, `--coverage`, `--usage`, `--hook-snippet claude|codex`
   - `--json` everywhere
   - Exit codes: 0 done, 2 refused or partial, 3 nothing to do, 1 error
 - **MCP** (`MUTX --mcp`, stdio):
