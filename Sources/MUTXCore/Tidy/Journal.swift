@@ -25,11 +25,61 @@ package actor TidyJournal {
         let trashInode: UInt64
     }
 
-    /// Written before acting, so an item acted on just before a crash still shows up in its run.
-    private struct Intent: Codable {
+    /// Where a target was right before MUTX acted on it, so a crash between acting and recording can be resolved.
+    struct Spot: Codable, Sendable, Hashable {
+        let path: String
+        let device: Int64
+        let inode: UInt64
+        let parentDevice: Int64
+        let parentInode: UInt64
+
+        /// Nil when `url` or its folder can't be examined.
+        init?(_ url: URL) {
+            var info = stat()
+            var folder = stat()
+            guard lstat(url.path, &info) == 0, lstat(url.deletingLastPathComponent().path, &folder) == 0 else {
+                return nil
+            }
+            path = url.path
+            device = Int64(info.st_dev)
+            inode = UInt64(info.st_ino)
+            parentDevice = Int64(folder.st_dev)
+            parentInode = UInt64(folder.st_ino)
+        }
+
+        /// True while the same item is still at `path`, in the same folder.
+        var present: Bool { Spot(URL(filePath: path)) == self }
+    }
+
+    /// A worktree's Git administrative folder (`<common>/worktrees/<name>`). MUTX moves it to Trash with the
+    /// worktree, which is what `git worktree prune` would delete, so Undo can bring both back.
+    struct Admin: Codable, Sendable, Hashable {
+        let common: String
+        let original: String
+        let trashed: String?
+        let identity: Identity?
+    }
+
+    /// Written right before acting, after every check passed. A crash before the outcome is recorded leaves it
+    /// without an entry or outcome; `reconcile` then finds the item in place or in Trash by identity.
+    struct Intent: Codable, Sendable {
         let id: String
         let run: String
         let finding: String
+        var rule: String?
+        var bytes: Int64?
+        var unattended: Bool?
+        var target: Spot?
+        var admin: Spot?
+        var common: String?
+        var restore: String?
+    }
+
+    /// Why an intended action didn't happen. `failed` is false when MUTX stopped before acting.
+    private struct Outcome: Codable {
+        let id: String
+        let reason: String
+        let failed: Bool
     }
 
     private struct Change: Codable {
@@ -43,14 +93,17 @@ package actor TidyJournal {
         var entry: TidyEntry?
         var identity: Identity?
         var unattended: Bool?
+        var admin: Admin?
         var change: Change?
         var intent: Intent?
+        var outcome: Outcome?
     }
 
     private struct Item {
         var entry: TidyEntry
         let identity: Identity?
         let unattended: Bool
+        let admin: Admin?
     }
 
     package let directory: URL
@@ -61,6 +114,7 @@ package actor TidyJournal {
     private var items: [String: Item] = [:]
     private var itemIDs: [String] = []
     private var intents: [String: [Intent]] = [:]
+    private var outcomes: [String: Outcome] = [:]
 
     package init(directory: URL = TidyJournal.directory) {
         self.directory = directory
@@ -74,11 +128,15 @@ package actor TidyJournal {
         return runIDs.compactMap { id -> TidyRun? in
             guard var run = headers[id] else { return nil }
             run.entries = byRun[id] ?? []
-            for intent in intents[id] ?? [] where items[intent.id] == nil && run.finished == nil {
+            for intent in intents[id] ?? []
+            where items[intent.id] == nil && run.finished == nil
+                && !run.skipped.contains(where: { $0.finding == intent.finding })
+            {
                 run.skipped.append(
                     .init(
                         finding: intent.finding,
-                        reason: "MUTX stopped while acting on this item. If it’s gone, look for it in Trash."))
+                        reason: outcomes[intent.id]?.reason
+                            ?? "MUTX stopped while acting on this item. If it’s gone, look for it in Trash."))
             }
             return run
         }
@@ -87,7 +145,8 @@ package actor TidyJournal {
     }
 
     /// Put a trashed entry back where it was. Never overwrites, and only if the item in Trash is still the one
-    /// MUTX moved and the original folder is still the same folder.
+    /// MUTX moved and the original folder is still the same folder. A worktree's Git folder comes back first, then
+    /// the worktree, then `git worktree repair` relinks them.
     package func restore(_ entry: TidyEntry) async throws {
         refresh()
         guard let item = items[entry.id], item.entry.state == .trashed, let trashed = item.entry.trashed,
@@ -102,20 +161,63 @@ package actor TidyJournal {
         guard Int64(parent.device) == identity.parentDevice, UInt64(parent.inode) == identity.parentInode,
             Self.matches(from, target.lastPathComponent, identity)
         else { throw Failure("The item or its original folder has changed. Check Trash in Finder.") }
+        let undoAdmin = try restoreAdmin(item.admin)
+        guard
+            renameatx_np(from, target.lastPathComponent, to, original.lastPathComponent, UInt32(RENAME_EXCL))
+                == 0
+        else {
+            let code = errno
+            undoAdmin?()
+            if code == EEXIST {
+                throw Failure("Something new is already at \(original.path). MUTX won’t replace it.")
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        try append(Line(change: Change(id: entry.id, state: .restored, date: Date())))
+        guard let admin = item.admin else { return }
+        do {
+            _ = try await Git(at: URL(filePath: admin.common, directoryHint: .isDirectory)).run(
+                ["worktree", "repair", original.path], timeout: 60)
+        } catch {
+            throw Failure(
+                "It’s back, but Git couldn’t relink the worktree. Run git worktree repair in the repository. "
+                    + error.localizedDescription)
+        }
+    }
+
+    /// Moves a worktree's Git folder back from Trash. Returns how to move it back into Trash if the worktree itself
+    /// can't follow. Nil when there is nothing to move.
+    private func restoreAdmin(_ admin: Admin?) throws -> (() -> Void)? {
+        guard let admin, let trashed = admin.trashed, let identity = admin.identity else { return nil }
+        let target = URL(filePath: trashed)
+        let original = URL(filePath: admin.original)
+        // `git worktree prune` removes the empty `worktrees` folder after the last entry.
+        if mkdir(original.deletingLastPathComponent().path, 0o755) != 0 && errno != EEXIST {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        let (from, _) = try openRoot(target.deletingLastPathComponent())
+        defer { close(from) }
+        let (to, parent) = try openRoot(original.deletingLastPathComponent())
+        defer { close(to) }
+        guard Int64(parent.device) == identity.parentDevice, UInt64(parent.inode) == identity.parentInode,
+            Self.matches(from, target.lastPathComponent, identity)
+        else { throw Failure("The worktree’s Git folder in Trash has changed. Check Trash in Finder.") }
         guard
             renameatx_np(from, target.lastPathComponent, to, original.lastPathComponent, UInt32(RENAME_EXCL))
                 == 0
         else {
             if errno == EEXIST {
-                throw Failure("Something new is already at \(original.path). MUTX won’t replace it.")
+                throw Failure(
+                    "Git already has a worktree named \(original.lastPathComponent). MUTX won’t replace it.")
             }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        try append(Line(change: Change(id: entry.id, state: .restored, date: Date())))
+        return { _ = renamex_np(original.path, target.path, UInt32(RENAME_EXCL)) }
     }
 
     /// Permanently remove MUTX's own trashed items older than the grace period. Only items MUTX moved during
     /// unattended runs, verified by identity. Items a person trashed after review stay until they empty Trash.
+    /// A worktree's Git folder goes with it, which is what `git worktree prune` would have done.
     package func purge(graceHours: Int, now: Date) async -> Int64 {
         guard graceHours > 0 else { return 0 }
         refresh()
@@ -124,19 +226,133 @@ package actor TidyJournal {
         for id in itemIDs {
             guard let item = items[id], item.unattended, item.entry.state == .trashed,
                 item.entry.date <= cutoff,
-                let trashed = item.entry.trashed, let identity = item.identity
+                let trashed = item.entry.trashed, let identity = item.identity,
+                Self.remove(URL(filePath: trashed), identity)
             else { continue }
-            let target = URL(filePath: trashed)
-            guard let (fd, _) = try? openRoot(target.deletingLastPathComponent()) else { continue }
-            let same = Self.matches(fd, target.lastPathComponent, identity)
-            close(fd)
-            guard same, (try? FileManager.default.removeItem(at: target)) != nil else { continue }
+            if let admin = item.admin, let trashed = admin.trashed, let identity = admin.identity {
+                _ = Self.remove(URL(filePath: trashed), identity)
+            }
             guard (try? append(Line(change: Change(id: id, state: .purged, date: now)))) != nil else {
                 continue
             }
             bytes &+= item.entry.bytes
         }
         return bytes
+    }
+
+    /// Deletes `target` only while it is still the item MUTX moved there.
+    private static func remove(_ target: URL, _ identity: Identity) -> Bool {
+        guard let (fd, _) = try? openRoot(target.deletingLastPathComponent()) else { return false }
+        let same = matches(fd, target.lastPathComponent, identity)
+        close(fd)
+        return same && (try? FileManager.default.removeItem(at: target)) != nil
+    }
+
+    /// Finding ids in `run` that MUTX tried to act on but couldn't. Other skips were refused before acting.
+    package func failures(of run: String) -> Set<String> {
+        refresh()
+        return Set(
+            (intents[run] ?? []).filter { outcomes[$0.id]?.failed == true }.map(\.finding))
+    }
+
+    /// True when every entry was put back and each is still the same item in its original place, so moving them to
+    /// Trash again acts on exactly what the person saw.
+    package func redoable(_ ids: [String]) -> Bool {
+        refresh()
+        return !ids.isEmpty
+            && ids.allSatisfy { id in
+                guard let item = items[id], item.entry.state == .restored, let identity = item.identity,
+                    let spot = Spot(URL(filePath: item.entry.original))
+                else { return false }
+                return spot.device == identity.device && spot.inode == identity.inode
+                    && spot.parentDevice == identity.parentDevice && spot.parentInode == identity.parentInode
+            }
+    }
+
+    /// A put-back entry with its identity, for redoing the move.
+    func restored(_ id: String) -> (entry: TidyEntry, identity: Identity, admin: Admin?)? {
+        refresh()
+        guard let item = items[id], item.entry.state == .restored, let identity = item.identity else {
+            return nil
+        }
+        return (item.entry, identity, item.admin)
+    }
+
+    /// Completes intents left without an outcome by a crash. Call only while holding the tidy lock, so no other
+    /// process is between acting and recording. An item still in place was never touched; one found in its
+    /// volume's Trash by identity is recorded as trashed, so Undo works; anything else is recorded as failed.
+    func reconcile(trash: (URL) -> URL?) -> Int {
+        refresh()
+        var resolved = 0
+        for run in runIDs {
+            for intent in intents[run] ?? [] where items[intent.id] == nil && outcomes[intent.id] == nil {
+                let line: Line
+                if let target = intent.target {
+                    let url = URL(filePath: target.path)
+                    if target.present {
+                        line = Line(
+                            outcome: Outcome(
+                                id: intent.id, reason: "MUTX stopped before acting on this item.", failed: false
+                            ))
+                    } else if let (found, identity) = Self.find(
+                        target, in: trash(url.deletingLastPathComponent()))
+                    {
+                        var admin: Admin?
+                        if let spot = intent.admin, let common = intent.common {
+                            let moved =
+                                spot.present
+                                ? nil
+                                : Self.find(
+                                    spot, in: trash(URL(filePath: spot.path).deletingLastPathComponent()))
+                            admin = Admin(
+                                common: common, original: spot.path, trashed: moved?.0.path, identity: moved?.1)
+                        }
+                        line = Line(
+                            entry: TidyEntry(
+                                id: intent.id, run: run, rule: intent.rule ?? "", original: target.path,
+                                trashed: found.path, bytes: intent.bytes ?? 0, date: Date(), state: .trashed,
+                                restore: intent.restore),
+                            identity: identity, unattended: intent.unattended, admin: admin)
+                    } else {
+                        line = Line(
+                            outcome: Outcome(
+                                id: intent.id,
+                                reason: "MUTX stopped while acting on this item, and it isn’t in Trash.",
+                                failed: true))
+                    }
+                } else {
+                    line = Line(
+                        outcome: Outcome(
+                            id: intent.id,
+                            reason: "MUTX stopped while running this, so it may not have finished.",
+                            failed: true))
+                }
+                guard (try? append(line)) != nil else { return resolved }
+                resolved += 1
+            }
+        }
+        return resolved
+    }
+
+    /// The item in `trash` whose device and inode match `spot`, with the identity Undo needs.
+    private static func find(_ spot: Spot, in trash: URL?) -> (URL, Identity)? {
+        guard let trash, let (fd, bin) = try? openRoot(trash) else { return nil }
+        defer { close(fd) }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: trash.path)) ?? []
+        for name in names {
+            var info = stat()
+            guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, Int64(info.st_dev) == spot.device,
+                UInt64(info.st_ino) == spot.inode
+            else { continue }
+            return (
+                trash.appending(path: name),
+                Identity(
+                    device: spot.device, inode: spot.inode, parentDevice: spot.parentDevice,
+                    parentInode: spot.parentInode, trashDevice: Int64(bin.device), trashInode: UInt64(bin.inode)
+                )
+            )
+        }
+        return nil
     }
 
     /// Bytes reclaimed by entries since `since` that haven't been put back.
@@ -153,12 +369,17 @@ package actor TidyJournal {
         try append(Line(run: header))
     }
 
-    func intend(_ id: String, run: String, finding: String) throws {
-        try append(Line(intent: Intent(id: id, run: run, finding: finding)))
+    func intend(_ intent: Intent) throws {
+        try append(Line(intent: intent))
     }
 
-    func record(_ entry: TidyEntry, identity: Identity?, unattended: Bool) throws {
-        try append(Line(entry: entry, identity: identity, unattended: unattended))
+    func record(_ entry: TidyEntry, identity: Identity?, unattended: Bool, admin: Admin? = nil) throws {
+        try append(Line(entry: entry, identity: identity, unattended: unattended, admin: admin))
+    }
+
+    /// Records why an intended action didn't complete.
+    func settle(_ id: String, reason: String, failed: Bool) throws {
+        try append(Line(outcome: Outcome(id: id, reason: reason, failed: failed)))
     }
 
     func finish(_ run: TidyRun) throws { try begin(run) }
@@ -226,6 +447,7 @@ package actor TidyJournal {
         items = [:]
         itemIDs = []
         intents = [:]
+        outcomes = [:]
     }
 
     private func apply(_ line: Line) {
@@ -234,10 +456,12 @@ package actor TidyJournal {
             headers[run.id] = run
         }
         if let entry = line.entry, items[entry.id] == nil {
-            items[entry.id] = Item(entry: entry, identity: line.identity, unattended: line.unattended == true)
+            items[entry.id] = Item(
+                entry: entry, identity: line.identity, unattended: line.unattended == true, admin: line.admin)
             itemIDs.append(entry.id)
         }
         if let change = line.change { items[change.id]?.entry.state = change.state }
         if let intent = line.intent { intents[intent.run, default: []].append(intent) }
+        if let outcome = line.outcome, outcomes[outcome.id] == nil { outcomes[outcome.id] = outcome }
     }
 }

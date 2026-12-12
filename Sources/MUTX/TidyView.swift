@@ -11,14 +11,79 @@ enum TidyTab: String, CaseIterable {
 
 struct TidyView: View {
     @Environment(TidyModel.self) private var tidy
+    @Environment(\.undoManager) private var undoManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        switch tidy.tab {
-        case .overview: TidyOverviewPanel()
-        case .worktrees: WorktreePanel()
-        case .coverage: CoveragePanel()
-        case .activity: ActivityPanel()
+        @Bindable var tidy = tidy
+        VStack(alignment: .leading, spacing: 20) {
+            if let problem = tidy.policyProblem { PolicyProblem(message: problem) }
+            if let banner = tidy.banner { UndoBannerView(banner: banner) }
+            switch tidy.tab {
+            case .overview: TidyOverviewPanel()
+            case .worktrees: WorktreePanel()
+            case .coverage: CoveragePanel()
+            case .activity: ActivityPanel()
+            }
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: tidy.banner?.id)
+        .sheet(item: $tidy.report) { report in
+            CleanupReportView(report: report, done: { tidy.report = nil }).frame(width: 720, height: 560)
+        }
+        .onAppear { tidy.undoManager = undoManager }
+        .onChange(of: undoManager) { tidy.undoManager = undoManager }
+    }
+}
+
+/// The policy file can't be read: the defaults apply and nothing is saved until the person fixes or resets it.
+private struct PolicyProblem: View {
+    @Environment(TidyModel.self) private var tidy
+    let message: String
+    @State private var confirming = false
+
+    var body: some View {
+        GroupBox {
+            HStack(alignment: .firstTextBaseline) {
+                Label {
+                    VStack(alignment: .leading) {
+                        Text("Tidy settings couldn’t be read").bold()
+                        Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
+                }
+                Spacer()
+                Button("Show File") { NSWorkspace.shared.activateFileViewerSelecting([TidyPolicy.file]) }
+                Button("Reset to Defaults…") { confirming = true }
+            }
+        }
+        .alert("Reset tidy settings to the defaults?", isPresented: $confirming) {
+            Button("Cancel", role: .cancel) {}
+            Button("Reset") { tidy.resetPolicy() }
+        } message: {
+            Text(
+                "MUTX keeps the unreadable file beside it as policy.invalid-….json. Your protected folders, modes and consent start over."
+            )
+        }
+    }
+}
+
+/// "Moved 12 items to Trash · Undo". Hides itself after a few seconds; Edit › Undo keeps working after that.
+struct UndoBannerView: View {
+    @Environment(TidyModel.self) private var tidy
+    let banner: UndoBanner
+
+    var body: some View {
+        GroupBox {
+            HStack {
+                Label(banner.text, systemImage: "trash")
+                Button("Undo") { tidy.undoBanner() }.help("Put everything back (⌘Z)")
+                Spacer()
+                Button("Dismiss") { tidy.dismissBanner() }
+            }
+        }
+        .transition(.opacity)
     }
 }
 
@@ -487,11 +552,24 @@ struct TidyReview: View {
     let request: ReviewRequest
     @State private var chosen = Set<String>()
     @State private var confirming = false
+    @State private var result: String?
 
     var body: some View {
+        if let id = result, let report = tidy.report, report.id == id {
+            CleanupReportView(report: report) {
+                tidy.report = nil
+                dismiss()
+            }
+            .frame(width: 760, height: 580)
+        } else {
+            review
+        }
+    }
+
+    private var review: some View {
         let selected = request.findings.filter { chosen.contains($0.id) }
         let bytes = selected.reduce(Int64.zero) { $0 &+ $1.bytes }
-        VStack(alignment: .leading, spacing: 14) {
+        return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 Text(request.title).font(.system(size: 21, weight: .semibold)).lineLimit(1)
                 Spacer()
@@ -538,13 +616,18 @@ struct TidyReview: View {
             Button("Cancel", role: .cancel) {}
             Button("Tidy") {
                 Task {
-                    await tidy.apply(selected)
-                    dismiss()
+                    // The report replaces this list, inside the same sheet.
+                    if let run = await tidy.apply(selected, report: false) {
+                        await tidy.show(run)
+                        result = run.id
+                    } else {
+                        dismiss()
+                    }
                 }
             }
         } message: {
             Text(
-                "\(Readout.size(bytes)). Items go to Trash, or are removed with Git for clean worktrees. Anything that changed or is in use is skipped."
+                "\(Readout.size(bytes)). Items go to Trash, clean worktrees included, and can be put back. Anything that changed or is in use is skipped."
             )
         }
     }
@@ -578,7 +661,7 @@ private struct WorktreePanel: View {
             }
             ReportMessage(
                 message:
-                    "A worktree qualifies only when it’s clean, its commits are pushed or merged, and no agent or process is using it. Git refuses to remove anything with changes."
+                    "A worktree qualifies only when it’s clean, its commits are pushed or merged, and no agent or process is using it. Anything that changed since you reviewed it is kept."
             )
             if statuses.isEmpty {
                 Empty(
@@ -808,11 +891,11 @@ private struct ActivityPanel: View {
                         Text(Readout.size(TidyOverview.reclaimed(run))).monospacedDigit().fontWeight(.medium)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                Button("Undo") { Task { await tidy.undo(run) } }
-                    .disabled(restorable.isEmpty || tidy.busy)
+                Button("Report…") { Task { await tidy.show(run) } }
                     .help(
                         restorable.isEmpty
-                            ? "Nothing from this run is still in Trash." : "Put every trashed item back")
+                            ? "What this run moved, kept and couldn’t do."
+                            : "What this run moved, kept and couldn’t do, with Put Back All")
             }
             .font(.system(size: 14)).padding(.vertical, 11)
             if open {
@@ -863,6 +946,104 @@ private struct ActivityPanel: View {
                 }.controlSize(.small)
             }
         }.font(.system(size: 13)).padding(.vertical, 6)
+    }
+}
+
+// MARK: Cleanup report
+
+/// What one run did: failures first, then what moved with Undo per row and Put Back All, then what was kept and why.
+struct CleanupReportView: View {
+    @Environment(TidyModel.self) private var tidy
+    let report: CleanupReport
+    let done: () -> Void
+
+    var body: some View {
+        let trashed = report.removed.filter { $0.state == .trashed }
+        VStack(alignment: .leading) {
+            Text("Cleanup Report").font(.title2)
+            Text(summary).foregroundStyle(.secondary)
+            List {
+                if !report.failures.isEmpty {
+                    Section("Failed") {
+                        ForEach(rows(report.failures, "failed")) { row in skipRow(row.skip) }
+                    }
+                }
+                Section {
+                    if report.removed.isEmpty { Text("Nothing was moved.").foregroundStyle(.secondary) }
+                    ForEach(report.removed) { entry in entryRow(entry) }
+                } header: {
+                    HStack {
+                        Text("Removed")
+                        Spacer()
+                        if !trashed.isEmpty {
+                            Button("Put Back All") { Task { await tidy.restore(trashed) } }.disabled(
+                                tidy.applying)
+                        }
+                    }
+                }
+                if !report.kept.isEmpty {
+                    Section("Kept") {
+                        ForEach(rows(report.kept, "kept")) { row in skipRow(row.skip) }
+                    }
+                }
+            }
+            HStack {
+                Spacer()
+                Button("Done", action: done).keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding()
+    }
+
+    private var summary: String {
+        let run = report.run
+        var parts = [
+            run.started.formatted(date: .abbreviated, time: .shortened), run.trigger.label,
+            Readout.size(TidyOverview.reclaimed(run)),
+            "\(report.removed.count) removed", "\(report.kept.count) kept",
+        ]
+        if !report.failures.isEmpty { parts.append("\(report.failures.count) failed") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func entryRow(_ entry: TidyEntry) -> some View {
+        HStack {
+            VStack(alignment: .leading) {
+                Text((entry.original as NSString).lastPathComponent)
+                Text(
+                    [
+                        (entry.original as NSString).abbreviatingWithTildeInPath,
+                        TidyEngine.rule(entry.rule)?.title ?? entry.rule, entry.state.label,
+                    ].joined(separator: " · ")
+                )
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                .help(entry.original)
+            }
+            Spacer()
+            Text(Readout.size(entry.bytes)).monospacedDigit()
+            if entry.state == .trashed {
+                Button("Undo") { Task { await tidy.restore([entry]) } }.disabled(tidy.applying)
+            }
+        }
+    }
+
+    /// Skips carry no id of their own, and List rows need ids that are unique across all sections.
+    private struct SkipRow: Identifiable {
+        let id: String
+        let skip: TidyRun.Skip
+    }
+
+    private func rows(_ skips: [TidyRun.Skip], _ section: String) -> [SkipRow] {
+        skips.enumerated().map { SkipRow(id: "\(section)-\($0.offset)", skip: $0.element) }
+    }
+
+    private func skipRow(_ skip: TidyRun.Skip) -> some View {
+        let path = skip.finding.split(separator: "\u{1F}").last.map(String.init) ?? skip.finding
+        return VStack(alignment: .leading) {
+            Text(path.isEmpty ? "This run" : (path as NSString).abbreviatingWithTildeInPath).lineLimit(1)
+                .truncationMode(.middle).help(path)
+            Text(skip.reason).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+        }
     }
 }
 
@@ -971,7 +1152,7 @@ extension TidyAction {
         switch kind {
         case .trash: "Moves it to Trash. You can put it back from Activity."
         case .removeWorktree:
-            "Runs git worktree remove without --force, so Git refuses if anything changed. Activity keeps the command to recreate it."
+            "Moves the clean worktree to Trash with Git’s record of it, only if nothing changed since review. Undo puts both back."
         case .pruneWorktrees: "Removes Git’s records of worktrees that no longer exist. Files aren’t touched."
         case .command:
             "Runs \(arguments.first.map { ($0 as NSString).lastPathComponent } ?? "a vendor tool") with fixed arguments."

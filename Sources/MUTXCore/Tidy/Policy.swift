@@ -1,7 +1,8 @@
 import Darwin
 import Foundation
 
-/// The user's standing decisions. Stored as JSON so agents and people can read it.
+/// The user's standing decisions. Stored as JSON so agents and people can read it. Only values that differ from the
+/// defaults are written, so a hand-edited file stays short and later defaults reach everyone who never chose.
 package struct TidyPolicy: Codable, Sendable, Equatable {
     /// Master switch for unattended runs. Off until the user turns it on.
     package var automatic = false
@@ -13,6 +14,11 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     package var protected: [String] = []
     /// Hours an automatically trashed item stays in Trash before MUTX empties it. 0 leaves Trash alone.
     package var graceHours = 72
+    /// Rules a person has seen and accepted as automatic. A rule that is automatic only by default runs as review in
+    /// unattended runs until it is listed here, so a rule added in an update never acts on its own unannounced.
+    package var consented: [String] = []
+    /// Modes this build doesn't know, kept as written so saving never drops a newer version's choice.
+    private var unknownModes: [String: String] = [:]
     /// The home folder the built-in protections refer to. Not stored.
     package var home = NSHomeDirectory()
     /// `.mutx-keep` lookups, shared by copies of this policy. Not stored; `fresh()` starts a new one.
@@ -20,38 +26,63 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
 
     package static let hourRange = 1...(24 * 365)
     package static let graceRange = 0...(24 * 30)
+    static let defaultGraceHours = 72
 
     private enum CodingKeys: String, CodingKey {
-        case automatic, modes, hours, protected, graceHours
+        case automatic, modes, hours, protected, graceHours, consented
     }
 
     package init() {}
 
-    /// Tolerant decoding: unknown rule ids are kept, invalid modes are dropped and numbers are clamped.
+    /// Every key is optional. Unknown rule ids and modes are kept, numbers are clamped and relative or `..` paths are
+    /// dropped. A key with the wrong type fails the whole file, so a typo can't silently lift a protection.
     package init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        automatic = (try? values.decodeIfPresent(Bool.self, forKey: .automatic)) == true
-        let modes = (try? values.decodeIfPresent([String: String].self, forKey: .modes)) ?? [:]
+        automatic = try values.decodeIfPresent(Bool.self, forKey: .automatic) ?? false
+        let modes = try values.decodeIfPresent([String: String].self, forKey: .modes) ?? [:]
         self.modes = modes.compactMapValues(TidyMode.init(rawValue:))
-        let hours = (try? values.decodeIfPresent([String: Int].self, forKey: .hours)) ?? [:]
+        unknownModes = modes.filter { TidyMode(rawValue: $0.value) == nil }
+        let hours = try values.decodeIfPresent([String: Int].self, forKey: .hours) ?? [:]
         self.hours = hours.mapValues { $0.clamped(to: Self.hourRange) }
         // Keep the path as written and where it leads today, so a later or removed symlink can't unprotect it.
-        let protected = (try? values.decodeIfPresent([String].self, forKey: .protected)) ?? []
+        let protected = try values.decodeIfPresent([String].self, forKey: .protected) ?? []
         self.protected = Array(
             Set(protected.flatMap { [Self.normalized($0), Self.resolved($0)].compactMap { $0 } })
         ).sorted()
-        graceHours = ((try? values.decodeIfPresent(Int.self, forKey: .graceHours)) ?? 72).clamped(
-            to: Self.graceRange)
+        graceHours = (try values.decodeIfPresent(Int.self, forKey: .graceHours) ?? Self.defaultGraceHours)
+            .clamped(to: Self.graceRange)
+        consented = Array(Set(try values.decodeIfPresent([String].self, forKey: .consented) ?? [])).sorted()
+    }
+
+    /// Writes only what differs from the defaults.
+    package func encode(to encoder: any Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        if automatic { try values.encode(true, forKey: .automatic) }
+        let modes = unknownModes.merging(self.modes.mapValues(\.rawValue)) { _, known in known }
+        if !modes.isEmpty { try values.encode(modes, forKey: .modes) }
+        if !hours.isEmpty { try values.encode(hours, forKey: .hours) }
+        if !protected.isEmpty { try values.encode(protected, forKey: .protected) }
+        if graceHours != Self.defaultGraceHours { try values.encode(graceHours, forKey: .graceHours) }
+        if !consented.isEmpty { try values.encode(Array(Set(consented)).sorted(), forKey: .consented) }
     }
 
     package static func == (a: Self, b: Self) -> Bool {
         a.automatic == b.automatic && a.modes == b.modes && a.hours == b.hours && a.protected == b.protected
-            && a.graceHours == b.graceHours && a.home == b.home
+            && a.graceHours == b.graceHours && Set(a.consented) == Set(b.consented)
+            && a.unknownModes == b.unknownModes && a.home == b.home
     }
 
     package func mode(for rule: some TidyRule) -> TidyMode {
-        let chosen = modes[rule.id] ?? rule.defaultMode
+        // A mode this build can't read never widens what the rule may do.
+        let chosen = modes[rule.id] ?? (unknownModes[rule.id] == nil ? rule.defaultMode : .review)
         return chosen == .automatic && rule.safety.ceiling != .automatic ? .review : chosen
+    }
+
+    /// The mode unattended runs use. A rule that is automatic only by default needs the person's consent first.
+    package func unattendedMode(for rule: some TidyRule) -> TidyMode {
+        let mode = mode(for: rule)
+        guard mode == .automatic, modes[rule.id] == nil, !consented.contains(rule.id) else { return mode }
+        return .review
     }
 
     /// The same policy with no remembered `.mutx-keep` lookups. Acting uses this so a marker added after the survey counts.
@@ -139,32 +170,106 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
 
     package static func load(from url: URL = file) -> TidyPolicy { read(from: url).policy }
 
-    /// The saved policy, or the default with a reason when the file exists but can't be read. Never rewrites the file.
+    /// The saved policy, or the defaults with a reason when the file exists but can't be read. Never rewrites the
+    /// file: while it can't be read, `update` and `save` refuse, so the person's protections can't be overwritten.
     package static func read(from url: URL = file) -> (policy: TidyPolicy, problem: String?) {
-        let data: Data
-        do {
-            data = try Data(contentsOf: url)
-        } catch CocoaError.fileReadNoSuchFile {
-            return (TidyPolicy(), nil)
-        } catch {
-            return (
+        switch decode(url) {
+        case .success(let policy): (policy ?? TidyPolicy(), nil)
+        case .failure(let error):
+            (
                 TidyPolicy(),
-                "MUTX couldn’t read \(url.path), so it uses the defaults. \(error.localizedDescription)"
+                "\(url.lastPathComponent) couldn’t be read, so MUTX uses the defaults and won’t save changes until "
+                    + "you fix the file or reset it. \(error.localizedDescription)"
             )
-        }
-        do {
-            return (try JSONDecoder().decode(TidyPolicy.self, from: data), nil)
-        } catch {
-            return (TidyPolicy(), "\(url.path) isn’t valid JSON, so MUTX uses the defaults until it’s fixed.")
         }
     }
 
+    /// Nil for a missing file.
+    private static func decode(_ url: URL) -> Result<TidyPolicy?, any Error> {
+        do {
+            let data = try Data(contentsOf: url)
+            return .success(try JSONDecoder().decode(TidyPolicy.self, from: data))
+        } catch CocoaError.fileReadNoSuchFile {
+            return .success(nil)
+        } catch let error as DecodingError {
+            return .failure(Failure(describe(error)))
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private static func describe(_ error: DecodingError) -> String {
+        switch error {
+        case .typeMismatch(_, let context), .valueNotFound(_, let context), .keyNotFound(_, let context):
+            let key = context.codingPath.map(\.stringValue).joined(separator: ".")
+            return key.isEmpty ? "It isn’t a JSON object." : "“\(key)” has the wrong type."
+        case .dataCorrupted: return "It isn’t valid JSON."
+        @unknown default: return "It isn’t valid JSON."
+        }
+    }
+
+    /// Replaces the saved policy with this one, under the same lock as `update`.
     package func save(to url: URL = file) throws {
-        try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try encoder.encode(self).write(to: url, options: .atomic)
+        let policy = self
+        try Self.update(at: url) { $0 = policy }
+    }
+
+    /// Re-reads the saved policy, applies `change` and saves it while holding `policy.lock`, so edits from the app,
+    /// the CLI and MCP never overwrite each other. Refuses while the file exists but can't be read.
+    @discardableResult
+    package static func update(at url: URL = file, _ change: (inout TidyPolicy) -> Void) throws -> TidyPolicy {
+        try locked(url) {
+            var policy: TidyPolicy
+            switch decode(url) {
+            case .success(let saved): policy = saved ?? TidyPolicy()
+            case .failure(let error):
+                throw Failure(
+                    "\(url.lastPathComponent) couldn’t be read, so MUTX won’t change it. Fix it or reset it to the "
+                        + "defaults. \(error.localizedDescription)")
+            }
+            let before = policy
+            change(&policy)
+            if policy != before {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+                try encoder.encode(policy).write(to: url, options: .atomic)
+            }
+            return policy
+        }
+    }
+
+    /// Moves an unreadable policy file aside as `policy.invalid-<yyyyMMdd-HHmmss>.json`, so the defaults apply and
+    /// saving works again. Returns where the file went, or nil when there was nothing to reset.
+    @discardableResult
+    package static func reset(at url: URL = file, now: Date = Date()) throws -> URL? {
+        try locked(url) {
+            guard case .failure = decode(url) else { return nil }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.dateFormat = "yyyyMMdd-HHmmss"
+            let stem = url.deletingPathExtension().lastPathComponent + ".invalid-" + formatter.string(from: now)
+            let folder = url.deletingLastPathComponent()
+            for attempt in 0..<100 {
+                let target = folder.appending(path: stem + (attempt == 0 ? "" : "-\(attempt)") + ".json")
+                if renamex_np(url.path, target.path, UInt32(RENAME_EXCL)) == 0 { return target }
+                guard errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            }
+            throw Failure("MUTX couldn’t find a free name to keep the old policy under.")
+        }
+    }
+
+    /// Runs `body` holding `policy.lock` beside `url`. The CLI's `--protect` holds the same lock.
+    private static func locked<T>(_ url: URL, _ body: () throws -> T) throws -> T {
+        let folder = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let fd = open(
+            folder.appending(path: "policy.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        while flock(fd, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        return try body()
     }
 }
 

@@ -63,6 +63,7 @@ final class TidyFixture: Sendable {
             try FileManager.default.moveItem(at: url, to: target)
             return target
         }
+        executor.trashFolder = { _ in trash }
         return executor
     }
 
@@ -217,6 +218,13 @@ struct TidyEngineTests {
             })
 
         policy.automatic = true
+        // Automatic only by default: unattended runs wait for the person's consent.
+        let unconsented = await executor.apply(
+            plan, trigger: .scheduled, context: fixture.context(policy: policy))
+        #expect(unconsented.entries.isEmpty)
+        #expect(unconsented.skipped.filter { $0.reason == "This rule needs a person to review it." }.count == 2)
+
+        policy.consented = ["cache"]
         let on = await executor.apply(
             plan, trigger: .scheduled, context: fixture.context(policy: policy))
         #expect(on.entries.map(\.original) == [a.path])
@@ -326,6 +334,7 @@ struct TidyEngineTests {
         let executor = fixture.executor([rule])
         var policy = fixture.policy
         policy.automatic = true
+        policy.consented = ["scratch"]
         let automatic = try fixture.file("home/auto.tmp")
         let swapped = try fixture.file("home/swapped.tmp")
         let reviewed = try fixture.file("home/reviewed.tmp")
@@ -390,6 +399,7 @@ struct TidyEngineTests {
         review.found = [try fixture.finding(report, rule: "review")]
         var policy = fixture.policy
         policy.automatic = true
+        policy.consented = ["cache"]
         let executor = fixture.executor([cache, review])
 
         let (survey, run) = await executor.tidy(trigger: .scheduled, context: fixture.context(policy: policy))
@@ -410,7 +420,7 @@ struct TidyEngineTests {
         #expect(plain == fixture.home.appending(path: ".cache").path)
     }
 
-    @Test func worktreesAreRemovedOnlyWhenNothingIsLostAndRecordHowToRestore() async throws {
+    @Test func cleanWorktreesGoToTrashWithTheirGitFolderAndRecordHowToRestore() async throws {
         let fixture = try TidyFixture()
         let repository = try fixture.folder("home/repo")
         let git = Git(at: repository)
@@ -442,18 +452,28 @@ struct TidyEngineTests {
 
         var rule = StubRule(id: "worktrees", safety: .recoverable)
         rule.actions = [.removeWorktree]
-        func finding(_ url: URL, _ common: String) throws -> TidyFinding {
-            try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common]))
+        func finding(_ url: URL, _ common: String) async throws -> TidyFinding {
+            await WorktreeState.attached(
+                try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common])))
         }
         let findings = [
-            try finding(clean, common), try finding(dirty, common), try finding(secret, common),
-            try finding(detached, common),
+            try await finding(clean, common), try await finding(dirty, common),
+            try await finding(secret, common),
+            try await finding(detached, common),
         ]
         let run = await fixture.executor([rule]).apply(
             TidyPlan(findings: findings, created: Date()), trigger: .manual, context: fixture.context())
 
         let removed = Dictionary(uniqueKeysWithValues: run.entries.map { ($0.original, $0) })
         #expect(Set(removed.keys) == [clean.path, detached.path])
+        #expect(removed.values.allSatisfy { $0.state == .trashed && $0.trashed != nil })
+        // Git's record went to Trash with the folder, so the worktree isn't listed and nothing is left to prune.
+        let listed = String(
+            decoding: try await git.run(["worktree", "list", "--porcelain"], timeout: 10).out, as: UTF8.self)
+        #expect(!listed.contains(clean.path) && !listed.contains(detached.path) && listed.contains(dirty.path))
+        #expect(!FileManager.default.fileExists(atPath: common + "/worktrees/clean"))
+        let prunable = try await git.run(["worktree", "prune", "--dry-run", "--verbose"], timeout: 10)
+        #expect(prunable.out.isEmpty && prunable.err.isEmpty)
         #expect(removed[clean.path]?.restore == "git -C \(common) worktree add \(clean.path) agent/clean")
         #expect(removed[detached.path]?.restore == "git -C \(common) worktree add \(detached.path) \(orphan)")
         // The detached commit stays reachable, so the restore line keeps working after garbage collection.
@@ -466,6 +486,214 @@ struct TidyEngineTests {
         #expect(reasons[findings[2].id]?.hasPrefix("The worktree has ignored files") == true)
         #expect(FileManager.default.fileExists(atPath: dirty.appending(path: "draft.txt").path))
         #expect(FileManager.default.fileExists(atPath: secret.appending(path: "secret.env").path))
+    }
+
+    /// A clean linked worktree on branch `name`, made from a fresh repository with one commit of `files`.
+    private func repositoryWithWorktree(
+        _ fixture: TidyFixture, _ name: String, files: [String: String] = ["README": "hello"]
+    ) async throws -> (Git, URL, String) {
+        let repository = try fixture.folder("home/repo")
+        let git = Git(at: repository)
+        _ = try await git.run(["init", "-q", "-b", "main"], timeout: 10)
+        for (path, text) in files { try Data(text.utf8).write(to: repository.appending(path: path)) }
+        _ = try await git.run(["add"] + files.keys.sorted(), timeout: 10)
+        _ = try await git.run(["commit", "-qm", "Fixture"], timeout: 10)
+        let url = fixture.root.appending(path: "home/" + name)
+        _ = try await git.run(["worktree", "add", "-q", "-b", "agent/" + name, url.path], timeout: 10)
+        return (git, url, repository.appending(path: ".git").path)
+    }
+
+    private func worktreeRule() -> StubRule {
+        var rule = StubRule(id: "worktrees", safety: .recoverable)
+        rule.actions = [.removeWorktree]
+        return rule
+    }
+
+    private func listed(_ git: Git) async throws -> String {
+        String(
+            decoding: try await git.run(["worktree", "list", "--porcelain"], timeout: 10).out, as: UTF8.self)
+    }
+
+    @Test func aHeadChangeBetweenPlanAndActKeepsTheWorktree() async throws {
+        let fixture = try TidyFixture()
+        let (git, url, common) = try await repositoryWithWorktree(fixture, "moved")
+        let finding = await WorktreeState.attached(
+            try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common])))
+        #expect(WorktreeState.planned(finding) != nil)
+        _ = try await Git(at: url).run(["commit", "-q", "--allow-empty", "-m", "Later"], timeout: 10)
+
+        let run = await fixture.executor([worktreeRule()]).apply(
+            TidyPlan(findings: [finding], created: Date()), trigger: .manual, context: fixture.context())
+
+        #expect(run.entries.isEmpty)
+        #expect(run.skipped.map(\.reason) == ["Changed since review."])
+        #expect(FileManager.default.fileExists(atPath: url.appending(path: "README").path))
+        #expect(try await listed(git).contains(url.path))
+        // A removal planned without Git state is refused too.
+        let bare = try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common]))
+        let unplanned = await fixture.executor([worktreeRule()]).apply(
+            TidyPlan(findings: [bare], created: Date()), trigger: .manual, context: fixture.context())
+        #expect(
+            unplanned.skipped.first?.reason.hasPrefix("MUTX didn’t record this worktree’s Git state") == true)
+    }
+
+    @Test func aWorktreeHoldingOnlyRebuildableIgnoredFilesGoesToTrash() async throws {
+        let fixture = try TidyFixture()
+        let (git, url, common) = try await repositoryWithWorktree(
+            fixture, "built",
+            files: [
+                "README": "hello", "project.yml": "name: App\n",
+                ".gitignore": ".astro/\n*.egg-info/\nout/\nnode_modules\n*.xcodeproj/\n.DS_Store\n",
+            ])
+        // The same entries the worktree rules count as rebuildable: framework caches, Python metadata, build output,
+        // an XcodeGen project beside its manifest, and node_modules linked to the main checkout's.
+        for path in [
+            ".astro/content.json", "tool.egg-info/PKG-INFO", "out/index.html", "App.xcodeproj/project.pbxproj",
+        ] {
+            _ = try fixture.file("home/built/" + path)
+        }
+        _ = try fixture.file("home/repo/node_modules/a/index.js")
+        try FileManager.default.createSymbolicLink(
+            at: url.appending(path: "node_modules"),
+            withDestinationURL: fixture.root.appending(path: "home/repo/node_modules"))
+        let finding = await WorktreeState.attached(
+            try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common])))
+
+        let run = await fixture.executor([worktreeRule()]).apply(
+            TidyPlan(findings: [finding], created: Date()), trigger: .manual, context: fixture.context())
+
+        #expect(run.skipped.map(\.reason) == [])
+        #expect(run.entries.map(\.original) == [url.path])
+        #expect(!(try await listed(git).contains(url.path)))
+        // Only the link went to Trash; the main checkout's dependencies stay.
+        #expect(
+            FileManager.default.fileExists(
+                atPath: fixture.root.appending(path: "home/repo/node_modules/a").path))
+    }
+
+    @Test func aFailedMoveToTrashLeavesGitsRecordIntact() async throws {
+        let fixture = try TidyFixture()
+        let (git, url, common) = try await repositoryWithWorktree(fixture, "stuck")
+        let finding = await WorktreeState.attached(
+            try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common])))
+        var executor = fixture.executor([worktreeRule()])
+        executor.trash = { _ in throw CocoaError(.fileWriteNoPermission) }
+
+        let run = await executor.apply(
+            TidyPlan(findings: [finding], created: Date()), trigger: .manual, context: fixture.context())
+
+        #expect(run.entries.isEmpty && run.skipped.count == 1)
+        #expect(FileManager.default.fileExists(atPath: common + "/worktrees/stuck/HEAD"))
+        #expect(try await listed(git).contains(url.path))
+        let status = try await Git(at: url).run(["status", "--porcelain"], timeout: 10)
+        #expect(status.out.isEmpty)
+        // It got as far as acting, so the report lists it as failed rather than kept.
+        #expect(await TidyJournal(directory: fixture.support).failures(of: run.id) == [finding.id])
+    }
+
+    @Test func undoReturnsTheWorktreeToGitAndRedoMovesItAgain() async throws {
+        let fixture = try TidyFixture()
+        let (git, url, common) = try await repositoryWithWorktree(fixture, "undone")
+        let finding = await WorktreeState.attached(
+            try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common])))
+        let executor = fixture.executor([worktreeRule()])
+        let run = await executor.apply(
+            TidyPlan(findings: [finding], created: Date()), trigger: .manual, context: fixture.context())
+        let entry = try #require(run.entries.first)
+        #expect(!(try await listed(git).contains(url.path)))
+
+        #expect(await executor.restore([entry]).isEmpty)
+        #expect(try await listed(git).contains(url.path))
+        let status = try await Git(at: url).run(["status", "--porcelain", "--branch"], timeout: 10)
+        #expect(String(decoding: status.out, as: UTF8.self) == "## agent/undone\n")
+        let journal = TidyJournal(directory: fixture.support)
+        #expect(await journal.runs().first?.entries.first?.state == .restored)
+        #expect(await journal.redoable([entry.id]))
+
+        let again = await executor.redo([entry], context: fixture.context())
+        #expect(again.entries.count == 1 && again.skipped.isEmpty)
+        #expect(!(try await listed(git).contains(url.path)))
+        #expect(!FileManager.default.fileExists(atPath: url.path))
+        #expect(await executor.restore(again.entries).isEmpty)
+        #expect(try await listed(git).contains(url.path))
+    }
+
+    @Test func undoNeverReplacesAWorktreeMadeSince() async throws {
+        let fixture = try TidyFixture()
+        let (git, url, common) = try await repositoryWithWorktree(fixture, "reused")
+        let finding = await WorktreeState.attached(
+            try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common])))
+        let executor = fixture.executor([worktreeRule()])
+        let run = await executor.apply(
+            TidyPlan(findings: [finding], created: Date()), trigger: .manual, context: fixture.context())
+        let entry = try #require(run.entries.first)
+        _ = try await git.run(["worktree", "add", "-q", "--detach", url.path], timeout: 10)
+
+        let failures = await executor.restore([entry])
+        #expect(failures[entry.id] != nil)
+        let head = try await Git(at: url).run(["status", "--porcelain", "--branch"], timeout: 10)
+        #expect(String(decoding: head.out, as: UTF8.self).hasPrefix("## HEAD (no branch)"))
+        #expect(FileManager.default.fileExists(atPath: try #require(entry.trashed)))
+    }
+
+    @Test func freshWorktreeFoldersAreNeitherReportedNorTouched() async throws {
+        let fixture = try TidyFixture()
+        let folder = try fixture.folder("home/fresh-worktree")
+        var rule = StubRule(id: "orphans")
+        rule.group = .worktrees
+        rule.found = [try fixture.finding(folder, rule: "orphans")]
+        var survey = await TidyEngine.survey(fixture.context(), rules: [rule], seconds: 5)
+        #expect(survey.findings.isEmpty)
+
+        var executor = fixture.executor([rule])
+        executor.clock = { Date() }
+        let run = await executor.apply(
+            TidyPlan(findings: rule.found, created: Date()), trigger: .manual, context: fixture.context())
+        #expect(run.skipped.map(\.reason) == ["It was created less than an hour ago."])
+        #expect(FileManager.default.fileExists(atPath: folder.path))
+
+        rule.group = .temporary
+        survey = await TidyEngine.survey(fixture.context(), rules: [rule], seconds: 5)
+        #expect(survey.findings.count == 1)
+    }
+
+    @Test func aCrashBetweenActingAndRecordingIsReconciledByIdentity() async throws {
+        let fixture = try TidyFixture()
+        let journal = TidyJournal(directory: fixture.support)
+        var run = TidyRun(id: "crashed", trigger: .scheduled, started: Date())
+        try await journal.begin(run)
+        let moved = try fixture.file("home/scratch/moved.log", "moved")
+        let untouched = try fixture.file("home/scratch/untouched.log")
+        let vanished = try fixture.file("home/scratch/vanished.log")
+        for (id, url) in [("a", moved), ("b", untouched), ("c", vanished)] {
+            try await journal.intend(
+                TidyJournal.Intent(
+                    id: id, run: run.id, finding: "scratch\u{1F}" + url.path, rule: "scratch", bytes: 7,
+                    unattended: true, target: TidyJournal.Spot(url)))
+        }
+        try await journal.intend(
+            TidyJournal.Intent(id: "d", run: run.id, finding: "vendor\u{1F}uv cache prune"))
+        // The process died after these moves, before recording them.
+        let trashed = fixture.trash.appending(path: "moved.log")
+        try FileManager.default.moveItem(at: moved, to: trashed)
+        try FileManager.default.removeItem(at: vanished)
+
+        #expect(await journal.reconcile(trash: { _ in fixture.trash }) == 4)
+        #expect(await journal.reconcile(trash: { _ in fixture.trash }) == 0)
+
+        run = try #require(await TidyJournal(directory: fixture.support).runs().first)
+        let entry = try #require(run.entries.first)
+        #expect(run.entries.count == 1 && entry.original == moved.path && entry.trashed == trashed.path)
+        #expect(entry.state == .trashed && entry.bytes == 7)
+        let reasons = Dictionary(uniqueKeysWithValues: run.skipped.map { ($0.finding, $0.reason) })
+        #expect(reasons["scratch\u{1F}" + untouched.path] == "MUTX stopped before acting on this item.")
+        #expect(reasons["scratch\u{1F}" + vanished.path]?.hasSuffix("isn’t in Trash.") == true)
+        #expect(
+            await journal.failures(of: "crashed")
+                == ["scratch\u{1F}" + vanished.path, "vendor\u{1F}uv cache prune"])
+
+        try await journal.restore(entry)
+        #expect(try String(contentsOf: moved, encoding: .utf8) == "moved")
     }
 
     @Test func worktreeActionsMustMatchTheRuleAndTheRepository() async throws {
@@ -624,6 +852,7 @@ struct TidyEngineTests {
         let fixture = try TidyFixture()
         var policy = fixture.policy
         policy.automatic = true
+        policy.consented = ["scratch"]
         let item = try fixture.file("home/auto.tmp")
         var rule = StubRule(id: "scratch")
         rule.found = [try fixture.finding(item, rule: "scratch")]
