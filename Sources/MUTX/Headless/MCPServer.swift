@@ -55,7 +55,7 @@ enum MCPServer {
             [
                 "name": "explain_path",
                 "description":
-                    "Explain an absolute path: which rules cover it, whether it is protected or held by a process, and any finding for it.",
+                    "Explain an absolute path: which rules cover it, whether it is protected or held by a process, any finding for it, and what the user corrected there (items they put back or protected, and where a rule now asks first).",
                 "annotations": reading,
                 "inputSchema": schema(["path": ["type": "string"]], required: ["path"]),
             ],

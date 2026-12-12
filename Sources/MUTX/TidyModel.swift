@@ -38,6 +38,8 @@ struct TidyOverview {
     let rules: [RuleStatus]
     let automatic: Int64
     let review: Int64
+    /// Findings of automatic rules that the person's corrections hold for review, with why, by finding id.
+    let held: [String: String]
 
     init(rules: [any TidyRule], policy: TidyPolicy, survey: TidySurvey?) {
         let outcomes = Dictionary(
@@ -49,8 +51,18 @@ struct TidyOverview {
                 rule: rule, mode: mode, findings: (outcome?.findings ?? []).sorted { $0.bytes > $1.bytes },
                 problem: outcome?.problem)
         }
-        automatic = self.rules.filter { $0.mode == .automatic }.reduce(0) { $0 &+ $1.bytes }
-        review = self.rules.filter { $0.mode == .review }.reduce(0) { $0 &+ $1.bytes }
+        let held = Dictionary(
+            self.rules.filter { $0.mode == .automatic }.flatMap(\.findings).compactMap { finding in
+                policy.held(finding).map { (finding.id, $0) }
+            }, uniquingKeysWith: { first, _ in first })
+        self.held = held
+        let active = self.rules.filter { $0.mode != .off }.flatMap(\.findings)
+        automatic = Self.automatic(self.rules, held).reduce(0) { $0 &+ $1.bytes }
+        review = active.reduce(0) { $0 &+ $1.bytes } &- automatic
+    }
+
+    private static func automatic(_ rules: [RuleStatus], _ held: [String: String]) -> [TidyFinding] {
+        rules.filter { $0.mode == .automatic }.flatMap(\.findings).filter { held[$0.id] == nil }
     }
 
     /// Rules that would run unattended by default but the person has never seen as automatic. Pinned to review
@@ -88,7 +100,13 @@ struct TidyOverview {
 
     var total: Int64 { automatic &+ review }
     var findings: [TidyFinding] { rules.flatMap(\.findings) }
-    var automaticFindings: [TidyFinding] { rules.filter { $0.mode == .automatic }.flatMap(\.findings) }
+    var automaticFindings: [TidyFinding] { Self.automatic(rules, held) }
+    /// What a person decides on: findings of review rules and those corrections hold back.
+    var reviewFindings: [TidyFinding] {
+        rules.flatMap { status in
+            status.findings.filter { status.mode == .review || held[$0.id] != nil }
+        }
+    }
 
     func group(_ group: TidyGroup) -> [RuleStatus] { rules.filter { $0.rule.group == group } }
 
@@ -462,12 +480,34 @@ final class TidyModel {
         update { $0.hours[rule.id] = hours == rule.defaultHours ? nil : hours }
     }
 
+    /// Protecting what a rule found corrects that rule.
     func protect(_ path: String) {
+        let before = policy
+        let findings = survey?.findings ?? []
         let saved = update { policy in
             guard !policy.protects(URL(filePath: path)) else { return }
             policy.protected.append(path)
+            policy.correct(protecting: path, findings: findings, date: .now)
         }
-        if saved { notice = "MUTX will leave \((path as NSString).abbreviatingWithTildeInPath) alone." }
+        if saved {
+            notice =
+                "MUTX will leave \((path as NSString).abbreviatingWithTildeInPath) alone."
+                + demotions(since: before)
+        }
+    }
+
+    /// Forgets what the person corrected, for one rule or every rule.
+    func forgetCorrections(of rule: String? = nil) {
+        update { $0.forgetCorrections(of: rule) }
+    }
+
+    /// Where a rule asks first since `before` because of the person's corrections, as sentences. Empty when nowhere.
+    private func demotions(since before: TidyPolicy) -> String {
+        let known = Set(before.demotions.map { [$0.rule, $0.scope.lowercased()] })
+        return policy.demotions.filter { !known.contains([$0.rule, $0.scope.lowercased()]) }.map { demotion in
+            " \(TidyEngine.rule(demotion.rule)?.title ?? demotion.rule) now asks before acting in "
+                + "\(TidyPolicy.place(demotion.scope)): you corrected it \(demotion.corrections) times there."
+        }.joined()
     }
 
     func unprotect(_ path: String) {
@@ -515,12 +555,16 @@ final class TidyModel {
     func restore(_ entries: [TidyEntry]) async {
         guard !applying, !entries.isEmpty else { return }
         applying = true
+        let before = policy
         let failures = await actions.restore(entries)
         applying = false
+        // Putting items back records corrections in the policy.
+        (policy, policyProblem) = TidyPolicy.read(from: policyFile)
         notice =
-            failures.isEmpty
-            ? "Put back \(entries.count) \(entries.count == 1 ? "item" : "items")."
-            : "\(failures.count) couldn’t be put back. \(failures.values.sorted()[0])"
+            (failures.isEmpty
+                ? "Put back \(entries.count) \(entries.count == 1 ? "item" : "items")."
+                : "\(failures.count) couldn’t be put back. \(failures.values.sorted()[0])")
+            + demotions(since: before)
         await reloadJournal()
         refresh()
     }

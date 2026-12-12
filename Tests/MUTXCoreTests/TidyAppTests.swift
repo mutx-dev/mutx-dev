@@ -269,6 +269,28 @@ struct TidyModelTests {
         #expect(model.banner == nil)
         #expect(try String(contentsOf: item, encoding: .utf8) == "a")
     }
+
+    @Test func puttingTwoItemsBackSaysWhereTheRuleNowAsksFirst() async throws {
+        let fixture = try TidyFixture()
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = model(fixture, rules: [StubRule(id: "scratch")], defaults: defaults)
+        let first = try fixture.file("home/scratch/first.log")
+        let second = try fixture.file("home/scratch/second.log")
+        let run = try #require(
+            await model.apply(
+                [try fixture.finding(first, rule: "scratch"), try fixture.finding(second, rule: "scratch")],
+                report: false))
+
+        await model.restore(run.entries)
+
+        #expect(model.policy.corrections["scratch"]?.count == 2)
+        #expect(model.notice?.hasPrefix("Put back 2 items. scratch now asks before acting in ") == true)
+        #expect(model.notice?.hasSuffix(": you corrected it 2 times there.") == true)
+        model.forgetCorrections(of: "scratch")
+        #expect(model.policy.corrections.isEmpty)
+    }
 }
 
 struct TidyOverviewTests {
@@ -302,6 +324,14 @@ struct TidyOverviewTests {
         #expect(overview.automaticFindings.count == 2)
         #expect(overview.group(.temporary).map(\.id) == ["scratch", "quiet"])
         #expect(TidyOverview(rules: rules, policy: policy, survey: nil).total == 0)
+
+        // An item the person put back waits for them even though its rule is automatic.
+        policy.correct("scratch", .restored, path: "/tmp/b", scope: "/tmp", date: .now)
+        let corrected = TidyOverview(rules: rules, policy: policy, survey: survey)
+        #expect(corrected.automatic == 10 && corrected.review == 1130)
+        #expect(corrected.automaticFindings.map(\.title) == ["a"])
+        #expect(corrected.reviewFindings.map(\.title) == ["b", "c", "d"])
+        #expect(corrected.held.values.first?.hasPrefix("You restored this on ") == true)
     }
 
     @Test func reclaimedBinsSeparateRunsAndDropRestoredItems() throws {

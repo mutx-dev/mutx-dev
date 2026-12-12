@@ -251,6 +251,12 @@ package actor TidyJournal {
         return same && (try? FileManager.default.removeItem(at: target)) != nil
     }
 
+    /// The common Git directory of the repository a worktree entry belonged to, recorded when MUTX removed it.
+    func repository(of id: String) -> String? {
+        refresh()
+        return items[id]?.admin?.common
+    }
+
     /// Finding ids in `run` that MUTX tried to act on but couldn't. Other skips were refused before acting.
     package func failures(of run: String) -> Set<String> {
         refresh()
