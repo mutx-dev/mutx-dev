@@ -158,7 +158,25 @@ code, .gain { font: 14px var(--mono); letter-spacing: -.015em }
 .mixer input:checked { background: #238a61 }
 .mixer input:checked::after { transform: translateX(15px) }
 .source { border-top: 1px solid #ffffff20; padding-top: 26px; margin-top: 0 }
-.guide .eyebrow { color: var(--secondary) }
+.projects {
+  display: grid;
+  grid-template-columns: minmax(0, .86fr) minmax(0, 1.24fr);
+  align-items: center;
+  gap: clamp(36px, 5vw, 84px);
+  padding-block: clamp(70px, 8vw, 128px);
+  border-bottom: 1px solid var(--rule);
+}
+.projects .about p, .projects .eyebrow, .guide .eyebrow { color: var(--secondary) }
+.projects h2 { font-size: clamp(43px, 4.5vw, 68px); text-wrap: balance }
+.workspace-shot {
+  display: block;
+  overflow: hidden;
+  border-radius: clamp(9px, 1.2vw, 16px);
+  box-shadow: 0 1px 3px #20201812, 0 14px 29px -7px #20201819, 0 36px 62px -27px #20201847;
+  cursor: zoom-in;
+}
+.workspace-shot img { width: 100%; height: auto }
+.answers code { font: .9em var(--mono) }
 details { border-bottom: 1px solid var(--rule) }
 details:first-child { border-top: 1px solid var(--rule) }
 summary { font-size: 19px; font-weight: 545; list-style: none; line-height: 1.35; padding: 22px 0; display: flex; align-items: center; justify-content: space-between; gap: 20px; cursor: pointer; letter-spacing: -.035em }
@@ -185,6 +203,9 @@ footer nav { font-size: inherit; font-weight: 430 }
   figcaption { gap: 15px; font-size: 13px }
 }
 @media (max-width: 800px) {
+  .projects { grid-template-columns: minmax(0, 1fr); gap: 35px; padding-block: 62px }
+  .projects .about p { max-width: 535px }
+  .projects h2 br { display: none }
   .intro { flex-direction: column; align-items: start; gap: 25px }
   h1 { font-size: clamp(64px, 13.5vw, 96px) }
   .pitch { padding: 0; width: 100% }
@@ -201,6 +222,16 @@ footer nav { font-size: inherit; font-weight: 430 }
   #caption { order: 3; width: 100%; min-height: 3em }
 }
 @media (max-width: 660px) {
+  .workspace-shot { position: relative; height: 305px; border-radius: 12px }
+  .workspace-shot img { width: 1100px; max-width: none; position: absolute; transform: translate(-24.5%, -18%) }
+  .workspace-shot::after {
+    content: "";
+    position: absolute;
+    inset: 0 0 0 auto;
+    width: 55px;
+    background: linear-gradient(90deg, transparent, #fcfcfb);
+    pointer-events: none;
+  }
   .wrap, .product { width: calc(100% - 44px) }
   header { min-height: 68px }
   .brand { font-size: 17px; gap: 6px }

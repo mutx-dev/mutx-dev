@@ -88,6 +88,20 @@
       </div>
     </section>
 
+    <section class="projects wrap" id="workspace" aria-labelledby="workspace-title">
+      <div class="about">
+        <div class="eyebrow"><span class="pulse"></span> Workspace</div>
+        <h2 id="workspace-title">Where did that<br> branch go<span>?</span></h2>
+        <p>Point MUTX at your code folders once. It groups each project with its worktrees, even the detached ones tucked away by Codex.</p>
+        <p>When Claude Code creates another worktree, it shows up alongside the others. Pick two in order and rehearse them together.</p>
+        <p>Connect GitHub if you like. Browse your repositories, see what’s already on this Mac and clone a selection in one go.</p>
+      </div>
+      <a href="/workspace.webp" class="workspace-shot" aria-label="Open the full-size workspace screenshot">
+        <img src="/workspace.webp" width="2340" height="1520" loading="lazy"
+          alt="MUTX showing a sample workspace with local projects, pinned repositories and linked worktrees ready to select in order.">
+      </a>
+    </section>
+
     <section class="guide wrap" id="guide" aria-labelledby="guide-title">
       <div>
         <div class="eyebrow">MUTX / Field guide</div>
@@ -97,7 +111,12 @@
         <details open>
           <summary>How do I try it?</summary>
           <p>Drag MUTX into Applications. Choose <b>Try a sample</b> and press <kbd>⌘</kbd> <kbd>↩</kbd> to review and run the sample check. Select <b>Review Pair</b> to see the two edits side by side. The sample uses a real Git repository and a shell test.</p>
-          <p>For your own project, drop a Git folder into MUTX. Choose a base commit, add branches or worktrees, then drag to change their order. You’ll need Git 2.43 or newer.</p>
+          <p>For your own projects, choose <b>Find my projects…</b> or drop a Git folder into MUTX. Choose a base commit, add branches or worktrees, then drag to change their order. You’ll need Git 2.43 or newer.</p>
+        </details>
+        <details>
+          <summary>How do I connect GitHub?</summary>
+          <p>Install <a href="https://cli.github.com/">GitHub CLI</a> and sign in with <code>gh auth login</code> in Terminal. Choose <b>File → Manage Workspace</b>, then <b>Include GitHub repositories</b>. Select projects and a folder for your clones. MUTX keeps each owner’s projects together and skips existing destinations.</p>
+          <p>Local discovery works without GitHub. Select parent folders once and press <kbd>⌘</kbd> <kbd>L</kbd> to come back. New repositories appear after their first commit. You can also add a folder that would normally be skipped, such as a hidden worktree directory.</p>
         </details>
         <details>
           <summary>Which changes are included?</summary>
@@ -116,8 +135,13 @@
         </details>
         <details id="privacy">
           <summary>What does MUTX write or send?</summary>
-          <p>Rehearsals use private temporary Git data. MUTX leaves your worktrees, refs and indexes alone. It never pushes code or fetches a remote. You decide whether to export a patch or copy a report.</p>
-          <p>The Mac app has no account, analytics or code upload. It stores preferences and recent folder paths locally. Clear recents in Settings or the File menu. Commands and results stay in the current session. A command you choose to run can make its own network requests.</p>
+          <p>Rehearsals use private temporary Git data and leave worktrees, refs and indexes alone. The app has no analytics or code upload. Commands you choose to run have your Mac permissions and can use the network.</p>
+          <p>MUTX saves preferences, folder paths, pins and recent repositories locally. Clear your workspace in the File menu and recents in Settings. Commands and check results stay in the current session.</p>
+          <p>If you enable GitHub, its CLI requests a repository list when you connect, at launch, on refresh and every 15 minutes while MUTX is open. The list stays in memory. Only repositories you select get cloned. Turn GitHub off in <b>Manage Workspace</b>.</p>
+        </details>
+        <details>
+          <summary>Is MUTX open source?</summary>
+          <p>Yes. The <a href="https://github.com/mutx-dev/mutx-dev">Mac app and website</a> are available under the <a href="https://github.com/mutx-dev/mutx-dev/blob/main/LICENSE">Apache License 2.0</a>. Build the app from source with Xcode or download a signed and notarized release. No subscription or account is required.</p>
         </details>
         <details>
           <summary>Where is the original MUTX?</summary>
@@ -128,7 +152,7 @@
 
     <section class="get wrap" id="get" aria-label="Get MUTX">
       <img src="/icon.png" alt="" width="100" height="100">
-      <div><h2>MUTX for Mac</h2><p>Signed and notarized &nbsp;·&nbsp; Apple silicon &amp; Intel</p></div>
+      <div><h2>MUTX for Mac</h2><p>Open source &nbsp;·&nbsp; Signed and notarized</p></div>
       <a class="download" href="/download/macos"><svg aria-hidden="true"><use href="#download"/></svg>Download for Mac</a>
     </section>
   </main>

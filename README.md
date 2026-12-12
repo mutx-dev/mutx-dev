@@ -1,6 +1,6 @@
 # MUTX for Mac
 
-**Rehearse the merge.** Two agents’ changes can pass on their own and fail together. MUTX lets you combine Git worktrees on your Mac, run a check against the result and isolate a failing pair. Even the edits nobody has committed yet.
+**Rehearse the merge.** Two agents’ changes can pass on their own and fail together. MUTX is an open-source Mac app that combines Git worktrees, runs a check against the result and isolates a failing pair. It includes edits that nobody has committed yet.
 
 [Download for Mac](https://mutx.dev/download/macos) · [Try the interactive sample](https://mutx.dev/#sample) · [Release notes and checksums](https://github.com/mutx-dev/mutx-dev/releases/latest)
 
@@ -15,9 +15,19 @@ Install the universal app on macOS 14 or newer. You’ll need Git 2.43 or newer,
 3. Choose **Review Pair** to see the two changes side by side. Return to **Checks** and open **Alternatives** to test the rest without each member of the pair. Use a passing result to continue with that selection.
 4. Add **mix/soft-voice** alongside **mix/vocals** to see a Git conflict. MUTX shows the conflict and stops before running code.
 
-## Bring your own work
+## Build your workspace
 
-Drop a local repository into MUTX, open one with **⌘O** or run `open -a MUTX .` inside a checkout. Work can come from Codex, Claude Code, T3 Code, your editor or a teammate. All MUTX needs is Git.
+1. Choose **Find my projects…** on first launch or press **⌘L**. Select the folders where you keep code. MUTX groups each repository with its linked worktrees, including detached Codex checkouts and worktrees outside those folders.
+2. Optionally install [GitHub CLI](https://cli.github.com/) and run `gh auth login --hostname github.com`. Enable **Include GitHub repositories** to browse the repositories your account can access. Filter by owner, select one or many and pick a destination. Each clone goes in `owner/repository`. Existing folders stay untouched.
+3. Search by project, path or branch. Pin frequently used projects. Select worktrees in order and choose **Rehearse**. With live refresh on, a new project or linked worktree appears automatically once it has a commit.
+
+MUTX skips hidden directories, common build and dependency folders and symbolic links during discovery. You can explicitly add an individual project or a hidden worktree root. Use **File → Manage Workspace** to change folders or disconnect GitHub. Clearing the workspace leaves all files on your Mac.
+
+![A sample workspace in MUTX with linked worktrees grouped under their repositories.](Site/workspace.webp)
+
+## Rehearse a change
+
+You can also drop a local repository into MUTX, open one with **⌘O** or run `open -a MUTX .` inside a checkout. Keep working in Codex, Claude Code, T3 Code or your editor.
 
 | You choose | What MUTX does |
 | --- | --- |
@@ -34,14 +44,16 @@ With live refresh enabled, MUTX watches selected working folders and local Git r
 A pass belongs to a particular command, set of inputs and Git tree. A failure at the base can mean the environment needs setup. A failure on a pair tells you which combination reproduced the problem. A flaky test or a third input can still matter.
 
 - **Commands run with your Mac permissions.** A temporary folder keeps ordinary build products separate. It is not a sandbox. Commands can access other files, use the network and have side effects. Run trusted code only. Every run, including a comparison, gets a fresh copy.
-- **Bring the setup the project needs.** Checks use `/bin/zsh -f -o pipefail` with a minimal environment, standard macOS and Homebrew paths, and a ten-minute limit per run. Git metadata, untracked dependencies, ignored build products and submodule contents are absent. Include setup in your command as needed.
+- **Bring the setup the project needs.** Checks use `/bin/zsh -f -o pipefail` with a minimal environment, standard macOS and Homebrew paths, and a ten-minute limit per run. Git metadata, untracked dependencies, ignored build products and submodule contents are absent. Include setup in your command as needed. Background helpers in the check’s process group are stopped when the command exits.
 - **Comparison is bounded.** For up to six inputs, failure isolation takes at most 22 additional runs. The two alternatives each leave one member of a failing pair out, reusing already tested combinations where possible. MUTX won’t label an untested alternative as passing.
 - **Local Git has the last word.** Rehearsals use Git’s merge engine, built-in attributes and locally available objects. No fetch, push, checkout or merge into your branches. External merge drivers, clean/smudge filters, Git LFS downloads and custom Git configuration aren’t reproduced. A repository with special tooling may produce a different result in its normal environment. Split indexes and unresolved working trees require commit-only mode.
 - **Review before sharing.** Reports include repository and branch names, object IDs, selected paths and check outcomes. The command is optional. Output and file contents stay out of the report. An exported patch contains actual changes, including any new files you selected.
 
 ## Local by design
 
-No account, provider integration, analytics, backend or background service. MUTX stores preferences and up to ten recent folder paths locally. Clear them from **File → Open Recent** or **Settings**. Check commands, output, selections and review history stay in the current repository session. Temporary Git data is cleaned up on close and normal quit. Large repositories and copies across volumes may require additional disk space.
+Local projects work offline without a MUTX account. There is no analytics service or background daemon. MUTX stores preferences, selected folders, pins and up to ten recent folder paths on your Mac. Clear recents from **File → Open Recent** or **Settings**. Check commands, output, selections and review history stay in the current repository session. Temporary Git data is cleaned up on close and normal quit. Large repositories and copies across volumes may require additional disk space.
+
+Optional GitHub access uses the signed-in GitHub CLI. While enabled, MUTX requests the [repository list](https://docs.github.com/en/rest/repos/repos#list-repositories-for-the-authenticated-user) when you connect, at launch, on refresh and every 15 minutes while open. It keeps names, visibility and archive status in memory. MUTX contacts GitHub to clone only repositories you select. It doesn’t upload your projects, store a GitHub token or receive your agent conversations.
 
 ## Build and contribute
 
@@ -55,8 +67,12 @@ open dist/debug/MUTX.app --args --sample
 
 See [Contributing](CONTRIBUTING.md) for tooling, release verification and site development. [Report an issue](https://github.com/mutx-dev/mutx-dev/issues) with a small reproducible example and remove private project details.
 
+## License
+
+MUTX 2 is open source under the [Apache License 2.0](LICENSE). The site bundles [Geist](Site/fonts/LICENSE.txt) under the SIL Open Font License. Earlier releases keep their original license terms.
+
 ## Looking for MUTX 1.x?
 
 The original control plane, dashboard, CLI, SDK and desktop shell are preserved on [legacy/control-plane-1.x](https://github.com/mutx-dev/mutx-dev/tree/legacy/control-plane-1.x). Version 2 is a new Mac application. It has no connection to earlier accounts or services and does not migrate them.
 
-[Business Source License 1.1](LICENSE) · [Trademark policy](TRADEMARKS.md) · [Code of conduct](code_of_conduct.md)
+[Trademark policy](TRADEMARKS.md) · [Code of conduct](code_of_conduct.md)
