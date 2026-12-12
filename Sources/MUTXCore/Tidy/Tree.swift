@@ -86,7 +86,9 @@ extension TidyContext {
             !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
         else { return "The path isn’t absolute." }
         let fd = open(path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK)
-        guard fd >= 0 else { return errno == ELOOP ? "The path contains a symbolic link." : "It can’t be opened." }
+        guard fd >= 0 else {
+            return errno == ELOOP ? "The path contains a symbolic link." : "It can’t be opened."
+        }
         var st = stat()
         let owned = fstat(fd, &st) == 0 && st.st_uid == geteuid()
         close(fd)

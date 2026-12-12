@@ -38,6 +38,9 @@ package struct WorktreeRecord: Sendable, Identifiable, Hashable {
     package let lockReason: String?
     /// Modified, staged or untracked files that aren't ignored, submodules included.
     package let dirty: Bool
+    /// Ignored files and folders that `git worktree remove` would delete but that aren't known build output,
+    /// or that contain a Git checkout. "…" stands for entries MUTX couldn't check.
+    package let unrebuildable: [String]
     /// Commits reachable from HEAD that no remote-tracking ref contains.
     package let unpushed: Int
     /// The default branch landing is measured against, such as "origin/main". Nil when none exists.
@@ -50,7 +53,10 @@ package struct WorktreeRecord: Sendable, Identifiable, Hashable {
     package let bytes: Int64
     /// False when the tree walk stopped early, so `bytes` and `lastActivity` are lower bounds.
     package let measured: Bool
-    package let holder: Liveness.Holder?
+    /// The checkout folder's identity and its HEAD and index files' identities, captured before inspection.
+    package let fingerprint: String?
+    package let stamp: String
+    package var holder: Liveness.Holder?
 
     package var id: String { path.path }
     package var name: String { branch ?? head.shortHash }
@@ -65,6 +71,7 @@ package struct WorktreeOrphan: Sendable, Identifiable, Hashable {
     package let bytes: Int64
     package let lastActivity: Date?
     package let measured: Bool
+    package let fingerprint: String?
     package var id: String { path.path }
 }
 
@@ -72,14 +79,18 @@ package struct WorktreeSurvey: Sendable {
     package struct Prunable: Sendable, Hashable {
         package let commonDir: URL
         package let mainCheckout: URL
-        /// Registered paths Git reports as prunable. Locked entries are never prunable.
+        /// Registered paths Git reports as prunable whose folders are gone for good, and their admin entry names
+        /// under `worktrees/`. Locked entries and paths on a volume that isn't mounted are left out.
         package let paths: [String]
+        package let ids: [String]
+        /// Identity of the `worktrees` admin folder, captured before listing.
+        package let fingerprint: String?
     }
     /// Linked worktrees, most bytes first. Main checkouts, bare repositories and submodules are not listed.
     package let records: [WorktreeRecord]
     package let orphans: [WorktreeOrphan]
     package let prunable: [Prunable]
-    /// Checkouts or repositories that couldn't be inspected in time or at all.
+    /// Checkouts or repositories that couldn't be inspected in time or at all. The UI shows this beside `records`.
     package let skipped: Int
 }
 
@@ -88,25 +99,32 @@ package struct WorktreeSurvey: Sendable {
 package enum WorktreeCensus {
     package static let sharedTemporary = URL(filePath: "/private/tmp", directoryHint: .isDirectory)
     private static let concurrency = 6
-    private static let repositoryBudget: TimeInterval = 180
+    private static let inspectBudget: TimeInterval = 120
     private static let walkBudget: TimeInterval = 30
     private static let mergeLimit = 50
 
-    /// Linked worktrees for display, most bytes first.
+    /// Linked worktrees for display, most bytes first. Use `survey` to also show how many couldn't be inspected.
     package static func scan(_ context: TidyContext) async throws -> [WorktreeRecord] {
         try await survey(context).records
     }
 
-    /// The full census. Rules evaluated for the same context share one scan.
+    /// The full census. Rules evaluated for the same context share one scan; holders always come from `context`.
     package static func survey(_ context: TidyContext, shared: URL = sharedTemporary) async throws
         -> WorktreeSurvey
     {
         let key =
             [context.home.path, context.temporary.path, shared.path, "\(context.now.timeIntervalSince1970)"]
             + context.projectFolders.map(\.path)
-        return try await memo.value(for: key.joined(separator: "\u{1F}")) {
+        let survey = try await memo.value(for: key.joined(separator: "\u{1F}")) {
             try await measure(context, shared: shared)
         }
+        let records = survey.records.map { record in
+            var record = record
+            record.holder = context.liveness.holder(of: record.path)
+            return record
+        }
+        return WorktreeSurvey(
+            records: records, orphans: survey.orphans, prunable: survey.prunable, skipped: survey.skipped)
     }
 
     /// Recompute one worktree from scratch, for revalidation.
@@ -120,7 +138,7 @@ package enum WorktreeCensus {
         else {
             throw Failure("It’s no longer a linked worktree of \(repo.main.lastPathComponent).")
         }
-        let deadline = Date().addingTimeInterval(repositoryBudget)
+        let deadline = Date().addingTimeInterval(inspectBudget)
         guard
             let record = try await inspect(
                 entry, repo, context, temporaries: temporaries(context, shared), deadline: deadline)
@@ -128,7 +146,7 @@ package enum WorktreeCensus {
         return record
     }
 
-    /// The `.git` file of `url` when it points at a Git directory that no longer exists.
+    /// The `.git` file of `url` when it points at a Git directory that is gone for good, not merely unreachable.
     static func deadLink(_ url: URL) -> String? {
         let marker = url.appending(path: ".git").path
         var st = stat()
@@ -138,15 +156,42 @@ package enum WorktreeCensus {
         else { return nil }
         let link = text.dropFirst(8).trimmingCharacters(in: .newlines)
         guard !link.isEmpty else { return nil }
-        let target = URL(filePath: link, relativeTo: url).standardizedFileURL.path
-        return lstat(target, &st) != 0 && errno == ENOENT ? target : nil
+        let folder = URL(filePath: url.path, directoryHint: .isDirectory)
+        let target = URL(filePath: link, relativeTo: folder).standardizedFileURL.path
+        return vanished(target) ? target : nil
+    }
+
+    /// True when `path` doesn't exist and its nearest existing ancestor is an ordinary folder. A path whose
+    /// ancestor is `/`, `/Volumes`, a network mount root or an unmounted `/Volumes/<name>` may only be
+    /// unreachable right now, so it doesn't count.
+    static func vanished(_ path: String) -> Bool {
+        var st = stat()
+        guard path.hasPrefix("/"), lstat(path, &st) != 0, errno == ENOENT else { return false }
+        var ancestor = URL(filePath: path).deletingLastPathComponent().path
+        while lstat(ancestor, &st) != 0 {
+            guard errno == ENOENT, ancestor != "/" else { return false }
+            ancestor = URL(filePath: ancestor).deletingLastPathComponent().path
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+        let folded = ancestor.lowercased()
+        if ["/", "/volumes", "/network", "/net", "/system/volumes"].contains(folded) { return false }
+        let parts = path.split(separator: "/")
+        if parts.count > 1, parts[0].lowercased() == "volumes" {
+            var volume = stat()
+            var volumes = stat()
+            guard lstat("/Volumes/" + parts[1], &volume) == 0, lstat("/Volumes", &volumes) == 0,
+                volume.st_dev != volumes.st_dev
+            else { return false }
+        }
+        return true
     }
 
     /// True for paths that iCloud Drive syncs. Folders ending in `.nosync` are excluded from sync.
     static func synced(_ url: URL, home: URL) -> Bool {
-        let path = url.path
-        for folder in ["Desktop", "Documents", "Library/Mobile Documents"] {
-            let root = home.appending(path: folder).path
+        // APFS is usually case-insensitive and Git records paths as typed.
+        let path = url.path.lowercased()
+        for folder in ["desktop", "documents", "library/mobile documents"] {
+            let root = home.appending(path: folder).path.lowercased()
             guard path == root || path.hasPrefix(root + "/") else { continue }
             return !path.dropFirst(root.count).split(separator: "/").contains { $0.hasSuffix(".nosync") }
         }
@@ -154,13 +199,14 @@ package enum WorktreeCensus {
     }
 
     static func harness(of url: URL, home: URL, temporaries: [URL]) -> WorktreeRecord.Harness {
-        let path = url.path
-        func under(_ root: String) -> Bool { path.hasPrefix(home.appending(path: root).path + "/") }
-        if under(".codex/worktrees") || under("Documents/Codex.nosync") { return .codex }
+        let path = url.path.lowercased()
+        func under(_ root: URL) -> Bool { path.hasPrefix(root.path.lowercased() + "/") }
+        func inHome(_ root: String) -> Bool { under(home.appending(path: root)) }
+        if inHome(".codex/worktrees") || inHome("Documents/Codex.nosync") { return .codex }
         if path.contains("/.claude/worktrees/") { return .claude }
-        if under(".cursor/worktrees") { return .cursor }
-        if under(".t3/worktrees") { return .t3 }
-        if temporaries.contains(where: { path.hasPrefix($0.path + "/") }) { return .tmp }
+        if inHome(".cursor/worktrees") { return .cursor }
+        if inHome(".t3/worktrees") { return .t3 }
+        if temporaries.contains(where: under) { return .tmp }
         return .human
     }
 
@@ -182,11 +228,15 @@ package enum WorktreeCensus {
         var locked = false
         var lockReason: String?
         var prunable = false
+        /// Name of its admin folder under `worktrees/`.
+        var id: String?
     }
 
     struct Repo: Sendable {
         let common: URL
         let entries: [Entry]
+        /// Identity of the `worktrees` admin folder, captured before listing.
+        let fingerprint: String?
         /// Full ref name of the default branch and its display name.
         let base: (ref: String, name: String)?
         let gone: Set<String>
@@ -195,9 +245,12 @@ package enum WorktreeCensus {
 
     private static let memo = Memo()
 
+    /// One shared scan per key. The scan is cancelled only once every caller waiting on it has been cancelled.
     private actor Memo {
         private var key: String?
         private var task: Task<WorktreeSurvey, any Error>?
+        private var waiting = Set<UUID>()
+        private var cancelled = Set<UUID>()
 
         func value(for key: String, _ make: @escaping @Sendable () async throws -> WorktreeSurvey) async throws
             -> WorktreeSurvey
@@ -209,17 +262,31 @@ package enum WorktreeCensus {
                 task = Task { try await make() }
                 self.key = key
                 self.task = task
+                waiting = []
+                cancelled = []
+            }
+            let caller = UUID()
+            waiting.insert(caller)
+            defer {
+                waiting.remove(caller)
+                cancelled.remove(caller)
             }
             do {
                 return try await withTaskCancellationHandler {
                     try await task.value
                 } onCancel: {
-                    task.cancel()
+                    Task { await self.abandon(caller, task) }
                 }
             } catch {
-                if self.key == key { self.task = nil }
+                if self.task == task { self.task = nil }
                 throw error
             }
+        }
+
+        private func abandon(_ caller: UUID, _ task: Task<WorktreeSurvey, any Error>) {
+            guard self.task == task, waiting.contains(caller) else { return }
+            cancelled.insert(caller)
+            if cancelled == waiting { task.cancel() }
         }
     }
 
@@ -231,7 +298,7 @@ package enum WorktreeCensus {
         let temporaries = temporaries(context, shared)
         let roots =
             harnessRoots(home: context.home) + temporaries.map { ($0, 3) }
-            + context.projectFolders.map { ($0.resolvingSymlinksInPath(), 3) }
+            + context.projectFolders.map { (StorageLocation.physical($0.resolvingSymlinksInPath()), 3) }
         let found = await offload { roots.flatMap { checkouts(under: $0.0, depth: $0.1) } }
         try Task.checkCancellation()
 
@@ -262,22 +329,20 @@ package enum WorktreeCensus {
             { try await load(common) }
         }
 
-        var started = [String: Date]()
         var jobs = [(Entry, Repo)]()
         for repo in repos.results {
             for entry in repo.entries.dropFirst() where !entry.bare && !entry.prunable {
                 jobs.append((entry, repo))
             }
         }
-        // Each repository gets a fixed budget from its first inspection; later worktrees are skipped, not guessed.
+        // Each worktree gets its own budget from when its inspection starts, so a large repository can't starve
+        // the same tail of worktrees on every run.
         let inspected = try await bounded(jobs) { job -> (@Sendable () async throws -> WorktreeRecord?)? in
             let (entry, repo) = job
-            let start = started[repo.common.path] ?? Date()
-            started[repo.common.path] = start
-            let deadline = start.addingTimeInterval(repositoryBudget)
             return {
-                guard Date() < deadline else { return nil }
-                return try await inspect(entry, repo, context, temporaries: temporaries, deadline: deadline)
+                try await inspect(
+                    entry, repo, context, temporaries: temporaries,
+                    deadline: Date().addingTimeInterval(inspectBudget))
             }
         }
 
@@ -288,22 +353,20 @@ package enum WorktreeCensus {
             item -> (@Sendable () async throws -> WorktreeOrphan?)? in
             let (url, gitdir) = (item.key, item.value)
             return {
+                let fingerprint = try? Fingerprint.of(url)
                 let stats = await offload {
                     TreeStats.measure(url, deadline: Date().addingTimeInterval(walkBudget))
                 }
                 return WorktreeOrphan(
                     path: url, gitdir: gitdir,
                     harness: harness(of: url, home: context.home, temporaries: temporaries), bytes: stats.bytes,
-                    lastActivity: stats.newest, measured: stats.complete)
+                    lastActivity: stats.newest, measured: stats.complete, fingerprint: fingerprint)
             }
         }
 
         var records = [String: WorktreeRecord]()
         for record in inspected.results { records[record.path.path] = record }
-        let prunable = repos.results.compactMap { repo -> WorktreeSurvey.Prunable? in
-            let paths = repo.entries.filter { $0.prunable && !$0.locked }.map(\.path.path)
-            return paths.isEmpty ? nil : .init(commonDir: repo.common, mainCheckout: repo.main, paths: paths)
-        }
+        let prunable = repos.results.compactMap(prunable)
         return WorktreeSurvey(
             records: records.values.sorted { ($0.bytes, $1.path.path) > ($1.bytes, $0.path.path) },
             orphans: measuredOrphans.results.sorted { $0.bytes > $1.bytes },
@@ -358,14 +421,39 @@ package enum WorktreeCensus {
         return git
     }
 
+    /// The entries of `repo` that pruning may remove: not locked, and their folder gone for good.
+    static func prunable(_ repo: Repo) -> WorktreeSurvey.Prunable? {
+        let entries = repo.entries.filter {
+            $0.prunable && !$0.locked && $0.id != nil && vanished($0.path.path)
+        }
+        guard !entries.isEmpty else { return nil }
+        return .init(
+            commonDir: repo.common, mainCheckout: repo.main, paths: entries.map(\.path.path),
+            ids: entries.compactMap(\.id).sorted(), fingerprint: repo.fingerprint)
+    }
+
     static func load(_ common: URL) async throws -> Repo {
         let git = repository(common)
+        let admin = common.appending(path: "worktrees", directoryHint: .isDirectory)
+        let fingerprint = try? Fingerprint.of(admin)
+        var ids = [String: String]()
+        for id in (try? FileManager.default.contentsOfDirectory(atPath: admin.path)) ?? [] {
+            let folder = admin.appending(path: id, directoryHint: .isDirectory)
+            guard
+                let text = try? String(contentsOfFile: folder.appending(path: "gitdir").path, encoding: .utf8)
+            else { continue }
+            // Relative links (`worktree.useRelativePaths`) are relative to the admin folder.
+            let link = URL(filePath: text.trimmingCharacters(in: .newlines), relativeTo: folder)
+                .standardizedFileURL
+            ids[StorageLocation.physical(link.deletingLastPathComponent()).path] = id
+        }
         let fields = try await git.fields(["worktree", "list", "--porcelain", "-z"])
         var entries = [Entry]()
         for field in fields {
             if field.hasPrefix("worktree ") {
-                let path = URL(filePath: String(field.dropFirst(9)), directoryHint: .isDirectory)
-                entries.append(Entry(path: StorageLocation.physical(path)))
+                let path = StorageLocation.physical(
+                    URL(filePath: String(field.dropFirst(9)), directoryHint: .isDirectory))
+                entries.append(Entry(path: path, id: ids[path.path]))
                 continue
             }
             guard let last = entries.indices.last else { continue }
@@ -397,18 +485,15 @@ package enum WorktreeCensus {
             }
             if parts[2] == "[gone]" { gone.insert(parts[0]) }
         }
-        let branch =
-            originHead
-            ?? ["main", "master"].first {
-                names.contains("refs/heads/" + $0) || names.contains("refs/remotes/origin/" + $0)
-            }
-        let base: (ref: String, name: String)? = branch.flatMap { branch in
+        // origin/HEAD can point at a branch that no longer exists, so fall back to main and master.
+        let base = [originHead, "main", "master"].lazy.compactMap { $0 }.compactMap {
+            branch -> (ref: String, name: String)? in
             if names.contains("refs/remotes/origin/" + branch) {
                 return ("refs/remotes/origin/" + branch, "origin/" + branch)
             }
             return names.contains("refs/heads/" + branch) ? ("refs/heads/" + branch, branch) : nil
-        }
-        return Repo(common: common, entries: entries, base: base, gone: gone)
+        }.first
+        return Repo(common: common, entries: entries, fingerprint: fingerprint, base: base, gone: gone)
     }
 
     private static func inspect(
@@ -418,11 +503,28 @@ package enum WorktreeCensus {
         guard let head = entry.head, head.isObjectID, head.contains(where: { $0 != "0" }),
             lstat(entry.path.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR
         else { return nil }
+        // Identity first, so any change made while MUTX inspects shows up at revalidation.
+        let fingerprint = try? Fingerprint.of(entry.path)
+        let admin = gitdir(of: entry.path)
+        let stamp = ["HEAD", "index"].map { name in
+            admin.flatMap { try? Fingerprint.of($0.appending(path: name)) } ?? "-"
+        }.joined(separator: ",")
         var git = Git(at: entry.path)
         git.settings = ["--git-dir=.git"]
+        // `git worktree remove` deletes ignored files without asking, so they are listed too.
         let status = try await git.run(
-            ["status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none"],
-            limit: 4096, timeout: 60)
+            [
+                "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ], limit: 1 << 20, timeout: 60)
+        let changes = try status.out.nulFields()
+        let ignored = changes.filter { $0.hasPrefix("!! ") }.map { String($0.dropFirst(3)) }
+        let path = entry.path
+        var unrebuildable = await offload {
+            Self.unrebuildable(
+                ignored, in: path, deadline: min(deadline, Date().addingTimeInterval(walkBudget)))
+        }
+        if status.truncated { unrebuildable.append("…") }
         let count = try await git.text("rev-list", "--count", head, "--not", "--remotes")
         guard let unpushed = Int(count) else { throw Failure("Git returned an unexpected commit count.") }
         var landed = false
@@ -436,7 +538,6 @@ package enum WorktreeCensus {
                 newest = max(newest ?? date, date)
             }
         }
-        let path = entry.path
         let stats = await offload {
             TreeStats.measure(path, deadline: min(deadline, Date().addingTimeInterval(walkBudget)))
         }
@@ -445,10 +546,61 @@ package enum WorktreeCensus {
             path: entry.path, commonDir: repo.common, mainCheckout: repo.main,
             branch: entry.branch.map { String($0.dropFirst("refs/heads/".count)) }, head: head,
             harness: harness(of: entry.path, home: context.home, temporaries: temporaries),
-            locked: entry.locked, lockReason: entry.lockReason, dirty: !status.out.isEmpty, unpushed: unpushed,
+            locked: entry.locked, lockReason: entry.lockReason,
+            dirty: changes.contains { !$0.hasPrefix("!! ") }, unrebuildable: unrebuildable, unpushed: unpushed,
             base: repo.base?.name, landed: landed, upstreamGone: entry.branch.map(repo.gone.contains) ?? false,
-            lastActivity: newest, bytes: stats.bytes, measured: stats.complete,
-            holder: context.liveness.holder(of: entry.path))
+            lastActivity: newest, bytes: stats.bytes, measured: stats.complete, fingerprint: fingerprint,
+            stamp: stamp, holder: context.liveness.holder(of: entry.path))
+    }
+
+    /// Ignored names that are build output or caches a tool recreates.
+    static let rebuildable: Set<String> = [
+        "node_modules", ".build", "build", "dist", "target", ".venv", "venv", "__pycache__", ".pytest_cache",
+        ".mypy_cache", ".ruff_cache", ".tox", ".nox", ".next", ".nuxt", ".svelte-kit", ".turbo",
+        ".parcel-cache",
+        ".vite", ".expo", ".gradle", "DerivedData", ".swiftpm", "coverage", ".nyc_output", ".eslintcache",
+        ".DS_Store",
+    ]
+    private static let rebuildableSuffixes = [".pyc", ".pyo", ".tsbuildinfo"]
+
+    /// The ignored entries of a checkout at `root` that aren't known build output, or that hold a Git checkout
+    /// such as a nested worktree. Entries the walk couldn't finish count as unrebuildable.
+    static func unrebuildable(_ ignored: [String], in root: URL, deadline: Date) -> [String] {
+        ignored.filter { entry in
+            let name = entry.split(separator: "/").last.map(String.init) ?? entry
+            guard rebuildable.contains(name) || rebuildableSuffixes.contains(where: name.hasSuffix) else {
+                return true
+            }
+            return entry.hasSuffix("/")
+                && holdsCheckout(root.appending(path: entry), deadline: deadline) != false
+        }
+    }
+
+    /// True when a `.git` entry exists anywhere below `url`, nil when the walk couldn't finish. SwiftPM's own
+    /// clones in `.build/checkouts` and `.build/repositories` are rebuilt by `swift package resolve`.
+    static func holdsCheckout(_ url: URL, deadline: Date) -> Bool? {
+        let paths = [strdup(url.path), nil]
+        defer { free(paths[0]) }
+        guard
+            let stream = fts_open(
+                paths.map { UnsafeMutablePointer($0) }, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR | FTS_NOSTAT, nil)
+        else {
+            return nil
+        }
+        defer { fts_close(stream) }
+        var count = 0
+        while let entry = fts_read(stream) {
+            count += 1
+            if count & 1023 == 0, Date() > deadline { return nil }
+            let info = Int32(entry.pointee.fts_info)
+            if info == FTS_DNR || info == FTS_ERR { return nil }
+            let path = String(cString: entry.pointee.fts_path)
+            if path.hasSuffix("/.git") { return true }
+            if info == FTS_D, path.hasSuffix("/.build/checkouts") || path.hasSuffix("/.build/repositories") {
+                fts_set(stream, entry, FTS_SKIP)
+            }
+        }
+        return false
     }
 
     private static func gitdir(of checkout: URL) -> URL? {
