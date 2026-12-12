@@ -12,6 +12,7 @@ enum HeadlessCommand: Equatable {
     case undo(String, json: Bool)
     case protect(String, json: Bool)
     case explain(String, json: Bool)
+    case forgetCorrections(String?, json: Bool)
     case rules(json: Bool)
     case worktrees(json: Bool)
     case coverage(json: Bool)
@@ -114,6 +115,8 @@ enum Headless {
             (report, json) = (tidier.protect(path), asJSON)
         case .explain(let path, let asJSON):
             (report, json) = (await tidier.explain(path), asJSON)
+        case .forgetCorrections(let rule, let asJSON):
+            (report, json) = (tidier.forgetCorrections(rule: rule), asJSON)
         case .rules(let asJSON):
             (report, json) = (tidier.rules(), asJSON)
         case .worktrees(let asJSON):
@@ -177,6 +180,10 @@ enum Headless {
         case "--explain":
             allowed = ["--json"]
             command = .explain(try subject(), json: false)
+        case "--forget-corrections":
+            allowed = ["--json"]
+            command = .forgetCorrections(
+                rest.first.map { $0.hasPrefix("--") } == false ? rest.removeFirst() : nil, json: false)
         case "--rules":
             allowed = ["--json"]
             command = .rules(json: false)
@@ -235,6 +242,7 @@ enum Headless {
         case .undo(let id, _): return .undo(id, json: json)
         case .protect(let path, _): return .protect(path, json: json)
         case .explain(let path, _): return .explain(path, json: json)
+        case .forgetCorrections(let rule, _): return .forgetCorrections(rule, json: json)
         case .rules: return .rules(json: json)
         case .worktrees: return .worktrees(json: json)
         case .coverage: return .coverage(json: json)
@@ -317,7 +325,11 @@ enum Headless {
                                              act on automatic findings now, if automatic tidying is on
           mutx --undo <run-id> [--json]      put a run's trashed items back
           mutx --protect <path> [--json]     never touch this path or anything inside it
-          mutx --explain <path> [--json]     which rules cover it, what protects or holds it, and its finding
+          mutx --explain <path> [--json]     which rules cover it, what protects or holds it, its finding and
+                                             what you corrected there
+          mutx --forget-corrections [rule] [--json]
+                                             forget the items you put back or protected, so rules act as
+                                             their modes say again
           mutx --rules [--json]              every rule with its safety class, mode and idle hours
           mutx --worktrees [--json]          worktree findings
           mutx --coverage [--json]           what rules explain, known project work and what neither covers

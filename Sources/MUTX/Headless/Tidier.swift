@@ -118,8 +118,10 @@ struct Tidier: Sendable {
         let today = await environment.reclaimed(Calendar.current.startOfDay(for: now))
         let free = environment.free()
         let schedule = environment.schedule()
+        let demoted = policy.demotions.count
         let object: [String: Any] = [
             "free": free.map { $0 as Any } ?? NSNull(),
+            "demotedScopes": demoted,
             "reclaimedToday": today,
             "automatic": policy.automatic,
             "schedule": schedule,
@@ -152,6 +154,11 @@ struct Tidier: Sendable {
                     + "as of \(Self.stamp(surveyed))")
         } else {
             lines.append("Pending\tunknown, run mutx --status --fresh")
+        }
+        if demoted > 0 {
+            lines.append(
+                "Asks first\t\(demoted) \(demoted == 1 ? "place" : "places") where you corrected a rule · "
+                    + "see mutx --explain <path>")
         }
         return HeadlessReport(
             code: HeadlessReport.done, object: object, text: (lines + notes).joined(separator: "\n"))
@@ -194,6 +201,8 @@ struct Tidier: Sendable {
         }
         let holder = context.liveness.holder(of: url)
         let blocker = context.blocker(for: url)
+        let corrections = context.policy.corrections(near: path)
+        let demotions = context.policy.demotions.filter { Self.within(path, $0.scope) }
         let object: [String: Any] = [
             "path": given,
             "physical": path,
@@ -201,14 +210,29 @@ struct Tidier: Sendable {
             "blocker": blocker ?? NSNull(),
             "holder": holder.map { ["pid": $0.pid, "name": $0.name, "path": $0.path] as Any } ?? NSNull(),
             "rules": rules.map(\.id),
-            "findings": findings.map(Self.describe),
+            "findings": findings.map { describe($0, context.policy) },
+            "corrections": corrections.map { rule, correction in
+                [
+                    "rule": rule, "kind": correction.kind.rawValue, "path": correction.path,
+                    "scope": correction.scope, "date": Self.stamp(correction.date),
+                ]
+            },
+            "demoted": demotions.map { ["rule": $0.rule, "scope": $0.scope, "corrections": $0.corrections] },
         ]
         var lines = [given]
         if path != given { lines.append("Resolves to \(path)") }
         lines.append(rules.isEmpty ? "No rule covers it." : "Rules: " + rules.map(\.id).joined(separator: ", "))
         lines.append(blocker.map { "Untouchable: \($0)" } ?? "Nothing protects or holds it.")
-        lines += findings.map { "\($0.rule)\t\(Self.size($0.bytes))\t\($0.path ?? "")\t\($0.detail)" }
+        lines += findings.map { finding in
+            "\(finding.rule)\t\(Self.size(finding.bytes))\t\(finding.path ?? "")\t\(finding.detail)"
+                + (context.policy.held(finding).map { "\tAsks first: \($0)" } ?? "")
+        }
         if findings.isEmpty { lines.append("No finding.") }
+        lines += corrections.map { rule, correction in
+            "\(rule)\tYou \(correction.kind.rawValue) \(correction.path) on "
+                + correction.date.formatted(date: .abbreviated, time: .omitted)
+        }
+        lines += demotions.map { "\($0.rule)\tAsks first in \(TidyPolicy.place($0.scope)): \($0.reason)" }
         return HeadlessReport(code: HeadlessReport.done, object: object, text: lines.joined(separator: "\n"))
     }
 
@@ -358,6 +382,7 @@ struct Tidier: Sendable {
         let rules = environment.rules()
         let review = saved.plan.findings.filter { finding in
             rules.first { $0.id == finding.rule }.map { policy.unattendedMode(for: $0) != .automatic } ?? true
+                || policy.held(finding) != nil
         }
         switch applier {
         case .agent:
@@ -420,7 +445,7 @@ struct Tidier: Sendable {
                 Self.inside(finding, bound)
                     && environment.rules().first { $0.id == finding.rule }.map {
                         context.policy.unattendedMode(for: $0) == .automatic
-                    } == true
+                    } == true && context.policy.held(finding) == nil
             }
             guard !automatic.isEmpty else {
                 return HeadlessReport(
@@ -444,6 +469,7 @@ struct Tidier: Sendable {
                 code: HeadlessReport.refused)
         }
         guard idle() else { return busy(.cli) }
+        let before = Set(TidyPolicy.load(from: environment.policyFile).demotions)
         let entries = run.entries.filter { $0.state == .trashed }
         guard !entries.isEmpty else {
             return .failure("Run \(id) has nothing left in Trash to put back.", code: HeadlessReport.nothing)
@@ -453,12 +479,18 @@ struct Tidier: Sendable {
         let failed = entries.compactMap { entry in
             failures[entry.id].map { ["path": entry.original, "reason": $0] }
         }
+        // Putting items back corrects their rules; say where a rule now asks first because of it.
+        let demoted = TidyPolicy.load(from: environment.policyFile).demotions.filter { !before.contains($0) }
         let lines =
             restored.map { "Restored\t\($0)" }
             + failed.map { "Not restored\t\($0["path"] ?? "")\t\($0["reason"] ?? "")" }
+            + demoted.map { "\($0.rule) now asks first in \(TidyPolicy.place($0.scope)). \($0.reason)" }
         return HeadlessReport(
             code: failed.isEmpty ? HeadlessReport.done : HeadlessReport.refused,
-            object: ["run": id, "restored": restored, "failed": failed], text: lines.joined(separator: "\n"))
+            object: [
+                "run": id, "restored": restored, "failed": failed,
+                "demoted": demoted.map { ["rule": $0.rule, "scope": $0.scope, "corrections": $0.corrections] },
+            ], text: lines.joined(separator: "\n"))
     }
 
     /// Adds a path to the policy's protected list. Both the given and the physical path are kept,
@@ -474,9 +506,22 @@ struct Tidier: Sendable {
         } catch {
             return .failure("Couldn’t save the policy. \(error.localizedDescription)")
         }
+        // Protecting what a rule found corrects that rule, judged by the last full survey.
+        var corrected: [String] = []
+        if readable && !added.isEmpty, let survey = environment.saved() {
+            let date = environment.now()
+            _ = try? TidyPolicy.update(at: environment.policyFile) { policy in
+                let before = policy.corrections
+                policy.correct(protecting: physical, findings: survey.findings, date: date)
+                corrected = policy.corrections.keys.filter { policy.corrections[$0] != before[$0] }.sorted()
+            }
+        }
         var report = HeadlessReport(
             code: added.isEmpty ? HeadlessReport.nothing : HeadlessReport.done,
-            object: ["protected": added, "path": physical, "policyReadable": readable],
+            object: [
+                "protected": added, "path": physical, "policyReadable": readable,
+                "corrected": corrected,
+            ],
             text: added.isEmpty
                 ? "\(physical) is already protected."
                 : "MUTX will never touch \(physical) or anything inside it.")
@@ -487,6 +532,27 @@ struct Tidier: Sendable {
                 + "the default policy and ignores protections."
         }
         return report
+    }
+
+    /// Forgets what the person corrected, for one rule or all of them, so rules act as their modes say again.
+    func forgetCorrections(rule: String?) -> HeadlessReport {
+        let policy = TidyPolicy.load(from: environment.policyFile)
+        if let rule, !environment.rules().contains(where: { $0.id == rule }), policy.corrections[rule] == nil {
+            return .failure("There’s no rule \(rule). See mutx --rules.")
+        }
+        var forgotten = 0
+        do {
+            try TidyPolicy.update(at: environment.policyFile) { forgotten = $0.forgetCorrections(of: rule) }
+        } catch {
+            return .failure("Couldn’t save the policy. \(error.localizedDescription)")
+        }
+        let whose = rule.map { " of \($0)" } ?? ""
+        return HeadlessReport(
+            code: forgotten == 0 ? HeadlessReport.nothing : HeadlessReport.done,
+            object: ["rule": rule.map { $0 as Any } ?? NSNull(), "forgotten": forgotten],
+            text: forgotten == 0
+                ? "No corrections\(whose) to forget."
+                : "Forgot \(forgotten) \(forgotten == 1 ? "correction" : "corrections")\(whose).")
     }
 
     // MARK: Helpers
@@ -542,13 +608,15 @@ struct Tidier: Sendable {
             let bytes = items.reduce(Int64(0)) { $0 &+ $1.bytes }
             groups.append([
                 "id": rule.id, "title": rule.title, "safety": rule.safety.rawValue,
-                "mode": policy.mode(for: rule).rawValue, "bytes": bytes, "findings": items.map(Self.describe),
+                "mode": policy.mode(for: rule).rawValue, "bytes": bytes,
+                "findings": items.map { describe($0, policy) },
             ])
             lines.append(
                 "\(rule.id)\t\(rule.title)\t\(rule.safety.rawValue)\t\(policy.mode(for: rule).rawValue)\t"
                     + "\(items.count) items\t\(Self.size(bytes))")
             lines += items.map {
                 "  \(Self.size($0.bytes))\t\($0.path ?? $0.action.arguments.joined(separator: " "))"
+                    + (policy.held($0).map { "\tasks first: \($0)" } ?? "")
             }
         }
         if lines.isEmpty && !empty.isEmpty { lines.append(empty) }
@@ -583,6 +651,13 @@ struct Tidier: Sendable {
             "owner": finding.owner ?? NSNull(), "action": finding.action.kind.rawValue,
             "arguments": finding.action.arguments,
         ]
+    }
+
+    /// With `asksFirst` naming the correction that holds it for review, or null.
+    private func describe(_ finding: TidyFinding, _ policy: TidyPolicy) -> [String: Any] {
+        var object = Self.describe(finding)
+        object["asksFirst"] = policy.held(finding).map { $0 as Any } ?? NSNull()
+        return object
     }
 
     static func describe(_ run: TidyRun) -> [String: Any] {

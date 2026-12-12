@@ -155,9 +155,7 @@ private struct TidyOverviewPanel: View {
                 .help("Apply every automatic finding now. MUTX re-checks each item first.")
                 if overview.review > 0 {
                     Button("Review…") {
-                        reviewing = ReviewRequest(
-                            title: "Needs your review",
-                            findings: overview.rules.filter { $0.mode == .review }.flatMap(\.findings))
+                        reviewing = ReviewRequest(title: "Needs your review", findings: overview.reviewFindings)
                     }.buttonStyle(PrimaryAction())
                 }
             }
@@ -383,6 +381,17 @@ private struct RuleRow: View {
                     if let problem = status.problem {
                         ReportMessage(message: problem, icon: "exclamationmark.triangle")
                     }
+                    if let corrections = tidy.policy.corrections[rule.id] {
+                        HStack {
+                            Text(
+                                "You put back or protected \(corrections.count) of its items. It asks first about what"
+                                    + " you put back and wherever you corrected it twice."
+                            ).font(.system(size: 12)).foregroundStyle(Ink.muted)
+                            Spacer()
+                            Button("Forget Corrections") { tidy.forgetCorrections(of: rule.id) }.controlSize(
+                                .small)
+                        }
+                    }
                     ForEach(status.findings.prefix(25)) { finding in
                         FindingRow(finding: finding)
                     }
@@ -512,6 +521,7 @@ private struct Explanation: View {
         VStack(alignment: .leading, spacing: 13) {
             Text(finding.title).font(.system(size: 15, weight: .semibold))
             fact("Evidence", finding.detail)
+            if let held = tidy.policy.held(finding) { fact("Asks first", held) }
             if let rule {
                 fact("Rule", "\(rule.title). \(rule.summary)")
                 fact("Safety", rule.safety.explanation)

@@ -17,6 +17,9 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     /// Rules a person has seen and accepted as automatic. A rule that is automatic only by default runs as review in
     /// unattended runs until it is listed here, so a rule added in an update never acts on its own unannounced.
     package var consented: [String] = []
+    /// What the person corrected, by rule id: items they put back after the rule removed them and items the rule
+    /// found that they protected. Corrections only ever make a rule ask first; see `held(_:)`.
+    package private(set) var corrections: [String: [Correction]] = [:]
     /// Modes this build doesn't know, kept as written so saving never drops a newer version's choice.
     private var unknownModes: [String: String] = [:]
     /// The home folder the built-in protections refer to. Not stored.
@@ -29,7 +32,7 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     static let defaultGraceHours = 72
 
     private enum CodingKeys: String, CodingKey {
-        case automatic, modes, hours, protected, graceHours, consented
+        case automatic, modes, hours, protected, graceHours, consented, corrections
     }
 
     package init() {}
@@ -52,6 +55,12 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
         graceHours = (try values.decodeIfPresent(Int.self, forKey: .graceHours) ?? Self.defaultGraceHours)
             .clamped(to: Self.graceRange)
         consented = Array(Set(try values.decodeIfPresent([String].self, forKey: .consented) ?? [])).sorted()
+        // Dropping a correction can only let a rule act alone again where its mode already allows, so an entry this
+        // build can't read is skipped instead of failing the file and with it every protection.
+        let corrections = (try? values.decodeIfPresent([String: [Lenient]].self, forKey: .corrections)) ?? nil
+        self.corrections = (corrections ?? [:]).mapValues { $0.compactMap(\.correction) }.filter {
+            !$0.value.isEmpty
+        }
     }
 
     /// Writes only what differs from the defaults.
@@ -64,12 +73,13 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
         if !protected.isEmpty { try values.encode(protected, forKey: .protected) }
         if graceHours != Self.defaultGraceHours { try values.encode(graceHours, forKey: .graceHours) }
         if !consented.isEmpty { try values.encode(Array(Set(consented)).sorted(), forKey: .consented) }
+        if !corrections.isEmpty { try values.encode(corrections, forKey: .corrections) }
     }
 
     package static func == (a: Self, b: Self) -> Bool {
         a.automatic == b.automatic && a.modes == b.modes && a.hours == b.hours && a.protected == b.protected
             && a.graceHours == b.graceHours && Set(a.consented) == Set(b.consented)
-            && a.unknownModes == b.unknownModes && a.home == b.home
+            && a.corrections == b.corrections && a.unknownModes == b.unknownModes && a.home == b.home
     }
 
     package func mode(for rule: some TidyRule) -> TidyMode {
@@ -270,6 +280,196 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
             guard errno == EINTR else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
         return try body()
+    }
+}
+
+// MARK: Corrections
+
+extension TidyPolicy {
+    /// A person undoing a rule's work: putting back what it removed, or protecting what it found.
+    package struct Correction: Codable, Sendable, Hashable {
+        package enum Kind: String, Codable, Sendable {
+            /// Put back from Trash after the rule removed it.
+            case restored
+            /// Protected after the rule found it.
+            case protected
+        }
+        package let kind: Kind
+        /// The item the rule removed or found, as the rule named it.
+        package let path: String
+        /// Where corrections add up: the item's folder, or a worktree's repository (its common Git directory).
+        package let scope: String
+        package let date: Date
+
+        private enum CodingKeys: String, CodingKey {
+            case kind, path, scope, date
+        }
+
+        package init(kind: Kind, path: String, scope: String, date: Date) {
+            self.kind = kind
+            self.path = path
+            self.scope = scope
+            self.date = date
+        }
+
+        /// The date is ISO 8601 text, so the policy file stays readable whatever encoder writes it.
+        package init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            kind = try values.decode(Kind.self, forKey: .kind)
+            path = try values.decode(String.self, forKey: .path)
+            scope = try values.decode(String.self, forKey: .scope)
+            guard path.hasPrefix("/"), scope.hasPrefix("/"),
+                let date = try? Date(values.decode(String.self, forKey: .date), strategy: .iso8601)
+            else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .date, in: values, debugDescription: "Not an absolute path and an ISO 8601 date.")
+            }
+            self.date = date
+        }
+
+        package func encode(to encoder: any Encoder) throws {
+            var values = encoder.container(keyedBy: CodingKeys.self)
+            try values.encode(kind, forKey: .kind)
+            try values.encode(path, forKey: .path)
+            try values.encode(scope, forKey: .scope)
+            try values.encode(date.formatted(.iso8601), forKey: .date)
+        }
+
+        /// "You restored this on 12 Dec 2026."
+        package var evidence: String {
+            "You \(kind == .restored ? "restored" : "protected") this on "
+                + "\(date.formatted(date: .abbreviated, time: .omitted))."
+        }
+    }
+
+    /// A rule that asks first inside one scope because the person corrected it there `demotion` times or more.
+    package struct Demotion: Sendable, Hashable {
+        package let rule: String
+        package let scope: String
+        /// Distinct items corrected in the scope.
+        package let corrections: Int
+
+        /// "You corrected this rule 2 times in ~/x, so it asks first there."
+        package var reason: String {
+            "You corrected this rule \(corrections) times in \(TidyPolicy.place(scope)), so it asks first there."
+        }
+    }
+
+    /// Corrected items in one scope that make a rule ask first there.
+    package static let demotion = 2
+
+    /// Where corrections of `finding` add up: the repository for worktree removals and prunes, whose first argument
+    /// is the common Git directory, otherwise the item's folder. Nil without a path.
+    package static func scope(of finding: TidyFinding) -> String? {
+        let repository = [.removeWorktree, .pruneWorktrees].contains(finding.action.kind)
+        return scope(of: finding.path, repository: repository ? finding.action.arguments.first : nil)
+    }
+
+    /// The repository's common Git directory when there is one, otherwise the folder holding `path`.
+    package static func scope(of path: String?, repository: String?) -> String? {
+        if let repository { return normalized(repository) }
+        return path.flatMap(normalized).map { ($0 as NSString).deletingLastPathComponent }
+    }
+
+    /// A scope as people know it: a repository by its checkout rather than its `.git` folder, home as `~`.
+    package static func place(_ scope: String) -> String {
+        let folder =
+            (scope as NSString).lastPathComponent == ".git"
+            ? (scope as NSString).deletingLastPathComponent : scope
+        return (folder as NSString).abbreviatingWithTildeInPath
+    }
+
+    /// Records that a person corrected `rule` at `path`. One correction per rule, item and kind; the latest wins.
+    package mutating func correct(
+        _ rule: String, _ kind: Correction.Kind, path: String, scope: String, date: Date
+    ) {
+        guard !rule.isEmpty, let path = Self.normalized(path), let scope = Self.normalized(scope) else {
+            return
+        }
+        var list = corrections[rule, default: []].filter {
+            !($0.kind == kind && $0.path.lowercased() == path.lowercased())
+        }
+        list.append(Correction(kind: kind, path: path, scope: scope, date: date))
+        corrections[rule] = list.sorted { ($0.path, $0.kind.rawValue) < ($1.path, $1.kind.rawValue) }
+    }
+
+    /// Records protecting `path` as a correction of each rule with a finding at, inside or around it.
+    package mutating func correct(protecting path: String, findings: [TidyFinding], date: Date) {
+        guard let folded = Self.normalized(path)?.lowercased() else { return }
+        for finding in findings where finding.action.kind != .report {
+            guard let target = finding.path, let found = Self.normalized(target)?.lowercased(),
+                Self.overlaps(found, folded), let scope = Self.scope(of: finding)
+            else { continue }
+            correct(finding.rule, .protected, path: target, scope: scope, date: date)
+        }
+    }
+
+    /// Withdraws a put-back correction when the person moves the same item to Trash again with Redo.
+    package mutating func withdraw(restoring path: String, rule: String) {
+        guard let path = Self.normalized(path)?.lowercased(), let list = corrections[rule] else { return }
+        let kept = list.filter { !($0.kind == .restored && $0.path.lowercased() == path) }
+        corrections[rule] = kept.isEmpty ? nil : kept
+    }
+
+    /// Forgets the corrections of `rule`, or of every rule. Returns how many were forgotten.
+    @discardableResult
+    package mutating func forgetCorrections(of rule: String? = nil) -> Int {
+        guard let rule else {
+            defer { corrections = [:] }
+            return corrections.values.reduce(0) { $0 + $1.count }
+        }
+        return corrections.removeValue(forKey: rule)?.count ?? 0
+    }
+
+    /// Every scope where a rule asks first, by rule and scope.
+    package var demotions: [Demotion] {
+        corrections.flatMap { rule, list in
+            Dictionary(grouping: list) { $0.scope.lowercased() }.values.compactMap { group -> Demotion? in
+                let count = Set(group.map { $0.path.lowercased() }).count
+                return count >= Self.demotion
+                    ? Demotion(rule: rule, scope: group[0].scope, corrections: count) : nil
+            }
+        }
+        .sorted { ($0.rule, $0.scope) < ($1.rule, $1.scope) }
+    }
+
+    /// Why `finding` needs a person even where its rule may act alone, or nil. A rule never acts alone again on an
+    /// item the person put back, and asks first in a scope where the person corrected it `demotion` times.
+    package func held(_ finding: TidyFinding) -> String? {
+        guard let list = corrections[finding.rule] else { return nil }
+        if let path = finding.path.flatMap(Self.normalized)?.lowercased(),
+            let restored = list.filter({ $0.kind == .restored && $0.path.lowercased() == path })
+                .max(by: { $0.date < $1.date })
+        {
+            return restored.evidence
+        }
+        guard let scope = Self.scope(of: finding) else { return nil }
+        let count = Set(
+            list.filter { $0.scope.lowercased() == scope.lowercased() }.map { $0.path.lowercased() }
+        )
+        .count
+        guard count >= Self.demotion else { return nil }
+        return Demotion(rule: finding.rule, scope: scope, corrections: count).reason
+    }
+
+    /// Corrections of items at, inside or around `path`, and of items in a scope that holds it.
+    package func corrections(near path: String) -> [(rule: String, correction: Correction)] {
+        guard let folded = Self.normalized(path)?.lowercased() else { return [] }
+        return corrections.keys.sorted().flatMap { rule in
+            corrections[rule, default: []].filter { correction in
+                let scope = correction.scope.lowercased()
+                return Self.overlaps(correction.path.lowercased(), folded) || folded.hasPrefix(scope + "/")
+            }.map { (rule, $0) }
+        }
+    }
+}
+
+/// One correction, or nil when this build can't read it.
+private struct Lenient: Decodable {
+    let correction: TidyPolicy.Correction?
+
+    init(from decoder: any Decoder) throws {
+        correction = try? TidyPolicy.Correction(from: decoder)
     }
 }
 

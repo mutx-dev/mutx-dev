@@ -61,7 +61,7 @@ struct TidyExecutor: Sendable {
                 let automatic = survey.findings.filter { finding in
                     rules.first { $0.id == finding.rule }.map {
                         context.policy.unattendedMode(for: $0) == .automatic
-                    } == true
+                    } == true && context.policy.held(finding) == nil
                 }
                 run = await act(
                     TidyPlan(findings: automatic, created: context.now), run, attended: false, context)
@@ -224,6 +224,7 @@ struct TidyExecutor: Sendable {
             guard context.policy.unattendedMode(for: rule) == .automatic else {
                 throw Failure("This rule needs a person to review it.")
             }
+            if let reason = context.policy.held(finding) { throw Failure(reason) }
         }
         let kind = finding.action.kind
         guard kind != .report else { throw Failure("Shown for coverage only. Nothing to do.") }
@@ -590,11 +591,31 @@ struct TidyExecutor: Sendable {
         }
         defer { withExtendedLifetime(lock) {} }
         var failures: [String: String] = [:]
+        var corrected: [(entry: TidyEntry, scope: String)] = []
         for entry in entries {
-            do { try await journal.restore(entry) } catch { failures[entry.id] = error.localizedDescription }
+            do {
+                try await journal.restore(entry)
+                let repository = await journal.repository(of: entry.id)
+                if let scope = TidyPolicy.scope(of: entry.original, repository: repository) {
+                    corrected.append((entry, scope))
+                }
+            } catch { failures[entry.id] = error.localizedDescription }
+        }
+        // Putting back what a rule removed corrects it: the rule never removes that item on its own again. A policy
+        // that can't be saved costs only the lesson; the item is back either way.
+        if !corrected.isEmpty {
+            let date = Date()
+            _ = try? TidyPolicy.update(at: policyFile) { policy in
+                for (entry, scope) in corrected {
+                    policy.correct(entry.rule, .restored, path: entry.original, scope: scope, date: date)
+                }
+            }
         }
         return failures
     }
+
+    /// The policy beside the journal, where corrections are recorded.
+    var policyFile: URL { directory.appending(path: "policy.json") }
 
     /// Move put-back entries to Trash again, as a new run a person started. Each must still be the exact item that
     /// was put back, in the same folder, unprotected and not in use; a worktree must still be clean.
@@ -628,6 +649,12 @@ struct TidyExecutor: Sendable {
             }
         } catch {
             run.skipped.append(.init(finding: "", reason: error.localizedDescription))
+        }
+        // Moving an item back to Trash takes back the correction that putting it back recorded.
+        if !run.entries.isEmpty {
+            _ = try? TidyPolicy.update(at: policyFile) { policy in
+                for entry in run.entries { policy.withdraw(restoring: entry.original, rule: entry.rule) }
+            }
         }
         run.finished = Date()
         try? await journal.finish(run)
@@ -798,7 +825,7 @@ final class TidyLock: Sendable {
 ///   "lastRun": { "id": "…", "trigger": "scheduled", "date": "…", "bytes": 0, "items": 0, "skipped": 0 } | absent,
 ///   "pending": { "surveyed": "…" | absent, "automaticBytes": 0, "reviewBytes": 0, "reviewItems": 0, "items": 0,
 ///                "census": true | absent },
-///   "projects": [ { "path": "/…", "reclaimableBytes": 0 } ] }
+///   "projects": [ { "path": "/…", "reclaimableBytes": 0 } ], "demotedScopes": 0 }
 /// ```
 ///
 /// `pending` describes the last published survey minus what later runs acted on (kept in `pending.json`).
@@ -848,6 +875,8 @@ package struct TidyStatus: Codable, Sendable, Equatable {
     package var lastRun: Run?
     package var pending = Pending()
     package var projects: [Project] = []
+    /// Scopes where a rule asks first because the person corrected it there. Absent in files from older versions.
+    package var demotedScopes: Int?
 
     package static func read(from directory: URL = TidyJournal.directory) -> TidyStatus? {
         let decoder = JSONDecoder()
@@ -876,6 +905,7 @@ extension TidyExecutor {
             statfs(context.home.path, &volume) == 0 ? Int64(volume.f_bavail) * Int64(volume.f_bsize) : 0
         status.reclaimedToday = await journal.reclaimed(since: Calendar.current.startOfDay(for: now))
         status.reclaimedTotal = await journal.reclaimed(since: .distantPast)
+        status.demotedScopes = context.policy.demotions.count
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let decoder = JSONDecoder()
@@ -904,7 +934,7 @@ extension TidyExecutor {
                     context.policy.automatic
                     && rules.first { $0.id == finding.rule }.map {
                         context.policy.unattendedMode(for: $0) == .automatic
-                    } == true
+                    } == true && context.policy.held(finding) == nil
                 if automatic {
                     totals.automaticBytes &+= finding.bytes
                 } else {
