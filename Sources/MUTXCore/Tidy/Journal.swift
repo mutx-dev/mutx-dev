@@ -8,9 +8,12 @@ import Foundation
 /// The journal never stores file contents, commands from repositories or transcripts.
 package actor TidyJournal {
     package static let shared = TidyJournal()
+    /// Names MUTX's data folder and defaults. A bare `swift build` binary has no bundle, so it uses the debug app's
+    /// data and never the installed app's.
+    package static var identifier: String { Bundle.main.bundleIdentifier ?? "dev.mutx.desktop.debug" }
     /// Per bundle id, so a debug build never reads or writes the installed app's policy and journal.
     package static var directory: URL {
-        URL.applicationSupportDirectory.appending(path: Bundle.main.bundleIdentifier ?? "dev.mutx.desktop")
+        URL.applicationSupportDirectory.appending(path: identifier)
     }
 
     /// Where an item went in Trash, so it can be put back or purged only while it is still the same item.

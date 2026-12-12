@@ -796,7 +796,8 @@ final class TidyLock: Sendable {
 /// ```
 /// { "version": 1, "date": "…", "free": 0, "reclaimedToday": 0, "reclaimedTotal": 0,
 ///   "lastRun": { "id": "…", "trigger": "scheduled", "date": "…", "bytes": 0, "items": 0, "skipped": 0 } | absent,
-///   "pending": { "surveyed": "…" | absent, "automaticBytes": 0, "reviewBytes": 0, "reviewItems": 0 },
+///   "pending": { "surveyed": "…" | absent, "automaticBytes": 0, "reviewBytes": 0, "reviewItems": 0, "items": 0,
+///                "census": true | absent },
 ///   "projects": [ { "path": "/…", "reclaimableBytes": 0 } ] }
 /// ```
 ///
@@ -817,6 +818,22 @@ package struct TidyStatus: Codable, Sendable, Equatable {
         package var automaticBytes: Int64 = 0
         package var reviewBytes: Int64 = 0
         package var reviewItems = 0
+        /// Every pending finding, automatic or not.
+        package var items = 0
+        /// False when the survey's process census was incomplete, so everything counted as in use.
+        package var census: Bool?
+
+        package init(surveyed: Date? = nil) { self.surveyed = surveyed }
+
+        package init(from decoder: any Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            surveyed = try values.decodeIfPresent(Date.self, forKey: .surveyed)
+            automaticBytes = try values.decodeIfPresent(Int64.self, forKey: .automaticBytes) ?? 0
+            reviewBytes = try values.decodeIfPresent(Int64.self, forKey: .reviewBytes) ?? 0
+            reviewItems = try values.decodeIfPresent(Int.self, forKey: .reviewItems) ?? 0
+            items = try values.decodeIfPresent(Int.self, forKey: .items) ?? 0
+            census = try values.decodeIfPresent(Bool.self, forKey: .census)
+        }
     }
     package struct Project: Codable, Sendable, Equatable {
         package let path: String
@@ -879,6 +896,8 @@ extension TidyExecutor {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if let pending {
             var totals = TidyStatus.Pending(surveyed: pending.surveyed)
+            totals.census = survey.map(\.liveness.complete) ?? status.pending.census
+            totals.items = pending.findings.count
             var projects: [String: Int64] = [:]
             for finding in pending.findings {
                 let automatic =

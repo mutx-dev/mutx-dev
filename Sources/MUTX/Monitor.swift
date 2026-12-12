@@ -139,7 +139,7 @@ final class Monitor {
     ) {
         self.defaults = defaults
         self.home = home
-        let identifier = Bundle.main.bundleIdentifier ?? "dev.mutx.desktop"
+        let identifier = TidyJournal.identifier
         let file =
             historyFile
             ?? home.appendingPathComponent("Library/Application Support/\(identifier)/Storage.plist")

@@ -10,6 +10,10 @@ struct HeadlessEnvironment: Sendable {
     var rules: @Sendable () -> [any TidyRule]
     var context: @Sendable () async -> TidyContext
     var survey: @Sendable (TidyContext, [any TidyRule]) async -> TidySurvey
+    /// Rewrites `status.json` from an unfiltered survey.
+    var publish: @Sendable (TidySurvey, TidyContext) async -> Void
+    /// The engine's `status.json`, if any.
+    var status: @Sendable () -> TidyStatus?
     var apply: @Sendable (TidyPlan, TidyTrigger, TidyContext) async -> TidyRun
     var tidy: @Sendable (TidyTrigger, TidyContext) async -> (TidySurvey, TidyRun)
     var runs: @Sendable () async -> [TidyRun]
@@ -50,6 +54,8 @@ struct HeadlessEnvironment: Sendable {
                     bollard: options?.bollard ?? false, projectFolders: roots + (options?.folders ?? []))
             },
             survey: { await TidyEngine.survey($0, rules: $1) },
+            publish: { await TidyEngine.publish($0, context: $1) },
+            status: { TidyStatus.read() },
             apply: { await TidyEngine.apply($0, trigger: $1, context: $2) },
             tidy: { await TidyEngine.tidy(trigger: $0, context: $1) },
             runs: { await TidyJournal.shared.runs() },
@@ -99,14 +105,14 @@ struct Tidier: Sendable {
 
     func status(fresh: Bool) async -> HeadlessReport {
         let now = environment.now()
-        var pending = TidyStatusFile.load(from: environment.support)
         var notes: [String] = []
         if fresh {
             let context = await environment.context()
             let survey = await environment.survey(context, active(context.policy))
-            pending = record(survey, policy: context.policy, acted: [])
+            await environment.publish(survey, context)
             if !survey.liveness.complete { notes.append(Self.censusNote) }
         }
+        let pending = environment.status()?.pending
         let policy = TidyPolicy.load(from: environment.policyFile)
         let last = await environment.runs().max { $0.started < $1.started }
         let today = await environment.reclaimed(Calendar.current.startOfDay(for: now))
@@ -118,10 +124,12 @@ struct Tidier: Sendable {
             "automatic": policy.automatic,
             "schedule": schedule,
             "lastRun": last.map(Self.describe) ?? NSNull(),
-            "pending": pending.map { pending -> Any in
-                [
-                    "updated": Self.stamp(pending.updated), "automatic": pending.automatic,
-                    "review": pending.review, "findings": pending.findings, "census": pending.census,
+            "pending": pending.flatMap { pending -> Any? in
+                guard let surveyed = pending.surveyed else { return nil }
+                return [
+                    "updated": Self.stamp(surveyed), "automatic": pending.automaticBytes,
+                    "review": pending.reviewBytes, "findings": pending.items,
+                    "census": pending.census ?? true,
                 ]
             } ?? NSNull(),
         ]
@@ -138,10 +146,10 @@ struct Tidier: Sendable {
         } else {
             lines.append("Last run\tnone")
         }
-        if let pending {
+        if let pending, let surveyed = pending.surveyed {
             lines.append(
-                "Pending\t\(Self.size(pending.automatic)) automatic · \(Self.size(pending.review)) to review · "
-                    + "as of \(Self.stamp(pending.updated))")
+                "Pending\t\(Self.size(pending.automaticBytes)) automatic · \(Self.size(pending.reviewBytes)) to review · "
+                    + "as of \(Self.stamp(surveyed))")
         } else {
             lines.append("Pending\tunknown, run mutx --status --fresh")
         }
@@ -290,7 +298,7 @@ struct Tidier: Sendable {
                 active(context.policy).filter { ids.isEmpty || ids.contains($0.id) }, bound, context)
             survey = await environment.survey(context, rules)
             policy = context.policy
-            if ids.isEmpty && bound == nil { _ = record(survey, policy: policy, acted: []) }
+            if ids.isEmpty && bound == nil { await environment.publish(survey, context) }
             created = environment.now()
         }
         let findings = survey.findings.filter { Self.inside($0, bound) }
@@ -421,8 +429,8 @@ struct Tidier: Sendable {
             }
             run = await environment.apply(TidyPlan(findings: automatic, created: context.now), trigger, context)
         } else {
+            // The engine publishes the survey and the run itself.
             (survey, run) = await environment.tidy(trigger, context)
-            _ = record(survey, policy: context.policy, acted: Set(run.entries.map(\.original)))
         }
         return run.busy ? busy(trigger) : outcome(run)
     }
@@ -519,26 +527,6 @@ struct Tidier: Sendable {
             code: unattended ? HeadlessReport.nothing : HeadlessReport.refused,
             object: ["run": NSNull(), "busy": true],
             text: "Another MUTX run is tidying. Try again when it finishes.")
-    }
-
-    /// Saves what an unfiltered survey left pending. Status is best effort; a failed write never fails a run.
-    private func record(_ survey: TidySurvey, policy: TidyPolicy, acted: Set<String>) -> TidyStatusFile {
-        var status = TidyStatusFile(
-            updated: survey.date, automatic: 0, review: 0, findings: 0, census: survey.liveness.complete)
-        let rules = environment.rules()
-        // Report findings only explain held space; nothing would act on them.
-        for finding in survey.findings
-        where finding.action.kind != .report && !acted.contains(finding.path ?? "") {
-            guard let rule = rules.first(where: { $0.id == finding.rule }) else { continue }
-            status.findings += 1
-            if policy.unattendedMode(for: rule) == .automatic {
-                status.automatic &+= finding.bytes
-            } else {
-                status.review &+= finding.bytes
-            }
-        }
-        try? status.save(in: environment.support)
-        return status
     }
 
     /// Findings grouped by rule, in rule order.

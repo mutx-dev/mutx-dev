@@ -117,6 +117,11 @@ struct HeadlessTests {
                                 seconds: 0)
                         }, liveness: context.liveness.summary)
                 },
+                publish: { survey, context in
+                    await TidyExecutor(rules: rules, directory: support).publish(
+                        survey: survey, context: context)
+                },
+                status: { TidyStatus.read(from: support) },
                 apply: { plan, trigger, context in
                     calls.apply(plan, trigger)
                     var run = TidyRun(id: "run-1", trigger: trigger, started: context.now)
@@ -309,7 +314,7 @@ struct HeadlessTests {
                 "rule", "path", "title", "detail", "bytes", "lastActivity", "owner", "action", "arguments",
             ])
         // A filtered survey says nothing about the whole disk, so it must not overwrite status.
-        #expect(TidyStatusFile.load(from: fixture.support) == nil)
+        #expect(TidyStatus.read(from: fixture.support) == nil)
         // Rules whose territory can't reach the scope aren't surveyed at all.
         #expect(fixture.calls.surveyed.last == ["scratch"])
 
@@ -324,7 +329,7 @@ struct HeadlessTests {
 
         let whole = await fixture.tidier.plan(rules: [], scope: nil, creator: .script)
         #expect(try object(whole)["creator"] as? String == "script")
-        #expect(TidyStatusFile.load(from: fixture.support)?.findings == 3)
+        #expect(TidyStatus.read(from: fixture.support)?.pending.items == 3)
     }
 
     @Test func onlyPeopleApproveReviewFindings() async throws {

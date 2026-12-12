@@ -91,7 +91,7 @@ public actor UsageReader {
     }
 
     public static func defaultCache(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
-        let identifier = Bundle.main.bundleIdentifier ?? "dev.mutx.desktop"
+        let identifier = TidyJournal.identifier
         return home.appending(path: "Library/Application Support/\(identifier)/usage-cache.bin")
     }
 

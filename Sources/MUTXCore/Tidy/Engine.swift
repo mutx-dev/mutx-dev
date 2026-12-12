@@ -252,6 +252,12 @@ package enum TidyEngine {
 
     /// Survey, purge expired grace items, then apply every automatic finding unattended.
     /// Used by the schedule, CLI `--tidy`, MCP `tidy` without a plan, and hooks.
+    /// Rewrite `status.json` from a survey of every active rule, for Bollard and the menu bar. A filtered survey says
+    /// nothing about the whole disk, so callers publish only unfiltered ones.
+    package static func publish(_ survey: TidySurvey, context: TidyContext) async {
+        await TidyExecutor().publish(survey: survey, context: context)
+    }
+
     package static func tidy(trigger: TidyTrigger, context: TidyContext) async -> (TidySurvey, TidyRun) {
         await TidyExecutor().tidy(trigger: trigger, context: context)
     }

@@ -76,31 +76,3 @@ enum PlanStore {
         }
     }
 }
-
-/// What the last survey left to do. Read by `--status`, the app and Bollard. Never holds paths' contents.
-struct TidyStatusFile: Codable, Sendable, Equatable {
-    var updated: Date
-    /// Bytes the next automatic run would act on, if the master switch is on.
-    var automatic: Int64
-    /// Bytes waiting for a person's review.
-    var review: Int64
-    var findings: Int
-    /// False when the process census was incomplete, so every finding was held back.
-    var census: Bool
-
-    static func file(in support: URL) -> URL { support.appending(path: "status.json") }
-
-    static func load(from support: URL) -> TidyStatusFile? {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return (try? Data(contentsOf: file(in: support))).flatMap { try? decoder.decode(Self.self, from: $0) }
-    }
-
-    func save(in support: URL) throws {
-        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        try encoder.encode(self).write(to: Self.file(in: support), options: .atomic)
-    }
-}
