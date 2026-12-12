@@ -61,7 +61,7 @@
     },
     {
       "source": "/docs",
-      "destination": "https://mutx.dev/#guide",
+      "destination": "https://github.com/mutx-dev/mutx-dev/blob/main/docs/guide.md",
       "permanent": false
     },
     {
