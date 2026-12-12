@@ -19,10 +19,15 @@ public struct InventoryRoot: Identifiable, Hashable, Sendable {
     public let groupBuilds: Bool
     /// Also total the direct children by name family, for shared temporary folders.
     public let families: Bool
+    /// Names of folders that macOS denies to every app wherever they are in the root, such as `TemporaryItems` in
+    /// `$TMPDIR` and in each `$TMPDIR/<bundle id>`. A denied folder of such a name is listed as not measured instead
+    /// of making the whole root incomplete.
+    public let protectedNames: Set<String>
 
     public init(
         id: String, url: URL, scope: InventoryScope = .recursive,
-        review: InventoryReview = .none, groupBuilds: Bool = false, families: Bool = false
+        review: InventoryReview = .none, groupBuilds: Bool = false, families: Bool = false,
+        protectedNames: Set<String> = []
     ) {
         self.id = id
         self.url = url
@@ -30,10 +35,11 @@ public struct InventoryRoot: Identifiable, Hashable, Sendable {
         self.review = review
         self.groupBuilds = groupBuilds
         self.families = families
+        self.protectedNames = protectedNames
     }
 }
 
-public struct InventoryItem: Identifiable, Hashable, Sendable {
+public struct InventoryItem: Identifiable, Hashable, Sendable, Codable {
     public var id: String { url.path }
     public let url: URL
     public let bytes: Int64
@@ -43,7 +49,7 @@ public struct InventoryItem: Identifiable, Hashable, Sendable {
 }
 
 /// Direct children of a root whose names share a generated pattern, such as `archon-*` or `TemporaryDirectory.*`.
-public struct InventoryFamily: Identifiable, Hashable, Sendable {
+public struct InventoryFamily: Identifiable, Hashable, Sendable, Codable {
     public var id: String { name }
     /// A member's own name when it has no siblings in the family.
     public let name: String
@@ -72,12 +78,73 @@ public struct InventorySummary: Identifiable, Sendable {
     public fileprivate(set) var candidatesTruncated = false
     /// Largest name families among direct children, for roots that ask for them.
     public fileprivate(set) var families: [InventoryFamily] = []
+    /// Folders named in `root.protectedNames` that macOS refused to read, at most 100. They don't make the summary
+    /// incomplete.
+    public fileprivate(set) var protected: [String] = []
     public fileprivate(set) var issues: [String] = []
     public fileprivate(set) var missing = false
     public var isComplete: Bool { !missing && issues.isEmpty }
 
     fileprivate mutating func record(_ issue: String) {
         if issues.count < 6 && !issues.contains(issue) { issues.append(issue) }
+    }
+}
+
+extension InventorySummary {
+    /// What a later launch shows while its first scan runs: totals, the age histogram and the largest entries the
+    /// app already lists. Review candidates are left out because review always needs a fresh measurement.
+    public struct Stored: Codable, Sendable {
+        let bytes: Int64
+        let fileCount: Int
+        let lastModified: Date?
+        /// Hours since 1970 and the bytes last modified in each. Hours older than a week are folded into UTC days.
+        let hours: [Int]
+        let hourBytes: [Int64]
+        let children: [InventoryItem]
+        let childrenTruncated: Bool
+        let buildGroups: [InventoryItem]
+        let buildGroupsTruncated: Bool
+        let buildBytes: Int64
+        let families: [InventoryFamily]
+        let protected: [String]
+        let issues: [String]
+        let missing: Bool
+    }
+
+    public func stored(limit: Int = 50, now: Date) -> Stored {
+        let recent = Int((now.timeIntervalSince1970 / 3600).rounded(.down)) - 8 * 24
+        var folded = [Int: Int64]()
+        for (date, bytes) in buckets {
+            let hour = Int((date.timeIntervalSince1970 / 3600).rounded(.down))
+            folded[hour >= recent ? hour : hour - ((hour % 24) + 24) % 24, default: 0] += bytes
+        }
+        let hours = folded.keys.sorted()
+        return Stored(
+            bytes: bytes, fileCount: fileCount, lastModified: lastModified, hours: hours,
+            hourBytes: hours.map { folded[$0] ?? 0 }, children: Array(children.prefix(limit)),
+            childrenTruncated: childrenTruncated || children.count > limit,
+            buildGroups: Array(buildGroups.prefix(limit)),
+            buildGroupsTruncated: buildGroupsTruncated || buildGroups.count > limit, buildBytes: buildBytes,
+            families: Array(families.prefix(limit)), protected: protected, issues: issues, missing: missing)
+    }
+
+    public init(root: InventoryRoot, stored: Stored) {
+        self.init(root: root)
+        bytes = stored.bytes
+        fileCount = stored.fileCount
+        lastModified = stored.lastModified
+        buckets = Dictionary(
+            zip(stored.hours, stored.hourBytes).map { (Date(timeIntervalSince1970: Double($0) * 3600), $1) },
+            uniquingKeysWith: +)
+        children = stored.children
+        childrenTruncated = stored.childrenTruncated
+        buildGroups = stored.buildGroups
+        buildGroupsTruncated = stored.buildGroupsTruncated
+        buildBytes = stored.buildBytes
+        families = stored.families
+        protected = stored.protected
+        issues = stored.issues
+        missing = stored.missing
     }
 }
 
@@ -185,7 +252,7 @@ public enum Inventory {
     /// Generated parts of a name become `*`: `archon-queue-17` and `archon-queue-9` share `archon-queue-*`, mktemp's
     /// `receipt.zJchUa` is `receipt.*` and Python's `tmpk3j_x9w` is `tmp*`. Names without generated parts, such as
     /// `com.apple.Safari` or `node-compile-cache`, stay whole.
-    static func family(_ name: String) -> String {
+    package static func family(_ name: String) -> String {
         let rest = name.utf8.dropFirst(3)
         if name.hasPrefix("tmp"), rest.count >= 6,
             rest.allSatisfy({ $0 == 95 || (48...57).contains($0) || (97...122).contains($0) })
@@ -216,6 +283,19 @@ public enum Inventory {
         }
         close()
         return family
+    }
+
+    /// Direct children of `folder` that belong to `family`, by name only, sorted and at most `limit`.
+    package static func members(of family: InventoryFamily, in folder: URL, limit: Int = 500) -> [URL] {
+        guard family.members > 1 else {
+            var info = stat()
+            let url = folder.appending(path: family.name)
+            return lstat(url.path, &info) == 0 ? [url] : []
+        }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        return names.filter { Self.family($0) == family.name }.sorted().prefix(limit).map {
+            folder.appending(path: $0)
+        }
     }
 
     /// Digits, or mktemp's mixed-case letters such as `QHUawb`. Words and Title-case names are not generated.
@@ -386,6 +466,7 @@ private final class Part {
     var candidateBytes: Int64 = 0
     /// The first path of each hard-linked inode met in this part.
     var links: [DiskKey: LinkUse] = [:]
+    var protected: [String] = []
     var issues: [String] = []
 
     func record(_ issue: String) {
@@ -412,6 +493,7 @@ private final class Part {
         candidateCount += other.candidateCount
         candidateBytes += other.candidateBytes
         for (key, use) in other.links where links[key].map({ use.path < $0.path }) ?? true { links[key] = use }
+        protected += other.protected
         other.issues.forEach(record)
     }
 }
@@ -527,6 +609,7 @@ private final class Scan: @unchecked Sendable {
             }
         }
         part.issues.forEach { summary.record($0) }
+        summary.protected = Set(part.protected).sorted()
         summary.bytes = part.total.bytes
         summary.fileCount = part.total.count
         summary.lastModified = part.total.latest
@@ -675,7 +758,14 @@ private final class Walker {
 
     private func list(_ folder: Frame) throws {
         let failure = try reader.read(folder.fd) { entry in try visit(entry, in: folder) }
-        if failure != 0 { accessIssue((folder.path as NSString).lastPathComponent, failure) }
+        guard failure != 0 else { return }
+        let name = (folder.path as NSString).lastPathComponent
+        // Some protected folders open but refuse to list.
+        if protects(name, failure) {
+            protect(folder.path)
+        } else {
+            accessIssue(name, failure)
+        }
     }
 
     private func visit(_ entry: DirectoryEntry, in folder: Frame) throws {
@@ -693,7 +783,7 @@ private final class Walker {
         let selected = folder.filters.first { rule in rule.1.contains { fnmatch($0, name, 0) == 0 } }?.0
         if root.scope != .recursive && selected != index { return }
         guard entry.error == 0 else {
-            accessIssue(name, entry.error)
+            accessIssue(name, entry.error, in: folder)
             return
         }
         let info = entry.info
@@ -721,7 +811,7 @@ private final class Walker {
     private func descend(_ name: String, expected: DiskKey, in parent: Frame) throws -> Frame? {
         let fd = openat(parent.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
-            accessIssue(name, errno)
+            accessIssue(name, errno, in: parent)
             return nil
         }
         var opened = stat()
@@ -793,9 +883,22 @@ private final class Walker {
     }
 
     /// An entry removed after its folder was listed is gone, not unmeasured; busy temporary folders do this constantly.
-    private func accessIssue(_ name: String, _ code: Int32) {
+    /// A folder macOS protects from every app is expected and recorded apart from issues.
+    private func accessIssue(_ name: String, _ code: Int32, in folder: Frame? = nil) {
+        if let folder, protects(name, code) {
+            protect(folder.path + "/" + name)
+            return
+        }
         guard part.issues.count < 6, code != ENOENT else { return }
         part.record("\(name) — \(POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO).localizedDescription)")
+    }
+
+    private func protects(_ name: String, _ code: Int32) -> Bool {
+        (code == EPERM || code == EACCES) && root.protectedNames.contains(name)
+    }
+
+    private func protect(_ path: String) {
+        if part.protected.count < 100 { part.protected.append(path) }
     }
 
     static let protectedFolders: Set<String> = Set(buildFolders.map { $0.lowercased() }).union([

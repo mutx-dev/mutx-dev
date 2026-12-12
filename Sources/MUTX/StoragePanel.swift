@@ -80,10 +80,11 @@ private struct StorageReport {
 
 struct StoragePanel: View {
     @Environment(Monitor.self) private var monitor
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let snapshot: StorageSnapshot
     @State private var plot = StoragePlot.modified
     @State private var order = StorageOrder.size
-    @State private var detail: StorageRow?
+    @State private var detail: (row: StorageRow, list: StorageDetailList)?
     @State private var reviewing = false
     @State private var issues = false
 
@@ -100,6 +101,8 @@ struct StoragePanel: View {
                 }
                 stats(report)
                 breakdown(report)
+                let protected = report.rows.flatMap(\.summary.protected)
+                if !protected.isEmpty { ProtectedNote(paths: protected) }
                 ReportMessage(
                     message:
                         "Sizes show allocated space. Shared blocks, snapshots and Trash can affect how much space becomes available."
@@ -119,18 +122,32 @@ struct StoragePanel: View {
                 }.font(.callout).foregroundStyle(Ink.muted)
             }
         }
-        .sheet(item: $detail) { row in StorageDetail(row: row) }
+        .sheet(
+            isPresented: Binding(get: { detail != nil }, set: { if !$0 { detail = nil } })
+        ) {
+            if let detail { StorageDetail(row: detail.row, list: detail.list) }
+        }
         .sheet(isPresented: $reviewing) { ReviewFiles(candidates: report.review) }
     }
 
     private func summary(_ report: StorageReport) -> some View {
         VStack(alignment: .leading, spacing: 17) {
             let count = report.rows.reduce(0) { $0 + $1.summary.fileCount }
-            ReadoutTitle(
-                value: Readout.size(report.total),
-                subtitle:
-                    "\(count.formatted()) files · \(snapshot.issues.isEmpty ? "Measured on disk" : "Partial measurement")"
-            )
+            VStack(alignment: .leading, spacing: 9) {
+                ReadoutTitle(
+                    value: Readout.size(report.total),
+                    subtitle:
+                        "\(count.formatted()) files · \(snapshot.issues.isEmpty ? "Measured on disk" : "Partial measurement")"
+                )
+                if snapshot.updating {
+                    StorageProgressLine(
+                        progress: monitor.progress,
+                        fallback:
+                            "Showing the scan from \(snapshot.date.formatted(date: .abbreviated, time: .shortened))"
+                    )
+                    .help("Rows marked with a clock still show the previous scan.")
+                }
+            }
             VStack(spacing: 9) {
                 ForEach(report.groups, id: \.self) { group in
                     let bytes = report.rows.filter { $0.group == group }.reduce(Int64.zero) { $0 + $1.bytes }
@@ -161,7 +178,11 @@ struct StoragePanel: View {
                     .buttonStyle(.plain).foregroundStyle(Ink.orange).fontWeight(.medium)
             }
         }
+        .contentTransition(.numericText()).animation(figures, value: report.total)
     }
+
+    /// Figures roll as locations finish, and simply change under Reduce Motion.
+    private var figures: Animation? { reduceMotion ? nil : .smooth(duration: 0.35) }
 
     private func timeline(_ report: StorageReport) -> some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -203,7 +224,7 @@ struct StoragePanel: View {
 
     private func stats(_ report: StorageReport) -> some View {
         HStack(spacing: 22) {
-            Metric("Mac available", monitor.freeBytes.map(Readout.size) ?? "—")
+            Metric("Mac available", monitor.freeBytes.map(Readout.size) ?? (monitor.active ? "Checking…" : "—"))
             Metric("Modified · \(monitor.range.label)", Readout.size(report.recent))
             Metric("Build folders", Readout.size(report.rows.reduce(Int64.zero) { $0 + $1.summary.buildBytes }))
             Metric(
@@ -211,8 +232,11 @@ struct StoragePanel: View {
                     "Since " + $0.from.formatted(.dateTime.month(.abbreviated).day().hour().minute())
                 } ?? "Change",
                 Readout.delta(report.change?.bytes))
-            Metric("Reviewable files", report.review.count.formatted())
+            Metric(
+                "Reviewable files",
+                snapshot.updating && report.review.isEmpty ? "Checking…" : report.review.count.formatted())
         }.padding(.vertical, 4)
+            .contentTransition(.numericText()).animation(figures, value: report.total)
     }
 
     private func breakdown(_ report: StorageReport) -> some View {
@@ -239,9 +263,10 @@ struct StoragePanel: View {
             }.font(.system(size: 12)).foregroundStyle(Ink.muted).padding(.bottom, 8)
             ForEach(rows) { item in
                 let row = item.source
+                let stale = snapshot.pending.contains(row.id)
                 Line()
                 Button {
-                    detail = row
+                    detail = (row, .items)
                 } label: {
                     HStack(spacing: 14) {
                         VStack(alignment: .leading, spacing: 6) {
@@ -258,6 +283,12 @@ struct StoragePanel: View {
                                 if !row.summary.isComplete {
                                     Image(systemName: "exclamationmark.triangle").foregroundStyle(Ink.warning)
                                 }
+                                if stale {
+                                    Image(systemName: "clock").font(.system(size: 11)).foregroundStyle(
+                                        Ink.faint
+                                    )
+                                    .help("From the previous scan. Measuring again.")
+                                }
                             }
                             ShareBar(
                                 fraction: Double(row.bytes) / Double(max(1, report.total)), tint: row.group.tint
@@ -269,7 +300,9 @@ struct StoragePanel: View {
                         Text(Readout.delta(item.growth)).frame(width: 102, alignment: .trailing)
                             .foregroundStyle((item.growth ?? 0) > 0 ? Ink.orange : Ink.muted)
                         Text(Readout.size(row.bytes)).fontWeight(.medium).frame(
-                            width: 103, alignment: .trailing)
+                            width: 103, alignment: .trailing
+                        )
+                        .foregroundStyle(stale ? Ink.muted : Color.primary)
                         Image(systemName: "chevron.right").font(.system(size: 11)).frame(width: 17)
                             .foregroundStyle(Ink.faint)
                     }
@@ -278,7 +311,34 @@ struct StoragePanel: View {
                     )
                     .rowHover()
                 }.buttonStyle(.plain).help(row.location.root.url.shortPath)
+                if row.group == .temporary { families(row) }
             }
+            // Locations never measured before hold their place below the finished ones.
+            let waiting =
+                monitor.storageFilter == nil
+                ? snapshot.pending.subtracting(snapshot.rows.map(\.id)).subtracting(snapshot.sizes.keys).count
+                : 0
+            ForEach(0..<min(waiting, 4), id: \.self) { _ in LocationPlaceholder() }
+        }
+    }
+
+    /// The largest name families of a temporary folder, such as `pytest-of-*` or mktemp workspaces.
+    @ViewBuilder private func families(_ row: StorageRow) -> some View {
+        let shown = row.summary.families.filter { $0.bytes * 50 >= row.bytes && $0.bytes > 0 }.prefix(4)
+        if !shown.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(shown)) { family in
+                    FamilyRow(root: row.location.root.url, family: family, total: row.bytes, compact: true)
+                }
+                if row.summary.families.count > shown.count {
+                    Button("All \(row.summary.families.count) name families…") { detail = (row, .families) }
+                        .buttonStyle(.plain).foregroundStyle(Ink.orange).font(
+                            .system(size: 12, weight: .medium)
+                        )
+                        .padding(.vertical, 6)
+                }
+            }
+            .padding(.leading, 17).padding(.trailing, 31).padding(.bottom, 6)
         }
     }
 

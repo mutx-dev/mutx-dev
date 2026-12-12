@@ -93,6 +93,8 @@ struct Dashboard: View {
                     } else if studio.section == .storage {
                         if let storage = monitor.storage {
                             StoragePanel(snapshot: storage)
+                        } else if monitor.active {
+                            StoragePlaceholder(progress: monitor.progress)
                         } else {
                             loading
                         }
@@ -221,5 +223,103 @@ extension CodexLimit {
         if windowMinutes.isMultiple(of: 1440) { return "\(windowMinutes / 1440)d" }
         if windowMinutes.isMultiple(of: 60) { return "\(windowMinutes / 60)h" }
         return "\(windowMinutes)m"
+    }
+}
+
+/// Placeholder content while data loads: redacted shapes with a slow pulse, still when Reduce Motion is on.
+private struct LoadingPlaceholder: ViewModifier {
+    let active: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dimmed = false
+
+    func body(content: Content) -> some View {
+        content
+            .redacted(reason: active ? .placeholder : [])
+            .opacity(active && dimmed ? 0.45 : 1)
+            .animation(
+                active && !reduceMotion
+                    ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : .default,
+                value: dimmed
+            )
+            .onAppear { dimmed = active && !reduceMotion }
+            .onChange(of: active) { _, now in dimmed = now && !reduceMotion }
+            .accessibilityHidden(active)
+    }
+}
+
+extension View {
+    func loading(_ active: Bool) -> some View { modifier(LoadingPlaceholder(active: active)) }
+}
+
+/// What Storage shows before its first location is measured: the shape of the report, not a blank page.
+struct StoragePlaceholder: View {
+    let progress: StorageProgress?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 27) {
+            HStack(alignment: .top, spacing: 49) {
+                VStack(alignment: .leading, spacing: 17) {
+                    VStack(alignment: .leading, spacing: 9) {
+                        ReadoutTitle(value: "000,0 GB", subtitle: "0.000.000 files · Measured on disk")
+                            .loading(true)
+                        StorageProgressLine(progress: progress)
+                    }
+                    VStack(spacing: 9) {
+                        ForEach(StorageGroup.allCases.prefix(5), id: \.self) { group in
+                            HStack(spacing: 9) {
+                                Swatch(color: group.tint)
+                                Text(group.label).fontWeight(.medium)
+                                Spacer()
+                                Text("00,0 GB")
+                            }.font(.system(size: 14))
+                        }
+                    }.loading(true)
+                }.frame(width: 290, alignment: .leading)
+                RoundedRectangle(cornerRadius: 8).fill(Ink.panel).frame(height: 230).frame(maxWidth: .infinity)
+                    .loading(true)
+            }
+            VStack(spacing: 0) {
+                ForEach(0..<6, id: \.self) { _ in LocationPlaceholder() }
+            }
+        }
+        .accessibilityElement(children: .ignore).accessibilityLabel("Measuring storage")
+    }
+}
+
+/// A location row that has not been measured yet.
+struct LocationPlaceholder: View {
+    var body: some View {
+        Line()
+        HStack {
+            Text("Location name").fontWeight(.medium)
+            Spacer()
+            Text("000.000")
+            Text("00,0 GB").frame(width: 103, alignment: .trailing)
+        }.font(.system(size: 14)).frame(height: 46).loading(true)
+    }
+}
+
+/// "Updating… 12 of 38 locations" and the location being measured, while a scan runs.
+struct StorageProgressLine: View {
+    let progress: StorageProgress?
+    var fallback: String?
+
+    var body: some View {
+        let measured = progress.map { "\($0.finished) of \($0.total) locations" }
+        let current = progress.flatMap { progress in
+            progress.name.map { name in
+                progress.bytes > 0 ? "\(name) · \(Readout.size(progress.bytes)) so far" : name
+            }
+        }
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            ProgressView().controlSize(.mini).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2 }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(["Updating…", measured].compactMap { $0 }.joined(separator: " ")).fontWeight(.medium)
+                if let detail = current ?? fallback {
+                    Text(detail).foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
+                }
+            }
+        }
+        .font(.system(size: 12)).monospacedDigit().accessibilityElement(children: .combine)
     }
 }
