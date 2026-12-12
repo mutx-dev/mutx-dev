@@ -108,7 +108,8 @@ private func checked(_ record: WorktreeRecord, _ context: TidyContext) -> String
 /// Git still lists worktrees whose folders are gone, typically `/private/tmp` checkouts after a restart.
 /// Entries on a volume that isn't mounted are never listed, and a finding names the exact admin entries
 /// (`arguments[1...]`) so revalidation refuses if the set Git would prune changed.
-struct PrunableWorktreesRule: TidyRule {
+struct PrunableWorktreesRule: TidyRule, TidyActionKinds {
+    let actions: Set<TidyAction.Kind> = [.pruneWorktrees]
     var shared = WorktreeCensus.sharedTemporary
     let id = "prunable-worktrees"
     let title = "Missing worktrees"
@@ -156,7 +157,8 @@ struct PrunableWorktreesRule: TidyRule {
 }
 
 /// Clean linked worktrees an agent harness made and nobody has touched since.
-struct AgentWorktreeRule: TidyRule {
+struct AgentWorktreeRule: TidyRule, TidyActionKinds {
+    let actions: Set<TidyAction.Kind> = [.removeWorktree]
     enum Kind { case landed, abandoned }
     let kind: Kind
     var shared = WorktreeCensus.sharedTemporary
