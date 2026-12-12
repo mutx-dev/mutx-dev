@@ -50,7 +50,7 @@ struct TidyExecutor: Sendable {
         var run = TidyRun(id: Self.newID(), trigger: trigger, started: Date())
         do {
             guard let lock = try TidyLock(in: directory) else {
-                run.skipped = [.init(finding: "", reason: "Another tidy is running.")]
+                run.skipped = [.busy]
                 run.finished = Date()
                 return (survey, run)
             }
@@ -85,7 +85,7 @@ struct TidyExecutor: Sendable {
         var run = TidyRun(id: Self.newID(), trigger: trigger, started: Date())
         do {
             guard let lock = try TidyLock(in: directory) else {
-                run.skipped = [.init(finding: "", reason: "Another tidy is running.")]
+                run.skipped = [.busy]
                 run.finished = Date()
                 return run
             }
@@ -579,7 +579,7 @@ struct TidyExecutor: Sendable {
             return Dictionary(uniqueKeysWithValues: entries.map { ($0.id, error.localizedDescription) })
         }
         guard let lock else {
-            return Dictionary(uniqueKeysWithValues: entries.map { ($0.id, "Another tidy is running.") })
+            return Dictionary(uniqueKeysWithValues: entries.map { ($0.id, TidyRun.Skip.busy.reason) })
         }
         defer { withExtendedLifetime(lock) {} }
         var failures: [String: String] = [:]
@@ -595,7 +595,7 @@ struct TidyExecutor: Sendable {
         var run = TidyRun(id: Self.newID(), trigger: .manual, started: Date())
         do {
             guard let lock = try TidyLock(in: directory) else {
-                run.skipped = [.init(finding: "", reason: "Another tidy is running.")]
+                run.skipped = [.busy]
                 run.finished = Date()
                 return run
             }

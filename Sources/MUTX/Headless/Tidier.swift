@@ -13,7 +13,10 @@ struct HeadlessEnvironment: Sendable {
     var apply: @Sendable (TidyPlan, TidyTrigger, TidyContext) async -> TidyRun
     var tidy: @Sendable (TidyTrigger, TidyContext) async -> (TidySurvey, TidyRun)
     var runs: @Sendable () async -> [TidyRun]
-    var restore: @Sendable (TidyEntry) async throws -> Void
+    /// Puts entries back under the tidy lock. Returns why each failure happened, by entry id.
+    var restore: @Sendable ([TidyEntry]) async -> [String: String]
+    /// Records that a person approved exactly this plan, so the engine applies its review findings once.
+    var approve: @Sendable (TidyPlan) throws -> Void
     var reclaimed: @Sendable (Date) async -> Int64
     var free: @Sendable () -> Int64?
     var schedule: @Sendable () -> String
@@ -42,7 +45,8 @@ struct HeadlessEnvironment: Sendable {
             apply: { await TidyEngine.apply($0, trigger: $1, context: $2) },
             tidy: { await TidyEngine.tidy(trigger: $0, context: $1) },
             runs: { await TidyJournal.shared.runs() },
-            restore: { try await TidyJournal.shared.restore($0) },
+            restore: { await TidyEngine.restore($0) },
+            approve: { try TidyEngine.approve($0, for: 600) },
             reclaimed: { await TidyJournal.shared.reclaimed(since: $0) },
             free: {
                 let home = URL(filePath: NSHomeDirectory(), directoryHint: .isDirectory)
@@ -251,8 +255,9 @@ struct Tidier: Sendable {
         case commandLine
     }
 
-    /// Applies a saved plan. Findings whose rule isn't automatic need a person's approval: an agent may apply
-    /// them only from a plan a person made, and the command line only after a person at the terminal confirms.
+    /// Applies a saved plan. Findings whose rule isn't automatic unattended need a person's approval. An agent may
+    /// apply only a plan a person made, and the engine still skips its review findings unless the person approved
+    /// that exact plan in the app. The command line applies them after a person at the terminal confirms.
     func apply(_ id: String, by applier: Applier) async -> HeadlessReport {
         let saved: SavedPlan
         do {
@@ -266,7 +271,7 @@ struct Tidier: Sendable {
         let policy = TidyPolicy.load(from: environment.policyFile)
         let rules = environment.rules()
         let review = saved.plan.findings.filter { finding in
-            rules.first { $0.id == finding.rule }.map { policy.mode(for: $0) != .automatic } ?? true
+            rules.first { $0.id == finding.rule }.map { policy.unattendedMode(for: $0) != .automatic } ?? true
         }
         switch applier {
         case .agent:
@@ -292,13 +297,16 @@ struct Tidier: Sendable {
                         "Plan \(id) includes \(review.count) findings that need your review:\n"
                             + listing.joined(separator: "\n"))
                 else { return .failure("Nothing was applied.", code: HeadlessReport.refused) }
+                do { try environment.approve(saved.plan) } catch {
+                    return .failure("Couldn’t record your approval. \(error.localizedDescription)")
+                }
             }
         }
-        guard let lock = runLock() else { return busy(.cli) }
-        defer { FileLock.release(lock) }
+        guard idle() else { return busy(.cli) }
         let context = await environment.context()
-        let run = await environment.apply(saved.plan, applier == .agent ? saved.creator.trigger : .cli, context)
-        return outcome(run)
+        let trigger = applier == .agent ? saved.creator.trigger : .cli
+        let run = await environment.apply(saved.plan, trigger, context)
+        return run.busy ? busy(trigger) : outcome(run)
     }
 
     /// Acts on automatic findings only. With a scope, only on findings at or under it (session-end hooks).
@@ -315,8 +323,7 @@ struct Tidier: Sendable {
             guard let path = Self.physical(scope) else { return .failure("The scope must be a path.") }
             bound = path
         }
-        guard let lock = runLock() else { return busy(trigger) }
-        defer { FileLock.release(lock) }
+        guard idle() else { return busy(trigger) }
         let context = await environment.context()
         let survey: TidySurvey
         let run: TidyRun
@@ -326,7 +333,7 @@ struct Tidier: Sendable {
             let automatic = survey.findings.filter { finding in
                 Self.inside(finding, bound)
                     && environment.rules().first { $0.id == finding.rule }.map {
-                        context.policy.mode(for: $0) == .automatic
+                        context.policy.unattendedMode(for: $0) == .automatic
                     } == true
             }
             guard !automatic.isEmpty else {
@@ -339,7 +346,7 @@ struct Tidier: Sendable {
             (survey, run) = await environment.tidy(trigger, context)
             _ = record(survey, policy: context.policy, acted: Set(run.entries.map(\.original)))
         }
-        return outcome(run)
+        return run.busy ? busy(trigger) : outcome(run)
     }
 
     func undo(_ id: String) async -> HeadlessReport {
@@ -350,21 +357,15 @@ struct Tidier: Sendable {
                 "\(matches.count) runs share the id \(id), so MUTX can’t tell which to undo. Nothing was restored.",
                 code: HeadlessReport.refused)
         }
-        guard let lock = runLock() else { return busy(.cli) }
-        defer { FileLock.release(lock) }
+        guard idle() else { return busy(.cli) }
         let entries = run.entries.filter { $0.state == .trashed }
         guard !entries.isEmpty else {
             return .failure("Run \(id) has nothing left in Trash to put back.", code: HeadlessReport.nothing)
         }
-        var restored: [String] = []
-        var failed: [[String: String]] = []
-        for entry in entries {
-            do {
-                try await environment.restore(entry)
-                restored.append(entry.original)
-            } catch {
-                failed.append(["path": entry.original, "reason": error.localizedDescription])
-            }
+        let failures = await environment.restore(entries)
+        let restored = entries.filter { failures[$0.id] == nil }.map(\.original)
+        let failed = entries.compactMap { entry in
+            failures[entry.id].map { ["path": entry.original, "reason": $0] }
         }
         let lines =
             restored.map { "Restored\t\($0)" }
@@ -423,9 +424,14 @@ struct Tidier: Sendable {
         }
     }
 
-    /// Nil when another process is tidying, applying or undoing.
-    private func runLock() -> Int32? {
-        try? FileLock.attempt(FileLock.runs(in: environment.support))
+    /// False when another process is tidying, applying or undoing. Only a probe, released at once: the engine takes
+    /// the lock itself while it acts, and `flock` would refuse a second descriptor in this same process.
+    private func idle() -> Bool {
+        guard let descriptor = try? FileLock.attempt(FileLock.runs(in: environment.support)) else {
+            return false
+        }
+        FileLock.release(descriptor)
+        return true
     }
 
     /// Unattended runs simply yield to the run in progress; people and agents are told to retry.
@@ -445,7 +451,7 @@ struct Tidier: Sendable {
         for finding in survey.findings where !acted.contains(finding.path ?? "") {
             guard let rule = rules.first(where: { $0.id == finding.rule }) else { continue }
             status.findings += 1
-            if policy.mode(for: rule) == .automatic {
+            if policy.unattendedMode(for: rule) == .automatic {
                 status.automatic &+= finding.bytes
             } else {
                 status.review &+= finding.bytes

@@ -26,11 +26,13 @@ struct HeadlessTests {
         private var _surveyed: [[String]] = []
         private var _prompts: [String] = []
         private var _restored: [String] = []
+        private var _approved: [String] = []
         var contexts: Int { lock.withLock { _contexts } }
         var applied: [(TidyPlan, TidyTrigger)] { lock.withLock { _applied } }
         var surveyed: [[String]] { lock.withLock { _surveyed } }
         var prompts: [String] { lock.withLock { _prompts } }
         var restored: [String] { lock.withLock { _restored } }
+        var approved: [String] { lock.withLock { _approved } }
         func context() { lock.withLock { _contexts += 1 } }
         func apply(_ plan: TidyPlan, _ trigger: TidyTrigger) {
             lock.withLock { _applied.append((plan, trigger)) }
@@ -38,6 +40,7 @@ struct HeadlessTests {
         func survey(_ rules: [String]) { lock.withLock { _surveyed.append(rules) } }
         func prompt(_ text: String) { lock.withLock { _prompts.append(text) } }
         func restore(_ path: String) { lock.withLock { _restored.append(path) } }
+        func approve(_ plan: TidyPlan) { lock.withLock { _approved.append(plan.id) } }
     }
 
     private final class Fixture {
@@ -60,6 +63,8 @@ struct HeadlessTests {
                 at: scratch.appending(path: "projector"), withIntermediateDirectories: true)
             var policy = TidyPolicy()
             policy.automatic = automatic
+            // Rules that are automatic only by default act unattended once the person has consented.
+            policy.consented = ["scratch", "elsewhere"]
             try policy.save(to: policyFile)
         }
         deinit { try? FileManager.default.removeItem(at: root) }
@@ -127,7 +132,12 @@ struct HeadlessTests {
                     let survey = TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
                     return (survey, TidyRun(id: "run-0", trigger: trigger, started: context.now))
                 },
-                runs: { runs }, restore: { calls.restore($0.original) }, reclaimed: { _ in 0 },
+                runs: { runs },
+                restore: { entries in
+                    entries.forEach { calls.restore($0.original) }
+                    return [:]
+                },
+                approve: { calls.approve($0) }, reclaimed: { _ in 0 },
                 free: { 1 << 30 },
                 schedule: { "off" }, attended: { attended },
                 confirm: {
@@ -287,9 +297,11 @@ struct HeadlessTests {
         let prompt = try #require(fixture.calls.prompts.last)
         #expect(prompt.contains("checkouts") && !prompt.contains(".build"))
         #expect(fixture.calls.applied.count == 1)
+        #expect(fixture.calls.approved.isEmpty)
         fixture.approves = true
         #expect(await fixture.tidier.apply(mixed, by: .commandLine).code == HeadlessReport.done)
         #expect(fixture.calls.applied.last?.0.findings.count == 3)
+        #expect(fixture.calls.approved == [mixed])
 
         // Automatic findings need no one, as with --tidy.
         fixture.attended = false
@@ -329,6 +341,40 @@ struct HeadlessTests {
         #expect(await fixture.tidier.tidy(trigger: .scheduled, scope: nil).code == HeadlessReport.nothing)
         #expect(await fixture.tidier.tidy(trigger: .mcp, scope: nil).code == HeadlessReport.refused)
         #expect(fixture.calls.contexts == 0)
+    }
+
+    /// The engine takes `tidy.lock` itself while it acts; a second descriptor in this process would be refused.
+    @Test func headlessRunsLeaveTheLockToTheEngine() async throws {
+        let fixture = try Fixture()
+        var environment = fixture.environment
+        let support = fixture.support
+        let free = Calls()
+        environment.apply = { plan, trigger, context in
+            if let descriptor = try? FileLock.attempt(FileLock.runs(in: support)) {
+                FileLock.release(descriptor)
+                free.apply(plan, trigger)
+            }
+            return TidyRun(id: "run-1", trigger: trigger, started: context.now)
+        }
+        let tidier = Tidier(environment: environment)
+        _ = await tidier.tidy(trigger: .hook, scope: fixture.scratch.appending(path: "project").path)
+        let id = try #require(
+            try object(await tidier.plan(rules: ["scratch"], scope: nil, creator: .cli))["plan"] as? String)
+        _ = await tidier.apply(id, by: .commandLine)
+        #expect(free.applied.count == 2)
+    }
+
+    @Test func aRunThatFindsTheEngineBusyYields() async throws {
+        let fixture = try Fixture()
+        var environment = fixture.environment
+        environment.apply = { _, trigger, context in
+            var run = TidyRun(id: "run-1", trigger: trigger, started: context.now)
+            run.skipped = [.busy]
+            return run
+        }
+        let report = await Tidier(environment: environment).tidy(
+            trigger: .hook, scope: fixture.scratch.appending(path: "project").path)
+        #expect(report.code == HeadlessReport.nothing)
     }
 
     @Test func undoRestoresOneUnambiguousRun() async throws {
