@@ -6,7 +6,12 @@ import Testing
 
 private final class ToolchainFixture: Sendable {
     let root: URL
-    let old = Date().addingTimeInterval(-60 * 86_400)
+    /// The survey clock. TreeStats counts ctime, which only the real clock sets, so tests age items by running
+    /// surveys 90 days ahead: everything a test creates is idle unless it's touched to this time. It keeps ticking
+    /// because rules share one survey's census by its `now`.
+    var now: Date { Date().addingTimeInterval(90 * 86_400) }
+    /// Idle by `now`, yet later than any ctime a test leaves, so an item aged to it reads as this date.
+    var old: Date { now.addingTimeInterval(-60 * 86_400) }
     var home: URL { url("home") }
     var projects: URL { url("projects") }
     var repo: URL { url("projects/app") }
@@ -68,18 +73,26 @@ private final class ToolchainFixture: Sendable {
         let items =
             (FileManager.default.enumerator(at: start, includingPropertiesForKeys: nil)?.allObjects as? [URL])
             ?? []
-        let seconds = (date ?? old).timeIntervalSince1970
-        let time = timeval(tv_sec: Int(seconds), tv_usec: 0)
         for item in items.sorted(by: { $0.path.count > $1.path.count }) + [start] {
-            try #require(lutimes(item.path, [time, time]) == 0)
+            try Self.stamp(item, date ?? old)
         }
     }
 
+    /// Marks each path as changed at the survey clock, as a write at `now` would.
+    func touch(_ paths: String...) throws {
+        for path in paths { try Self.stamp(url(path), now) }
+    }
+
+    private static func stamp(_ item: URL, _ date: Date) throws {
+        let time = timeval(tv_sec: Int(date.timeIntervalSince1970), tv_usec: 0)
+        try #require(lutimes(item.path, [time, time]) == 0)
+    }
+
     func context(
-        holders: [Liveness.Holder] = [], programs: Set<String> = [], now: Date = Date()
+        holders: [Liveness.Holder] = [], programs: Set<String> = [], now: Date? = nil
     ) -> TidyContext {
         TidyContext(
-            home: home, temporary: root, now: now,
+            home: home, temporary: root, now: now ?? self.now,
             liveness: Liveness(holders: holders, programs: programs, complete: true),
             policy: TidyPolicy(), projectFolders: [projects])
     }
@@ -110,7 +123,6 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         try await f.checkout()
         try f.write("projects/app/node_modules/left-pad/index.js")
         try f.write("projects/app/node_modules/left-pad/node_modules/inner/index.js")
-        try f.age()
         let context = f.context()
         let findings = try await dependencies.findings(in: context)
         let folder = f.repo.appending(path: "node_modules")
@@ -126,6 +138,7 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         await #expect(throws: Failure.self) { try await dependencies.revalidate(finding, in: held) }
 
         try f.write("projects/app/package.json", "{\"name\":\"app\"}")
+        try f.touch("projects/app/package.json")
         await #expect(throws: Failure.self) { try await dependencies.revalidate(finding, in: context) }
     }
 
@@ -135,7 +148,6 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         try f.write("projects/app/node_modules/patched/index.js")
         try await f.git("add", "-f", "--", "node_modules/patched/index.js")
         try await f.git("commit", "-qm", "Vendor")
-        try f.age()
         #expect(try await dependencies.findings(in: f.context()).isEmpty)
     }
 
@@ -143,15 +155,12 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         let f = try ToolchainFixture()
         try await f.checkout(ignore: "")
         try f.write("projects/app/node_modules/left-pad/index.js")
-        try f.age()
         #expect(try await dependencies.findings(in: f.context()).isEmpty)
 
         try f.write("projects/app/.gitignore", "node_modules/\n")
-        try f.age()
         #expect(try await dependencies.findings(in: f.context()).count == 1)
 
         try FileManager.default.removeItem(at: f.repo.appending(path: "package-lock.json"))
-        try f.age()
         #expect(try await dependencies.findings(in: f.context()).isEmpty)
     }
 
@@ -159,27 +168,29 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         let f = try ToolchainFixture()
         try await f.checkout(files: ["package.json": "{}", "package-lock.json": "{}", "src/index.js": "a"])
         try f.write("projects/app/node_modules/left-pad/index.js")
-        try f.age()
         #expect(try await dependencies.findings(in: f.context()).count == 1)
 
         // An editor saves a tracked file in place. No Git command runs and no stamped folder changes.
         try f.write("projects/app/src/index.js", "b")
+        try f.touch("projects/app/src/index.js")
         #expect(try await dependencies.findings(in: f.context()).isEmpty)
         try f.age()
         #expect(try await dependencies.findings(in: f.context()).count == 1)
 
         try f.write("projects/app/src/new.js")
+        try f.touch("projects/app/src/new.js")
         #expect(try await dependencies.findings(in: f.context()).isEmpty)
         try f.age()
 
         // A dev server writes its cache below node_modules, not to node_modules itself.
         try f.write("projects/app/node_modules/.vite/deps/old.js")
-        try f.age()
         #expect(try await dependencies.findings(in: f.context()).count == 1)
         try f.write("projects/app/node_modules/.vite/deps/react.js")
+        try f.touch("projects/app/node_modules/.vite/deps/react.js", "projects/app/node_modules/.vite/deps")
         #expect(try await dependencies.findings(in: f.context()).isEmpty)
         try f.age()
         try f.write("projects/app/node_modules/.package-lock.json")
+        try f.touch("projects/app/node_modules/.package-lock.json")
         #expect(try await dependencies.findings(in: f.context()).isEmpty)
     }
 
@@ -189,7 +200,6 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
             "package.json": "{}", "pnpm-lock.yaml": "", "packages/web/package.json": "{}",
         ])
         try f.write("projects/app/packages/web/node_modules/react/index.js")
-        try f.age()
         let findings = try await dependencies.findings(in: f.context())
         #expect(findings.map(\.path) == [f.repo.appending(path: "packages/web/node_modules").path])
         #expect(findings.first?.title == "node_modules in app/packages/web")
@@ -211,13 +221,13 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         if !lock.isEmpty { files[lock] = "" }
         try await f.checkout(ignore: folder + "/\n", files: files)
         try f.write("projects/app/\(folder)/inner/file")
-        try f.age()
         let findings = try await dependencies.findings(in: f.context())
         #expect(findings.map(\.path) == [f.repo.appending(path: folder).path])
         #expect(findings.first?.detail.contains("Restore it with \(rebuild).") == true)
 
         // Build output counts its own newest write; installed packages don't.
         try f.write("projects/app/\(folder)/inner/file", "new")
+        try f.touch("projects/app/\(folder)/inner/file")
         let kind = try #require(DependencyKind.named(folder))
         #expect(try await dependencies.findings(in: f.context()).isEmpty == kind.builds)
     }
@@ -226,7 +236,6 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         let f = try ToolchainFixture()
         try await f.checkout(ignore: ".venv/\n", files: ["pyproject.toml": ""])
         try f.write("projects/app/.venv/pyvenv.cfg")
-        try f.age()
         #expect(try await dependencies.findings(in: f.context()).isEmpty)
     }
 
@@ -240,7 +249,6 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         try f.write("projects/app/node_modules/left-pad/index.js")
         try f.write("tmp/wt/.build/debug/app.o")
         try f.link("tmp/wt/node_modules", to: "projects/app/node_modules")
-        try f.age()
 
         let found = try await dependencies.findings(in: f.context()).compactMap(\.path)
         #expect(
@@ -252,6 +260,7 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         #expect(try await dependencies.findings(in: held).isEmpty)
 
         try f.write("tmp/wt/notes.md")
+        try f.touch("tmp/wt/notes.md")
         #expect(try await dependencies.findings(in: f.context()).isEmpty)
     }
 
@@ -270,12 +279,14 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         let f = try ToolchainFixture()
         try await f.checkout(ignore: ".next/\n")
         try f.write("projects/app/.next/cache/webpack/client-production/index.pack.gz")
-        try f.age()
+        // BuildReview reads only mtime and judges it by the real clock, so this survey runs on that clock.
+        let now = Date()
+        try f.age(to: now.addingTimeInterval(-60 * 86_400))
         let rule = BuildCachesRule()
-        let findings = try await rule.findings(in: f.context())
+        let findings = try await rule.findings(in: f.context(now: now))
         #expect(findings.map(\.path) == [f.repo.appending(path: ".next/cache/webpack").path])
         #expect(findings.first?.detail.contains("60 days") == true)
-        try await rule.revalidate(try #require(findings.first), in: f.context())
+        try await rule.revalidate(try #require(findings.first), in: f.context(now: now))
     }
 
     @Test func playwrightKeepsReferencedAndNewestRevisions() async throws {
@@ -291,7 +302,6 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
             "projects/app/node_modules/playwright-core/browsers.json",
             #"{"browsers":[{"name":"chromium","revision":"9100"},{"name":"chromium-headless-shell","revision":"9100"}]}"#
         )
-        try f.age()
         let rule = PlaywrightBrowsersRule()
         let names = { try await rule.findings(in: f.context()).compactMap { $0.url?.lastPathComponent } }
         #expect(try await names() == ["chromium-9000", "ffmpeg-9011"])
@@ -300,7 +310,6 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
             "elsewhere/playwright-core/browsers.json",
             #"{"browsers":[{"name":"ffmpeg","revision":"9013","revisionOverrides":{"mac14":"9011"}}]}"#)
         try f.write(cache + ".links/abc", f.url("elsewhere/playwright-core").path + "\n")
-        try f.age()
         #expect(try await names() == ["chromium-9000"])
 
         try f.write(
@@ -326,7 +335,6 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
             revisions,
             "exports.PUPPETEER_REVISIONS = Object.freeze({ chrome: '120.0.1', 'chrome-headless-shell': '121.0.2', firefox: 'stable_1' });"
         )
-        try f.age()
         let rule = PuppeteerBrowsersRule()
         let found = try await rule.findings(in: f.context())
         #expect(
@@ -345,7 +353,6 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         let root = "home/Library/Developer/Xcode/DerivedData/"
         try f.write(root + "App-abcdefghijklmnopqrstuvwxyzab/Build/Products/app.o")
         try f.write(root + "ModuleCache.noindex/x.pcm")
-        try f.age()
         let rule = XcodeDerivedDataRule()
         let found = try await rule.findings(in: f.context())
         #expect(found.map(\.title) == ["DerivedData for App"])
@@ -412,7 +419,6 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         for device in devices {
             try f.write("home/Library/Developer/CoreSimulator/Devices/\(device.udid)/device.plist")
         }
-        try f.age()
         let data = Self.simctl
         let unused = SimulatorRule(unavailable: false, list: { _ in data })
         let unavailable = SimulatorRule(unavailable: true, list: { _ in data })
@@ -489,14 +495,14 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         try f.write(downloads + "abc--jq-1.7.bottle.tar.gz")
         try f.write(downloads + "def--yq-4.0.bottle.tar.gz.incomplete")
         try f.write(downloads + "123--gh-2.0.bottle.tar.gz")
-        let later = Date().addingTimeInterval(60 * 86_400)
-        try f.age(downloads + "123--gh-2.0.bottle.tar.gz", to: later.addingTimeInterval(-86_400))
+        try f.age(downloads + "123--gh-2.0.bottle.tar.gz", to: f.now.addingTimeInterval(-86_400))
         let rule = HomebrewCacheRule()
-        #expect(try await rule.findings(in: f.context(now: later)).map(\.title) == ["jq-1.7.bottle.tar.gz"])
-        #expect(try await rule.findings(in: f.context(programs: ["brew"], now: later)).isEmpty)
+        #expect(try await rule.findings(in: f.context()).map(\.title) == ["jq-1.7.bottle.tar.gz"])
+        #expect(try await rule.findings(in: f.context(programs: ["brew"])).isEmpty)
 
-        // curl --remote-time sets an old modification date on a file that just arrived.
-        try f.age(downloads)
-        #expect(try await rule.findings(in: f.context()).isEmpty)
+        // curl --remote-time sets an old modification date on a file that just arrived, judged by the real clock.
+        let now = Date()
+        try f.age(downloads, to: now.addingTimeInterval(-60 * 86_400))
+        #expect(try await rule.findings(in: f.context(now: now)).isEmpty)
     }
 }

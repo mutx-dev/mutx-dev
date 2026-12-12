@@ -11,6 +11,16 @@ enum Bollard {
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: identifier) else { return }
         NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
+
+    /// "Running: 3 agents · 2 servers", or the project count when Bollard reports neither lane.
+    static func running(_ activity: BollardActivity) -> String {
+        guard activity.agents + activity.servers > 0 else {
+            return "Bollard · \(activity.count) active \(activity.count == 1 ? "project" : "projects")"
+        }
+        let agents = "\(activity.agents) \(activity.agents == 1 ? "agent" : "agents")"
+        let servers = "\(activity.servers) \(activity.servers == 1 ? "server" : "servers")"
+        return "Running: \(agents) · \(servers)"
+    }
 }
 
 /// The menu bar panel: free space, what's ready to tidy, the last and next run, and the biggest findings.
@@ -101,9 +111,8 @@ struct StatusPanel: View {
                     HStack(spacing: 7) {
                         Image(systemName: "waveform.path.ecg").foregroundStyle(Ink.positive)
                         Text(
-                            monitor.activity.map {
-                                "Bollard · \($0.count) active \($0.count == 1 ? "project" : "projects")"
-                            } ?? "Open Bollard to see what’s running")
+                            monitor.activity.map { Bollard.running($0) } ?? "Open Bollard to see what’s running"
+                        )
                         Spacer()
                         Image(systemName: "arrow.up.forward").font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.secondary)

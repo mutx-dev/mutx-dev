@@ -8,7 +8,10 @@ import Foundation
 /// The journal never stores file contents, commands from repositories or transcripts.
 package actor TidyJournal {
     package static let shared = TidyJournal()
-    package static var directory: URL { URL.applicationSupportDirectory.appending(path: "MUTX") }
+    /// Per bundle id, so a debug build never reads or writes the installed app's policy and journal.
+    package static var directory: URL {
+        URL.applicationSupportDirectory.appending(path: Bundle.main.bundleIdentifier ?? "dev.mutx.desktop")
+    }
 
     /// Where an item went in Trash, so it can be put back or purged only while it is still the same item.
     /// Matched by device and inode of the item and of the Trash folder holding it, never by change time: Finder

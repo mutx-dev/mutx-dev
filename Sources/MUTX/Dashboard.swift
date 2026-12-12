@@ -129,13 +129,11 @@ struct Dashboard: View {
                 if monitor.notice == nil && !monitor.receipts.isEmpty {
                     Button("Undo last move") { Task { await monitor.restore() } }.disabled(monitor.active)
                 }
-                if let count = monitor.activity?.count {
+                if let activity = monitor.activity {
                     Button {
                         Bollard.open()
                     } label: {
-                        Label(
-                            "Bollard · \(count) active \(count == 1 ? "project" : "projects")",
-                            systemImage: "waveform.path.ecg")
+                        Label(Bollard.running(activity), systemImage: "waveform.path.ecg")
                     }.buttonStyle(.plain).help("Open Bollard")
                 }
                 if studio.running {

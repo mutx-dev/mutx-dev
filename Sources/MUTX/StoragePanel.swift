@@ -43,14 +43,14 @@ private struct StorageReport {
         total = selected.reduce(0) { $0 + $1.bytes }
         let bySource = Dictionary(grouping: selected, by: \.group)
         groups = StorageGroup.allCases.filter { bySource[$0] != nil }
-        change = history.change(for: keys, since: start)
+        change = history.change(for: snapshot.comparable(filter), since: start)
         var series = [StorageGroup: [Date: Int64]]()
         var values = [StorageBreakdown]()
         for row in selected {
             var modified: Int64 = 0
-            for (hour, bytes) in row.summary.buckets where hour >= start && hour <= snapshot.date {
-                let key = range == .hours ? hour : calendar.startOfDay(for: hour)
-                series[row.group, default: [:]][key, default: 0] += bytes
+            for (bin, bytes) in zip(bins, row.summary.modified(in: bins, through: snapshot.date))
+            where bytes > 0 {
+                series[row.group, default: [:]][bin, default: 0] += bytes
                 modified += bytes
             }
             values.append(

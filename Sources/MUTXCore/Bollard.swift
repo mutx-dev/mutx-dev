@@ -17,11 +17,15 @@ package struct BollardActivity: Sendable {
         let name: String?
         let projectDirectory: String?
         let directories: [String]?
+        let section: String?
     }
 
     private let folders: Set<String>
     package let workloads: [Workload]
     package var count: Int { folders.count }
+    /// Bollard's own lanes, for a "Running" summary next to what MUTX can reclaim.
+    package let agents: Int
+    package let servers: Int
     package static let app = URL(filePath: "/Applications/Bollard.app", directoryHint: .isDirectory)
 
     init(data: Data) throws {
@@ -34,6 +38,8 @@ package struct BollardActivity: Sendable {
                 directories: Array(Set(paths.compactMap(Self.folder))).sorted())
         }
         folders = Set(workloads.flatMap(\.directories).map { $0.lowercased() })
+        agents = entries.count { $0.section == "Agents" }
+        servers = entries.count { $0.section == "Servers" }
     }
 
     /// The physical path of a usable workload folder. The root and home are too broad to mean anything.

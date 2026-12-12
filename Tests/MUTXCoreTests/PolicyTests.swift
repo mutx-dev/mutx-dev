@@ -12,7 +12,7 @@ struct PolicyTests {
             "Desktop/report.pdf", "documents/notes", "Library/Mobile Documents/com~apple~CloudDocs/a",
             "Library/CloudStorage/Dropbox", ".ssh", ".gnupg/keys", "Library/Keychains/login.keychain-db",
             "Library", "Developer/Archives-Offline/2025", "Developer/UNREAD-papers/a.pdf",
-            "Library/Application Support/MUTX/journal.jsonl",
+            "Library/Application Support/dev.mutx.desktop/journal.jsonl",
         ] {
             #expect(policy.protects(URL(filePath: home + "/" + path)), "\(path)")
         }

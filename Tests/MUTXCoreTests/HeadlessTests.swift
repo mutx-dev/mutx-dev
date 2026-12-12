@@ -379,9 +379,9 @@ struct HeadlessTests {
         let edited = Data(#"{"automatic":true,"protected":["/kept"],"note":"by hand"}"#.utf8)
         try edited.write(to: fixture.policyFile)
         let report = fixture.tidier.protect("/added")
-        // Saved, but the strict loader can't read a file missing keys, so the person is told.
-        #expect(report.code == HeadlessReport.refused)
-        #expect(try object(report)["policyReadable"] as? Bool == false)
+        // Missing keys take their defaults, so the hand-edited file stays readable.
+        #expect(report.code == HeadlessReport.done)
+        #expect(try object(report)["policyReadable"] as? Bool == true)
         let saved = try #require(
             JSONSerialization.jsonObject(with: Data(contentsOf: fixture.policyFile)) as? [String: Any])
         #expect(saved["protected"] as? [String] == ["/kept", "/added"])

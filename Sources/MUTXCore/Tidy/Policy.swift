@@ -97,7 +97,8 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     /// Relative to home. Synced, secret or personal places that no rule should ever reach.
     private static let builtIn = [
         "desktop", "documents", "library/mobile documents", "library/cloudstorage", ".ssh", ".gnupg",
-        "library/keychains", "library/application support/mutx",
+        "library/keychains", "library/application support/dev.mutx.desktop",
+        "library/application support/dev.mutx.desktop.debug",
     ]
     private static let system = [
         "/library/keychains", "/volumes/.timemachine", "/system/volumes/data/.timemachine",
@@ -133,7 +134,7 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     }
 
     package static var file: URL {
-        URL.applicationSupportDirectory.appending(path: "MUTX/policy.json")
+        TidyJournal.directory.appending(path: "policy.json")
     }
 
     package static func load(from url: URL = file) -> TidyPolicy { read(from: url).policy }

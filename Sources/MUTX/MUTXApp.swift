@@ -2,7 +2,15 @@ import AppKit
 import MUTXCore
 import SwiftUI
 
+/// Headless modes (CLI, MCP, the LaunchAgent) must run before SwiftUI creates an application.
 @main
+enum Entry {
+    static func main() {
+        Headless.launchIfRequested()
+        MUTXApp.main()
+    }
+}
+
 struct MUTXApp: App {
     @AppStorage("appearance") private var theme = "system"
     @AppStorage("menubar.free") private var freeInMenuBar = true
