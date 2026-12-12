@@ -100,10 +100,8 @@ struct Dashboard: View {
                         }
                     } else if monitor.options?.usage != true {
                         UsageConsent()
-                    } else if let usage = monitor.usage {
-                        UsagePanel(snapshot: usage)
                     } else {
-                        loading
+                        UsagePanel(snapshot: monitor.usage)
                     }
                 }
                 .padding(.horizontal, 44).padding(.top, 29).padding(.bottom, 36)
@@ -195,7 +193,7 @@ private struct UsageConsent: View {
                 "Compare Codex and Claude Code by model, date and provider. See input, cache reads and output, plus an API price estimate where rates are available."
             )
             Text(
-                "MUTX reads usage events from local session files. Messages stay out of the report. Usage totals stay in memory until you quit or turn this off."
+                "MUTX reads usage events from local session files. Messages stay out of the report. Hourly token counts, model names and hashed session ids are cached on this Mac so Usage opens at once."
             )
             .foregroundStyle(Ink.muted)
             HStack(spacing: 16) {

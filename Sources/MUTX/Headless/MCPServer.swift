@@ -75,6 +75,15 @@ enum MCPServer {
                 "inputSchema": schema([:]),
             ],
             [
+                "name": "usage_summary",
+                "description":
+                    "Token counts, an API list-price cost estimate (not a bill) and rate limits from local Codex and Claude Code logs, by provider, model and source. Only when the user turned usage reading on in MUTX.",
+                "annotations": reading,
+                "inputSchema": schema([
+                    "range": ["type": "string", "enum": TimeRange.names.map(\.0), "description": "Default 7d"]
+                ]),
+            ],
+            [
                 "name": "worktrees",
                 "description":
                     "Worktree findings: linked worktrees and their admin data that rules found removable.",
@@ -209,6 +218,12 @@ enum MCPServer {
             return result(tidier.protect(target))
         case "list_rules":
             return result(tidier.rules())
+        case "usage_summary":
+            guard let range = (arguments["range"] ?? "7d") as? String, let parsed = TimeRange(name: range)
+            else {
+                return text("range must be 24h, 7d, 30d or 90d.", error: true)
+            }
+            return result(await tidier.usage(range: parsed))
         default:
             return result(await tidier.worktrees())
         }

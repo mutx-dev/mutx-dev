@@ -132,7 +132,7 @@ struct UsageReaderTests {
         #expect(try await home.reader.read(now: now, calendar: utc) == initial)
         let handle = try FileHandle(forWritingTo: file)
         try handle.seekToEnd()
-        try handle.write(contentsOf: Data(("\n" + second).utf8))
+        try handle.write(contentsOf: Data((second + "\n").utf8))
         try handle.close()
         let appended = try await home.reader.read(now: now, calendar: utc)
         #expect(appended.samples.first?.tokens.total == 120)
@@ -505,7 +505,7 @@ private final class UsageHome {
         let file = url.appending(path: name)
         try FileManager.default.createDirectory(
             at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try Data(lines.joined(separator: "\n").utf8).write(to: file)
+        try Data(lines.map { $0 + "\n" }.joined().utf8).write(to: file)
         return file
     }
 }

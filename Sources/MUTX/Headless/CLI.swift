@@ -14,6 +14,7 @@ enum HeadlessCommand: Equatable {
     case explain(String, json: Bool)
     case rules(json: Bool)
     case worktrees(json: Bool)
+    case usage(json: Bool, range: TimeRange)
     case hookSnippet(HookHarness)
     case mcp
 }
@@ -114,6 +115,8 @@ enum Headless {
             (report, json) = (tidier.rules(), asJSON)
         case .worktrees(let asJSON):
             (report, json) = (await tidier.worktrees(), asJSON)
+        case .usage(let asJSON, let range):
+            (report, json) = (await tidier.usage(range: range), asJSON)
         }
         if json {
             print(report.json)
@@ -135,6 +138,7 @@ enum Headless {
         var rules: [String] = []
         var scope: String?
         var trigger: TidyTrigger?
+        var range: TimeRange?
         var allowed: Set<String> = []
         func value(_ flag: String) throws -> String {
             guard !rest.isEmpty, !rest[0].hasPrefix("--") else { throw Failure("\(flag) needs a value.") }
@@ -173,6 +177,9 @@ enum Headless {
         case "--worktrees":
             allowed = ["--json"]
             command = .worktrees(json: false)
+        case "--usage":
+            allowed = ["--json", "--range"]
+            command = .usage(json: false, range: .week)
         case "--hook-snippet":
             let name = try subject()
             guard let harness = HookHarness(rawValue: name) else {
@@ -193,6 +200,12 @@ enum Headless {
             case "--scope":
                 guard scope == nil else { throw Failure("Give one --scope.") }
                 scope = try value(flag)
+            case "--range":
+                guard range == nil else { throw Failure("Give one --range.") }
+                guard let parsed = TimeRange(name: try value(flag)) else {
+                    throw Failure("Use --range 24h, 7d, 30d or 90d.")
+                }
+                range = parsed
             default:
                 guard trigger == nil else { throw Failure("Give one --trigger.") }
                 let name = try value(flag)
@@ -214,6 +227,7 @@ enum Headless {
         case .explain(let path, _): return .explain(path, json: json)
         case .rules: return .rules(json: json)
         case .worktrees: return .worktrees(json: json)
+        case .usage: return .usage(json: json, range: range ?? .week)
         default: return command
         }
     }
@@ -294,6 +308,9 @@ enum Headless {
           mutx --explain <path> [--json]     which rules cover it, what protects or holds it, and its finding
           mutx --rules [--json]              every rule with its safety class, mode and idle hours
           mutx --worktrees [--json]          worktree findings
+          mutx --usage [--range 24h|7d|30d|90d] [--json]
+                                             local token counts, an API price estimate and limits, if
+                                             usage reading is on; 7d by default
           mutx --hook-snippet claude|codex   print a session-end hook that tidies after each agent session
           mutx --mcp                         Model Context Protocol server on stdio, for coding agents
         Exit codes: 0 done, 2 refused or partial, 3 nothing to do, 1 error.

@@ -24,6 +24,8 @@ struct HeadlessEnvironment: Sendable {
     var attended: @Sendable () -> Bool
     /// Shows what needs approval and returns whether the person approved it.
     var confirm: @Sendable (String) -> Bool
+    /// Local usage totals, or nil while usage reading is off.
+    var usage: @Sendable () async throws -> HeadlessUsage? = { try await HeadlessEnvironment.readUsage() }
 
     static var live: Self {
         Self(
