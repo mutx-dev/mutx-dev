@@ -21,6 +21,10 @@ struct HeadlessEnvironment: Sendable {
     var attended: @Sendable () -> Bool
     /// Shows what needs approval and returns whether the person approved it.
     var confirm: @Sendable (String) -> Bool
+    /// Measures what the rules' territories explain. Reads metadata only.
+    var coverage: @Sendable (TidyContext, [any TidyRule]) async throws -> CoverageReport = {
+        try await CoverageReport.measure($0, rules: $1)
+    }
 
     static var live: Self {
         Self(
@@ -197,6 +201,51 @@ struct Tidier: Sendable {
         let rules = active(context.policy).filter { $0.group == .worktrees }
         let survey = await environment.survey(context, rules)
         return listing(survey, policy: context.policy, empty: "No worktree findings.")
+    }
+
+    /// Measures home and temporary storage and lists areas by unexplained bytes. Changes nothing on disk.
+    func coverage() async -> HeadlessReport {
+        let context = await environment.context()
+        let report: CoverageReport
+        do {
+            report = try await environment.coverage(context, environment.rules())
+        } catch {
+            return .failure("Couldn’t measure coverage. \(error.localizedDescription)")
+        }
+        let areas = report.areas.sorted {
+            ($0.bytes - $0.explained, $1.path) > ($1.bytes - $1.explained, $0.path)
+        }
+        let object: [String: Any] = [
+            "date": Self.stamp(report.date), "used": report.used, "free": report.free,
+            "measured": report.measured, "explained": report.explained, "ratio": report.ratio,
+            "fullDiskAccess": report.fullDiskAccess, "complete": report.complete,
+            "areas": areas.map { area -> [String: Any] in
+                [
+                    "path": area.path, "bytes": area.bytes, "explained": area.explained,
+                    "unexplained": area.bytes - area.explained, "rules": area.rules,
+                ]
+            },
+            "unreadable": report.unreadable, "unreadableOmitted": report.unreadableOmitted,
+        ]
+        var lines = [
+            "Explained\t\(Int((report.ratio * 1000).rounded()) / 10)% · \(Self.size(report.explained)) of "
+                + "\(Self.size(report.measured)) measured",
+            "Volume\t\(Self.size(report.used)) used · \(Self.size(report.free)) free",
+        ]
+        if !report.fullDiskAccess { lines.append("Without Full Disk Access some folders were skipped.") }
+        if !report.complete { lines.append("Some folders were too deep to measure.") }
+        lines += areas.map { area in
+            [
+                Self.size(area.bytes - area.explained) + " unexplained", Self.size(area.bytes), area.path,
+                area.rules.joined(separator: ","),
+            ].joined(separator: "\t")
+        }
+        if !report.unreadable.isEmpty {
+            lines.append("Unreadable")
+            lines += report.unreadable
+            if report.unreadableOmitted > 0 { lines.append("and \(report.unreadableOmitted) more") }
+        }
+        return HeadlessReport(code: HeadlessReport.done, object: object, text: lines.joined(separator: "\n"))
     }
 
     // MARK: Planning and acting

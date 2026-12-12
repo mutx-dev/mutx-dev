@@ -14,6 +14,7 @@ enum HeadlessCommand: Equatable {
     case explain(String, json: Bool)
     case rules(json: Bool)
     case worktrees(json: Bool)
+    case coverage(json: Bool)
     case hookSnippet(HookHarness)
     case mcp
 }
@@ -114,6 +115,8 @@ enum Headless {
             (report, json) = (tidier.rules(), asJSON)
         case .worktrees(let asJSON):
             (report, json) = (await tidier.worktrees(), asJSON)
+        case .coverage(let asJSON):
+            (report, json) = (await tidier.coverage(), asJSON)
         }
         if json {
             print(report.json)
@@ -173,6 +176,9 @@ enum Headless {
         case "--worktrees":
             allowed = ["--json"]
             command = .worktrees(json: false)
+        case "--coverage":
+            allowed = ["--json"]
+            command = .coverage(json: false)
         case "--hook-snippet":
             let name = try subject()
             guard let harness = HookHarness(rawValue: name) else {
@@ -214,6 +220,7 @@ enum Headless {
         case .explain(let path, _): return .explain(path, json: json)
         case .rules: return .rules(json: json)
         case .worktrees: return .worktrees(json: json)
+        case .coverage: return .coverage(json: json)
         default: return command
         }
     }
@@ -294,6 +301,7 @@ enum Headless {
           mutx --explain <path> [--json]     which rules cover it, what protects or holds it, and its finding
           mutx --rules [--json]              every rule with its safety class, mode and idle hours
           mutx --worktrees [--json]          worktree findings
+          mutx --coverage [--json]           how much of home and temporary storage the rules explain
           mutx --hook-snippet claude|codex   print a session-end hook that tidies after each agent session
           mutx --mcp                         Model Context Protocol server on stdio, for coding agents
         Exit codes: 0 done, 2 refused or partial, 3 nothing to do, 1 error.
