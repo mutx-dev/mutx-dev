@@ -35,8 +35,11 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
         self.modes = modes.compactMapValues(TidyMode.init(rawValue:))
         let hours = (try? values.decodeIfPresent([String: Int].self, forKey: .hours)) ?? [:]
         self.hours = hours.mapValues { $0.clamped(to: Self.hourRange) }
+        // Keep the path as written and where it leads today, so a later or removed symlink can't unprotect it.
         let protected = (try? values.decodeIfPresent([String].self, forKey: .protected)) ?? []
-        self.protected = protected.compactMap(Self.normalized)
+        self.protected = Array(
+            Set(protected.flatMap { [Self.normalized($0), Self.resolved($0)].compactMap { $0 } })
+        ).sorted()
         graceHours = ((try? values.decodeIfPresent(Int.self, forKey: .graceHours)) ?? 72).clamped(
             to: Self.graceRange)
     }
@@ -58,9 +61,10 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
         return copy
     }
 
-    /// Never touch `url`, anything inside it, or anything containing it.
+    /// Never touch `url`, anything inside it, or anything containing it. Symbolic links in `url` are resolved first,
+    /// because MUTX compares physical paths: protecting `~/Documents/Development/x` must protect `~/Developer/x`.
     package mutating func protect(_ url: URL) {
-        guard let path = Self.normalized(url.path), !protects(url) else { return }
+        guard let path = Self.resolved(url.path), !protects(URL(filePath: path)) else { return }
         protected.append(path)
         protected.sort()
     }
@@ -77,14 +81,17 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
         if folded == "/" || folded == home || home.hasPrefix(folded + "/") { return true }
         let locations = protected.map { $0.lowercased() } + Self.builtIn.map { home + "/" + $0 } + Self.system
         if locations.contains(where: { Self.overlaps(folded, $0) }) { return true }
-        if path.split(separator: "/").contains(where: { $0.hasPrefix("UNREAD") }) { return true }
-        if folded.split(separator: "/").contains(where: {
-            $0 == "archives-offline" || $0 == "backups.backupdb" || $0.hasSuffix(".backupbundle")
-                || $0 == ".timemachine"
-        }) {
-            return true
-        }
+        if path.split(separator: "/").contains(where: { Self.keeps(String($0)) }) { return true }
         return markers.kept(path)
+    }
+
+    /// True for a file or folder name that protects whatever contains it: a `.mutx-keep` marker, a research holdout
+    /// (`UNREAD…`, in capitals), an offline archive or a Time Machine store. `TreeStats` reports these below a target.
+    package static func keeps(_ name: String) -> Bool {
+        if name == ".mutx-keep" || name.hasPrefix("UNREAD") { return true }
+        let folded = name.lowercased()
+        return folded == "archives-offline" || folded == "backups.backupdb" || folded.hasSuffix(".backupbundle")
+            || folded == ".timemachine"
     }
 
     /// Relative to home. Synced, secret or personal places that no rule should ever reach.
@@ -107,6 +114,22 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
         guard !parts.contains(where: { $0 == "." || $0 == ".." }) else { return nil }
         let joined = "/" + parts.joined(separator: "/")
         return StorageLocation.physical(URL(filePath: joined)).path.precomposedStringWithCanonicalMapping
+    }
+
+    /// `normalized`, with symbolic links in the longest existing prefix resolved.
+    private static func resolved(_ path: String) -> String? {
+        guard let path = normalized(path) else { return nil }
+        var head = path
+        var tail: [String] = []
+        while head != "/" {
+            if let real = realpath(head, nil) {
+                defer { free(real) }
+                return normalized(([String(cString: real)] + tail.reversed()).joined(separator: "/"))
+            }
+            tail.append((head as NSString).lastPathComponent)
+            head = (head as NSString).deletingLastPathComponent
+        }
+        return path
     }
 
     package static var file: URL {

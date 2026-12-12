@@ -4,13 +4,16 @@ import Foundation
 /// Which processes currently use which paths. Captured once per survey and again before acting.
 ///
 /// A path is held when a holder's path is the path itself or lies inside it. Ancestors don't count: an agent whose
-/// working directory is `~/Developer` holds `~/Developer` and its parents, not every project below it. Paths compare
-/// physically (`/private/tmp`), case-insensitively and by whole components, so `/a/b` never holds `/a/bc`.
+/// working directory is `~/Developer` holds `~/Developer` and its parents, not every project below it. The one
+/// exception is a dependency or build folder (`node_modules`, `.venv`, `.build`, `target`, …): a process working in
+/// the project that owns it holds it, because a running server loads from it without keeping files open.
+/// Paths compare physically (`/private/tmp`), case-insensitively and by whole components, so `/a/b` never holds `/a/bc`.
 package struct Liveness: Sendable {
     package struct Holder: Sendable, Hashable {
         package let pid: Int32
         package let name: String
-        /// The path the process holds: its working directory, an open file, or a Bollard workload directory.
+        /// The path the process holds: its working directory, executable, an open or mapped file, or a Bollard
+        /// workload directory.
         package let path: String
         package init(pid: Int32, name: String, path: String) {
             self.pid = pid
@@ -27,7 +30,8 @@ package struct Liveness: Sendable {
         package let bollard: Bool
         /// Why Bollard was requested but couldn't be read. Its absence never makes the census incomplete.
         package let bollardProblem: String?
-        /// Open files whose path macOS hides (data vaults of system agents). Counted so the census stays honest.
+        /// Open files whose path macOS hides from system agents in the sealed system volume (data vaults). Counted so
+        /// the census stays honest; hidden files of any other program make the census incomplete.
         package let hidden: Int
         package init(
             processes: Int, paths: Int, complete: Bool, bollard: Bool, bollardProblem: String? = nil,
@@ -92,11 +96,25 @@ package struct Liveness: Sendable {
         guard summary.complete else { return Holder(pid: 0, name: "unknown", path: url.path) }
         let key = Self.key(url.path)
         if key == [UInt8(ascii: "/")] { return holders.first }
-        var at = lowerBound(key)
-        if at < index.count, index[at].key == key { return holders[index[at].holder] }
+        if let exact = exactly(key) { return exact }
         let inside = key + [UInt8(ascii: "/")]
-        at = lowerBound(inside)
-        return at < index.count && index[at].key.starts(with: inside) ? holders[index[at].holder] : nil
+        let at = lowerBound(inside)
+        if at < index.count && index[at].key.starts(with: inside) { return holders[index[at].holder] }
+        guard let slash = key.lastIndex(of: UInt8(ascii: "/")),
+            Self.dependencies.contains(String(decoding: key[(slash + 1)...], as: UTF8.self))
+        else { return nil }
+        return exactly(slash == 0 ? [UInt8(ascii: "/")] : Array(key[..<slash]))
+    }
+
+    /// Folders a project's running processes load from without holding them open. Lowercase, like the keys.
+    private static let dependencies: Set<String> = [
+        "node_modules", ".venv", "venv", ".build", "target", ".next", ".nuxt", "dist", "build", ".turbo",
+        "vendor", "deriveddata", ".gradle", "__pycache__", ".tox",
+    ]
+
+    private func exactly(_ key: [UInt8]) -> Holder? {
+        let at = lowerBound(key)
+        return at < index.count && index[at].key == key ? holders[index[at].holder] : nil
     }
 
     /// True when a process whose executable name is in `names` is running.
@@ -189,32 +207,80 @@ extension Liveness {
         }
         var paths = [string(directory.pvi_cdir.vip_path)].filter { !$0.isEmpty }
 
-        let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard needed >= 0 else { return lost() }
-        let stride = MemoryLayout<proc_fdinfo>.stride
-        var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(needed) / stride + 64)
-        let listed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &descriptors, Int32(descriptors.count * stride))
-        guard listed >= 0 else { return lost() }
+        var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        var executable: String?
+        // ENOENT: the executable was deleted or replaced on disk, so there is no path left to hold.
+        if proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 {
+            executable = String(decoding: buffer.prefix { $0 != 0 }, as: UTF8.self)
+        } else if errno != ENOENT {
+            return lost()
+        }
+        paths += [executable].compactMap { $0 }
+        let system = executable.map { path in Self.sealed.contains { path.hasPrefix($0) } } == true
+
+        guard let descriptors = Self.descriptors(pid) else { return lost() }
         var hidden = 0
         let fileSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
-        for descriptor in descriptors.prefix(Int(listed) / stride)
-        where descriptor.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
+        for descriptor in descriptors where descriptor.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
             var file = vnode_fdinfowithpath()
             if proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &file, fileSize) == fileSize {
                 let path = string(file.pvip.vip_path)
                 if !path.isEmpty { paths.append(path) }
             } else if errno == ESRCH {
                 return .gone
-            } else if errno == EPERM {
-                // macOS withholds paths inside data vaults even from the owner. Those are system locations no
-                // rule targets, so they are counted rather than failing the whole census.
+            } else if errno == EPERM && system {
+                // macOS withholds paths inside data vaults even from the owner. For system agents those are system
+                // locations no rule targets, so they are counted rather than failing the whole census.
                 hidden += 1
             } else if errno != EBADF {
                 return .failed
             }
         }
+        guard let mapped = Self.mapped(pid) else { return lost() }
+        paths += mapped
         let script = interpreters.contains(name.lowercased()) ? Self.script(pid) : nil
         return .inspected(name: name, paths: paths, hidden: hidden, script: script)
+    }
+
+    /// Executables here come from the sealed, read-only system volume.
+    private static let sealed = ["/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/"]
+
+    /// Every descriptor of `pid`. Nil when the list can't be read.
+    private static func descriptors(_ pid: pid_t) -> [proc_fdinfo]? {
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        let needed = Int(proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0))
+        guard needed >= 0 else { return nil }
+        var capacity = needed / stride + 64
+        // A full buffer may mean descriptors were opened since sizing; grow until the list fits.
+        while true {
+            var buffer = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
+            let listed = Int(proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &buffer, Int32(capacity * stride)))
+            guard listed >= 0 else { return nil }
+            if listed / stride < capacity { return Array(buffer.prefix(listed / stride)) }
+            capacity *= 2
+        }
+    }
+
+    /// Files mapped into `pid`, such as dylibs and native Node modules loaded and then closed. System libraries are
+    /// left out: no rule targets them and every process maps them.
+    private static func mapped(_ pid: pid_t) -> [String]? {
+        var paths = Set<String>()
+        var address: UInt64 = 0
+        let size = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
+        while true {
+            var region = proc_regionwithpathinfo()
+            // PROC_PIDREGIONPATHINFO2 (22) visits only file-backed regions, about twenty times fewer calls than
+            // PROC_PIDREGIONPATHINFO. It returns 0 with EINVAL past the last region.
+            let got = proc_pidinfo(pid, 22, address, &region, size)
+            if got != size { return got == 0 && errno == EINVAL ? paths.sorted() : nil }
+            let path = string(region.prp_vip.vip_path)
+            if !path.isEmpty && !path.hasPrefix("/System/") && !path.hasPrefix("/usr/lib/") {
+                paths.insert(path)
+            }
+            let next = region.prp_prinfo.pri_address &+ region.prp_prinfo.pri_size
+            guard next > address else { return paths.sorted() }
+            address = next
+        }
     }
 
     /// The script or module an interpreter runs, from KERN_PROCARGS2: `argc`, the executable path, then argv.

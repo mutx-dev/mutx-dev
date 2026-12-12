@@ -11,13 +11,22 @@ package actor TidyJournal {
     package static var directory: URL { URL.applicationSupportDirectory.appending(path: "MUTX") }
 
     /// Where an item went in Trash, so it can be put back or purged only while it is still the same item.
+    /// Matched by device and inode of the item and of the Trash folder holding it, never by change time: Finder
+    /// writes `.DS_Store` into a trashed folder when someone looks at it, and that must not break Undo.
     struct Identity: Codable, Sendable, Hashable {
         let device: Int64
         let inode: UInt64
-        /// Change time of the trashed item in nanoseconds, captured after the move.
-        let changed: Int64
         let parentDevice: Int64
         let parentInode: UInt64
+        let trashDevice: Int64
+        let trashInode: UInt64
+    }
+
+    /// Written before acting, so an item acted on just before a crash still shows up in its run.
+    private struct Intent: Codable {
+        let id: String
+        let run: String
+        let finding: String
     }
 
     private struct Change: Codable {
@@ -32,6 +41,7 @@ package actor TidyJournal {
         var identity: Identity?
         var unattended: Bool?
         var change: Change?
+        var intent: Intent?
     }
 
     private struct Item {
@@ -47,6 +57,7 @@ package actor TidyJournal {
     private var headers: [String: TidyRun] = [:]
     private var items: [String: Item] = [:]
     private var itemIDs: [String] = []
+    private var intents: [String: [Intent]] = [:]
 
     package init(directory: URL = TidyJournal.directory) {
         self.directory = directory
@@ -60,6 +71,12 @@ package actor TidyJournal {
         return runIDs.compactMap { id -> TidyRun? in
             guard var run = headers[id] else { return nil }
             run.entries = byRun[id] ?? []
+            for intent in intents[id] ?? [] where items[intent.id] == nil && run.finished == nil {
+                run.skipped.append(
+                    .init(
+                        finding: intent.finding,
+                        reason: "MUTX stopped while acting on this item. If it’s gone, look for it in Trash."))
+            }
             return run
         }
         .sorted { $0.started > $1.started }
@@ -133,21 +150,25 @@ package actor TidyJournal {
         try append(Line(run: header))
     }
 
+    func intend(_ id: String, run: String, finding: String) throws {
+        try append(Line(intent: Intent(id: id, run: run, finding: finding)))
+    }
+
     func record(_ entry: TidyEntry, identity: Identity?, unattended: Bool) throws {
         try append(Line(entry: entry, identity: identity, unattended: unattended))
     }
 
     func finish(_ run: TidyRun) throws { try begin(run) }
 
+    /// `folder` must be the open Trash folder the item went to.
     private static func matches(_ folder: Int32, _ name: String, _ identity: Identity) -> Bool {
+        var trash = stat()
         var info = stat()
-        guard fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return false }
-        return Int64(info.st_dev) == identity.device && UInt64(info.st_ino) == identity.inode
-            && Self.nanoseconds(info.st_ctimespec) == identity.changed
-    }
-
-    static func nanoseconds(_ time: timespec) -> Int64 {
-        Int64(time.tv_sec) * 1_000_000_000 + Int64(time.tv_nsec)
+        guard fstat(folder, &trash) == 0, fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return false
+        }
+        return Int64(trash.st_dev) == identity.trashDevice && UInt64(trash.st_ino) == identity.trashInode
+            && Int64(info.st_dev) == identity.device && UInt64(info.st_ino) == identity.inode
     }
 
     /// Append one line atomically. A torn line left by a crash is closed first so it can't swallow this one.
@@ -201,6 +222,7 @@ package actor TidyJournal {
         headers = [:]
         items = [:]
         itemIDs = []
+        intents = [:]
     }
 
     private func apply(_ line: Line) {
@@ -213,5 +235,6 @@ package actor TidyJournal {
             itemIDs.append(entry.id)
         }
         if let change = line.change { items[change.id]?.entry.state = change.state }
+        if let intent = line.intent { intents[intent.run, default: []].append(intent) }
     }
 }

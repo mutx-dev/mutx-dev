@@ -53,6 +53,22 @@ struct PolicyTests {
         #expect(!policy.protects(fixture.home.appending(path: "Developer/research-2")))
     }
 
+    @Test func protectFollowsSymbolicLinksToTheRealFolder() throws {
+        let fixture = try TidyFixture()
+        let real = try fixture.folder("home/Developer/Code/X")
+        let link = fixture.home.appending(path: "Shortcut")
+        try FileManager.default.createSymbolicLink(
+            at: link, withDestinationURL: fixture.home.appending(path: "Developer"))
+        var policy = fixture.policy
+        policy.protect(link.appending(path: "Code/X"))
+        #expect(policy.protected == [real.path])
+        #expect(policy.protects(real.appending(path: "node_modules")))
+
+        let file = fixture.root.appending(path: "policy.json")
+        try Data(#"{"protected": ["\#(link.path)/Code/X"]}"#.utf8).write(to: file)
+        #expect(TidyPolicy.load(from: file).protected == [real.path, link.path + "/Code/X"])
+    }
+
     @Test func loadingKeepsUnknownRulesDropsInvalidModesAndClamps() throws {
         let fixture = try TidyFixture()
         let file = fixture.root.appending(path: "policy.json")

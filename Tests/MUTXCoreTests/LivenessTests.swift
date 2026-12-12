@@ -32,6 +32,14 @@ struct LivenessTests {
         let directory = try #require(realpath(FileManager.default.currentDirectoryPath, nil))
         defer { free(directory) }
         #expect(census.holders.contains { $0.pid == getpid() && $0.path == String(cString: directory) })
+        // The running executable and the test bundle mapped into this process count too.
+        let loaded = [Bundle.main.executablePath] + Bundle.allBundles.map(\.executablePath)
+        for path in loaded.compactMap({ $0 }).filter({ !$0.hasPrefix("/System/") && !$0.hasPrefix("/usr/lib/") }
+        ) {
+            let real = try #require(realpath(path, nil))
+            defer { free(real) }
+            #expect(census.holder(of: URL(filePath: String(cString: real)))?.pid == getpid(), "\(path)")
+        }
     }
 
     @Test func onlyThePathAndWhatIsInsideItCount() {
@@ -45,8 +53,13 @@ struct LivenessTests {
         #expect(census.holder(of: URL(filePath: "/users/ME/developer/APP"))?.pid == 7)
         #expect(census.holder(of: URL(filePath: "/Users/me/Developer"))?.pid == 7)
         #expect(census.holder(of: URL(filePath: "/"))?.pid != nil)
-        // An agent's working directory doesn't hold the projects below it.
-        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app/node_modules")) == nil)
+        // An agent's working directory doesn't hold the projects below it, only the dependencies its project loads.
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app/src")) == nil)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app/node_modules"))?.pid == 7)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app/.venv"))?.pid == 7)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app/node_modules/left-pad")) == nil)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app/pkg/node_modules")) == nil)
+        #expect(census.holder(of: URL(filePath: "/Users/me/node_modules")) == nil)
         #expect(census.holder(of: URL(filePath: "/Users/me/Developer/ap")) == nil)
         #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app-old")) == nil)
         #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app.backup")) == nil)
@@ -87,8 +100,8 @@ struct LivenessTests {
         #expect(census.holder(of: URL(filePath: "/Users/me/app"))?.name == "web")
         #expect(census.holder(of: URL(filePath: "/private/tmp/app-cache"))?.pid == 41)
         #expect(census.holder(of: URL(filePath: "/Users/me/legacy"))?.name == "old")
-        #expect(census.holder(of: URL(filePath: "/Users/me/app/web/dist")) == nil)
-        #expect(activity.touches(URL(filePath: "/Users/me/app/web/dist")))
+        #expect(census.holder(of: URL(filePath: "/Users/me/app/web/docs")) == nil)
+        #expect(activity.touches(URL(filePath: "/Users/me/app/web/docs")))
 
         let failed = Liveness.combine(Census(), .failure(Failure("Bollard isn’t installed.")))
         #expect(failed.summary.complete && !failed.summary.bollard)

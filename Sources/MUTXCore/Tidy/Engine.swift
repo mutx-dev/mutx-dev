@@ -14,9 +14,13 @@ package enum TidyEngine {
 
     /// Run every rule whose mode is not `.off`, concurrently, each bounded and cancellable. A rule that throws or runs
     /// out of time contributes a problem and no findings. Overlapping findings are kept once, outermost first.
-    /// Read-only: call `publish(_:context:)` to update `status.json`.
+    /// Changes nothing on disk except `status.json`, which a survey of every shipped rule updates.
     package static func survey(_ context: TidyContext, rules: [any TidyRule] = rules) async -> TidySurvey {
-        await survey(context, rules: rules, seconds: ruleSeconds)
+        let result = await survey(context, rules: rules, seconds: ruleSeconds)
+        if rules.map(\.id) == Self.rules.map(\.id) {
+            await TidyExecutor(rules: rules).publish(survey: result, context: context)
+        }
+        return result
     }
 
     static func survey(_ context: TidyContext, rules: [any TidyRule], seconds: Double) async -> TidySurvey {
@@ -39,24 +43,31 @@ package enum TidyEngine {
             liveness: context.liveness.summary)
     }
 
+    /// Returns at the deadline even if the rule ignores cancellation; the abandoned rule is cancelled and its result
+    /// discarded, so it can hold a thread but never a survey slot.
     private static func outcome(_ rule: any TidyRule, _ context: TidyContext, seconds: Double) async
         -> TidySurvey.Outcome
     {
         let start = ContinuousClock.now
         let work = Task { try await rule.findings(in: context) }
+        let race = Race<Result<[TidyFinding], any Error>>()
         let timer = Task {
-            try await Task.sleep(for: .seconds(seconds))
-            work.cancel()
+            try? await Task.sleep(for: .seconds(seconds))
+            race.finish(nil)
         }
         let result = await withTaskCancellationHandler {
-            await work.result
+            await withCheckedContinuation { continuation in
+                race.start(continuation)
+                Task { race.finish(await work.result) }
+            }
         } onCancel: {
-            work.cancel()
+            race.finish(nil)
         }
         timer.cancel()
+        work.cancel()
         let elapsed = start.duration(to: .now)
         let time = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-        if time >= seconds || Task.isCancelled {
+        guard let result else {
             let problem = Task.isCancelled ? "Stopped." : "Stopped after \(Int(seconds)) seconds."
             return .init(rule: rule.id, findings: [], problem: problem, seconds: time)
         }
@@ -131,13 +142,20 @@ package enum TidyEngine {
             projectFolders: projectFolders)
     }
 
-    /// Re-check and act on each finding of an approved plan, recording every outcome in the journal.
-    /// `.manual`, `.cli` and `.mcp` mean a person approved this exact plan, so review findings may act.
-    /// `.scheduled` and `.hook` are unattended: they act only on findings whose rule mode is `.automatic`, and only
-    /// when `policy.automatic` is on. Returns a run with a single skip when another tidy holds the lock.
+    /// Re-check and act on each finding of a plan, recording every outcome in the journal.
+    /// `.manual` means a person confirmed this exact plan in the app, so review findings may act. `.cli` and `.mcp`
+    /// count as attended only for a plan the app recorded with `approve(_:for:)`, once and before it expires.
+    /// Everything else is unattended: it acts only on findings whose rule mode is `.automatic`, and only when
+    /// `policy.automatic` is on. Plans older than four hours are refused. Returns a run with a single skip when
+    /// another tidy holds the lock.
     package static func apply(_ plan: TidyPlan, trigger: TidyTrigger, context: TidyContext) async -> TidyRun {
-        let attended = [.manual, .cli, .mcp].contains(trigger)
-        return await TidyExecutor().apply(plan, trigger: trigger, attended: attended, context: context)
+        await TidyExecutor().apply(plan, trigger: trigger, context: context)
+    }
+
+    /// Record that a person reviewed and approved exactly `plan` in the app, so `mutx --apply` or MCP may apply it,
+    /// review findings included, once within `seconds`. Only the app's confirmation UI may call this.
+    package static func approve(_ plan: TidyPlan, for seconds: TimeInterval = 3600) throws {
+        try TidyExecutor().approve(plan, until: Date().addingTimeInterval(seconds))
     }
 
     /// Survey, purge expired grace items, then apply every automatic finding unattended.
@@ -146,8 +164,29 @@ package enum TidyEngine {
         await TidyExecutor().tidy(trigger: trigger, context: context)
     }
 
-    /// Update `status.json` with a survey's pending bytes and projects. See `TidyStatus` for the schema.
-    package static func publish(_ survey: TidySurvey, context: TidyContext) async {
-        await TidyExecutor().publish(survey: survey, context: context)
+}
+
+/// Resumes a continuation with whichever result arrives first.
+private final class Race<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value?, Never>?
+    private var done = false
+
+    func start(_ continuation: CheckedContinuation<Value?, Never>) {
+        let finished = lock.withLock {
+            if !done { self.continuation = continuation }
+            return done
+        }
+        if finished { continuation.resume(returning: nil) }
+    }
+
+    func finish(_ value: Value?) {
+        let waiting = lock.withLock { () -> CheckedContinuation<Value?, Never>? in
+            guard !done else { return nil }
+            done = true
+            defer { continuation = nil }
+            return continuation
+        }
+        waiting?.resume(returning: value)
     }
 }
