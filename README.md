@@ -15,6 +15,14 @@ Install the universal app on macOS 14 or newer. You’ll need Git 2.43 or newer,
 3. Choose **Review Pair** to see the two changes side by side. Return to **Checks** and open **Alternatives** to test the rest without each member of the pair. Use a passing result to continue with that selection.
 4. Add **mix/soft-voice** alongside **mix/vocals** to see a Git conflict. MUTX shows the conflict and stops before running code.
 
+## Install with Homebrew
+
+```sh
+brew install --cask mutx-dev/tap/mutx-desktop
+```
+
+See the [tap and cask](https://github.com/mutx-dev/homebrew-tap#mutx-for-mac) for trust and upgrade instructions. The separate `mutx` formula installs the legacy CLI.
+
 ## Build your workspace
 
 1. Choose **Find my projects…** on first launch or press **⌘L**. Select the folders where you keep code. MUTX groups each repository with its linked worktrees, including detached Codex checkouts and worktrees outside those folders.

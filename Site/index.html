@@ -114,6 +114,10 @@
           <p>For your own projects, choose <b>Find my projects…</b> or drop a Git folder into MUTX. Choose a base commit, add branches or worktrees, then drag to change their order. You’ll need Git 2.43 or newer.</p>
         </details>
         <details>
+          <summary>Can I install with Homebrew?</summary>
+          <p>Run <code>brew install --cask mutx-dev/tap/mutx-desktop</code> to install the same signed Mac app. See the <a href="https://github.com/mutx-dev/homebrew-tap#mutx-for-mac">Homebrew tap</a> for trust and update instructions. The separate <code>mutx</code> formula installs the older CLI.</p>
+        </details>
+        <details>
           <summary>How do I connect GitHub?</summary>
           <p>Install <a href="https://cli.github.com/">GitHub CLI</a> and sign in with <code>gh auth login</code> in Terminal. Choose <b>File → Manage Workspace</b>, then <b>Include GitHub repositories</b>. Select projects and a folder for your clones. MUTX keeps each owner’s projects together and skips existing destinations.</p>
           <p>Local discovery works without GitHub. Select parent folders once and press <kbd>⌘</kbd> <kbd>L</kbd> to come back. New repositories appear after their first commit. You can also add a folder that would normally be skipped, such as a hidden worktree directory.</p>
