@@ -127,7 +127,7 @@ package final class DiskIndex: @unchecked Sendable {
     /// Measured again from scratch once a day, so a change FSEvents can't attribute to a folder never lasts: a hard
     /// link made elsewhere to a file counted earlier changes only that file's ctime.
     static let lifetime: TimeInterval = 24 * 3600
-    static let fileName = "disk-index.bin"
+    package static let fileName = "disk-index.bin"
 
     let scope: DiskIndexScope
     /// The FSEvents database of the roots' volume.

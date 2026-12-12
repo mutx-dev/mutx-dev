@@ -15,6 +15,7 @@ enum HeadlessCommand: Equatable {
     case rules(json: Bool)
     case worktrees(json: Bool)
     case coverage(json: Bool)
+    case index(json: Bool)
     case usage(json: Bool, range: TimeRange)
     case hookSnippet(HookHarness)
     case mcp
@@ -120,6 +121,8 @@ enum Headless {
             (report, json) = (await tidier.worktrees(), asJSON)
         case .coverage(let asJSON):
             (report, json) = (await tidier.coverage(), asJSON)
+        case .index(let asJSON):
+            (report, json) = (await tidier.index(), asJSON)
         case .usage(let asJSON, let range):
             (report, json) = (await tidier.usage(range: range), asJSON)
         }
@@ -186,6 +189,9 @@ enum Headless {
         case "--coverage":
             allowed = ["--json"]
             command = .coverage(json: false)
+        case "--index":
+            allowed = ["--json"]
+            command = .index(json: false)
         case "--usage":
             allowed = ["--json", "--range"]
             command = .usage(json: false, range: .week)
@@ -238,6 +244,7 @@ enum Headless {
         case .rules: return .rules(json: json)
         case .worktrees: return .worktrees(json: json)
         case .coverage: return .coverage(json: json)
+        case .index: return .index(json: json)
         case .usage: return .usage(json: json, range: range ?? .week)
         default: return command
         }
@@ -321,6 +328,7 @@ enum Headless {
           mutx --rules [--json]              every rule with its safety class, mode and idle hours
           mutx --worktrees [--json]          worktree findings
           mutx --coverage [--json]           what rules explain, known project work and what neither covers
+          mutx --index [--json]              bring the disk index up to date and show its state and timings
           mutx --usage [--range 24h|7d|30d|90d] [--json]
                                              local token counts, an API price estimate and limits, if
                                              usage reading is on; 7d by default

@@ -219,6 +219,56 @@ struct Tidier: Sendable {
         return listing(survey, policy: context.policy, empty: "No worktree findings.")
     }
 
+    /// Brings the disk index up to date, walking from scratch if it must, and reports its size, age and how long
+    /// loading, replaying and saving took. Reads metadata only.
+    func index() async -> HeadlessReport {
+        let context = await environment.context()
+        let folder = context.caches ?? TidyJournal.directory
+        let access = CoverageReport.hasFullDiskAccess(home: context.home)
+        let scope = DiskIndexScope(
+            home: context.home, temporary: context.temporary, shared: URL(filePath: "/private/tmp"),
+            fullDiskAccess: access)
+        let opened: (DiskIndex, DiskIndexStatus)
+        do {
+            guard let result = try await DiskIndex.open(scope, in: folder) else {
+                return .failure("The disk index couldn’t be opened.")
+            }
+            opened = result
+        } catch {
+            return .failure("Couldn’t open the disk index. \(error.localizedDescription)")
+        }
+        let (index, status) = opened
+        let milliseconds = { (seconds: Double) in (seconds * 1000).rounded() }
+        let bytes = index.bytes
+        let object: [String: Any] = [
+            "file": folder.appending(path: DiskIndex.fileName).path, "fileBytes": status.fileBytes,
+            "directories": status.directories, "hardLinks": status.links, "bytes": bytes,
+            "created": Self.stamp(status.created), "ageSeconds": Int(environment.now().timeIntervalSince(status.created)),
+            "eventID": status.cursor, "volume": index.volume, "fullDiskAccess": access,
+            "rebuilt": status.rebuilt ?? NSNull(), "reread": status.applied.reread,
+            "rescanned": status.applied.rescanned, "walked": status.applied.walked,
+            "loadMilliseconds": milliseconds(status.loadSeconds),
+            "replayMilliseconds": milliseconds(status.replaySeconds),
+            "buildMilliseconds": milliseconds(status.buildSeconds),
+            "saveMilliseconds": milliseconds(status.saveSeconds),
+        ]
+        var lines = [
+            "Directories\t\(status.directories.formatted()) · \(Self.size(bytes)) · \(status.links.formatted()) hard links",
+            "File\t\(Self.size(status.fileBytes)) · built \(Self.stamp(status.created)) · event \(status.cursor)",
+        ]
+        if let rebuilt = status.rebuilt {
+            lines.append("Walked from scratch in \(Int(milliseconds(status.buildSeconds))) ms: \(rebuilt).")
+        } else {
+            lines.append(
+                "Loaded in \(Int(milliseconds(status.loadSeconds))) ms, replayed in "
+                    + "\(Int(milliseconds(status.replaySeconds))) ms: \(status.applied.reread) folders read again, "
+                    + "\(status.applied.rescanned) rescanned, \(status.applied.walked) new")
+        }
+        lines.append("Saved in \(Int(milliseconds(status.saveSeconds))) ms")
+        if !access { lines.append("Without Full Disk Access some folders are skipped.") }
+        return HeadlessReport(code: HeadlessReport.done, object: object, text: lines.joined(separator: "\n"))
+    }
+
     /// Measures home and temporary storage: what rules explain, what is known project work, and the largest areas
     /// neither accounts for. Changes nothing on disk.
     func coverage() async -> HeadlessReport {
