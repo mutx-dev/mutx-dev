@@ -155,6 +155,8 @@ The deep links are `x-apple.systempreferences:com.apple.settings.PrivacySecurity
 
 Status: proposal, not built. It adapts Bollard's cleanup tiers. Bollard no longer tidies: MUTX is the one cleanup engine, and Bollard reports which processes use which folders (`bollard --who-uses`).
 
+MUTX and Bollard should take up no space themselves, so none of this adds caches, walks or files: only lines in the existing journal and policy. Bollard stays a process report and never deletes; MUTX lists no processes beyond its own liveness check and stops none.
+
 ### Tiers
 
 Each tier is defined by who puts a removed item back. Tiers are presets over the existing safety classes, modes and master switch, not a new mechanism:
@@ -207,10 +209,9 @@ The second sentence keeps the line useful in cloud sandboxes and on machines wit
 
 **Tracked files.** Editing a tracked `AGENTS.md` changes the repository for everyone who pulls it. By default MUTX writes a local file Git ignores instead: `CLAUDE.local.md` plus an entry in `.git/info/exclude` for Claude Code. Codex has no per-checkout local file, so it relies on `~/.codex/AGENTS.md`. Check which local override files each agent reads before building this. `--tracked` edits the tracked file and leaves the change unstaged. MUTX never commits and skips a file that already has uncommitted changes. Files outside Git are edited in place.
 
-**Safety.** Writes only ever touch the marker block. Before the first write MUTX keeps a copy of the original in `~/Library/Application Support/dev.mutx.desktop/agents-line/` and journals the write, so Undo works as for tidy actions. The plan lists each file, why it was chosen (user-wide, tidied, explicit) and the exact diff, and a person approves it: the schedule, hooks and MCP never write instruction files. `--remove` deletes only the block and leaves the rest of each file byte for byte. A symbolic link is edited at its target and reported once. iCloud conflict copies (`AGENTS 2.md`) are skipped and reported.
+**Safety.** Writes only ever touch the marker block, so removing the block restores the file and MUTX keeps no copies. The journal records each write (file and block hash), so Undo and `--remove` know where the block is. The plan lists each file, why it was chosen (user-wide, tidied, explicit) and the exact diff, and a person approves it: the schedule, hooks and MCP never write instruction files. `--remove` deletes only the block and leaves the rest of each file byte for byte. A symbolic link is edited at its target and reported once. iCloud conflict copies (`AGENTS 2.md`) are skipped and reported.
 
 ### Open questions
 
 - Should a low free-space threshold, such as 15%, run Tidy between hourly runs?
 - Deep's idle times are per rule. Should pinned projects, or folders with `.mutx-keep`, also opt a checkout out of Deep while it stays in Tidy?
-- Bollard sees agent sessions start. Should it tell an agent that starts in a checkout with restore receipts, for agents that read no instruction file?
