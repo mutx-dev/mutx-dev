@@ -150,3 +150,67 @@ MUTX detects Full Disk Access by opening files only that permission allows, such
 Storage and discovery never ask for anything. Storage reads agent folders, `~/Pictures/Screenshots`, build caches and temporary folders. Discovery reads only folder names in conventional code folders and never follows symbolic links. Desktop, Documents and Downloads are read only when you add a folder there yourself.
 
 The deep links are `x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles` for Full Disk Access, `x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=<bundle id>` for notifications, and `SMAppService.openSystemSettingsLoginItems()` for the background and login items.
+
+## Proposal: tiers, restore and the agents line
+
+Status: proposal, not built. It adapts Bollard's cleanup tiers. Bollard no longer tidies: MUTX is the one cleanup engine, and Bollard reports which processes use which folders (`bollard --who-uses`).
+
+### Tiers
+
+Each tier is defined by who puts a removed item back. Tiers are presets over the existing safety classes, modes and master switch, not a new mechanism:
+
+| Tier | Policy | Restored by | Effect on coding |
+|---|---|---|---|
+| Watch | `policy.automatic` off. Every rule stays `off` or `review`, so nothing is removed unless a person approves it. | — | none |
+| Tidy | `policy.automatic` on. `regenerable` rules automatic, everything else `review`. | the command people already run: build, dev, install | the next build is slower |
+| Deep | Tidy, plus `recoverable` rules turned on for automatic one by one, as today | `mutx --restore`, or the agent as told by the agents line | the first agent or person in a checkout runs one command |
+
+`irreplaceable` rules stay `review` in every tier. If MUTX can't name how an item comes back, its rule isn't `recoverable`. A rule an update adds keeps following the tier: `regenerable` rules join Tidy, as they already do.
+
+### Onboarding
+
+1. The survey onboarding already runs is read-only and takes seconds.
+2. Onboarding shows three cards with numbers measured on this Mac by that survey, such as **Watch: 0 GB**, **Tidy: frees 38 GB** and **Deep: frees 112 GB**, each with the largest items it would remove. Tidy counts the `regenerable` findings, Deep adds the `recoverable` ones.
+3. The Deep card says plainly that agents need one line in their instructions and offers to add it ([The agents line](#the-agents-line)). Deep without the line is allowed; the card keeps a reminder.
+4. Settings can change the tier later. Lowering it never restores anything. Raising it shows the survey again. Editing a single rule's mode afterwards shows the tier as Custom.
+
+From Bollard's version, MUTX keeps its own safety model instead: items go to Trash with a grace period and Undo rather than being deleted outright, idle time is measured on the whole checkout rather than a two-hour window, and runs are hourly rather than only on low free space. A low-space trigger is an open question below.
+
+### Restore
+
+Today a receipt (`TidyEntry.restore`) carries a recovery line only for worktrees (`git worktree add …`). Dependency and build-output findings name their restore command in their detail text only ("Restore it with npm ci").
+
+- **Receipts.** When a dependency or build-output finding is acted on, record its rebuild command as an argument list with the folder it runs in, plus a hash of the lockfile it restores from. The command comes from MUTX's fixed table (`DependencyKind.locks` and `rebuild`), never from repository content.
+- **`mutx --restore [directory] [--json]`.** Defaults to the current checkout. It finds receipts for items removed from it, skips items that exist again, points to Undo for items still in Trash (cheaper than reinstalling), and refuses an entry whose lockfile changed since the removal. With no receipt it falls back to detecting lockfiles with the same table, so it also helps in checkouts MUTX never tidied. Exit codes follow the CLI: 0 done, 2 refused or partial, 3 nothing to do, 1 error.
+- **Who runs the commands.** Installs run project code and use the network, and MUTX promises neither. So `--restore` prints the commands in order and the agent or person runs them. A `--run` flag that executes them would need the same explicit confirmation as a user-confirmed check, and never runs from the schedule, hooks or MCP.
+- **MCP.** A read-only `restore_plan` tool returns the same commands, so agents connected over MCP don't need a shell to find them.
+
+### The agents line
+
+```md
+<!-- mutx:restore v1 -->
+If dependencies or build output are missing in a repository, run `mutx --restore` there and run the commands it prints before other work. If `mutx` isn't installed, install from the lockfile.
+<!-- /mutx:restore -->
+```
+
+The second sentence keeps the line useful in cloud sandboxes and on machines without MUTX. The markers let MUTX update or remove its own block without touching anything else in the file.
+
+**Command:** `mutx --agents-line` prints a plan for the recommended targets and asks to confirm. `--global` covers only user-wide files, `--all` every agent file found in the project folders, and `<path>…` specific checkouts or files. `--dry-run` shows the diff for every target without writing. `--remove` removes the block everywhere MUTX wrote it. Onboarding uses the same engine behind a checklist.
+
+**Targets, in order:**
+
+1. User-wide files, which cover every checkout without changing a repository: `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/AGENTS.md` or `~/CLAUDE.md` when they exist. In most setups this is enough, so it's the default.
+2. Checkouts the journal shows MUTX removed `recoverable` items from. An agent that doesn't read the user-wide files (another harness, a cloud run, another account) needs the line there.
+3. Anything else only with `--all` or an explicit path.
+
+**Discovery** stays within the chosen project folders and their linked worktrees. It finds `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md` and `.github/copilot-instructions.md` and writes the block once per checkout. If `CLAUDE.md` only imports `AGENTS.md` (`@AGENTS.md`), it writes `AGENTS.md`. If both have their own content, it writes both. Worktrees share tracked files, so it writes in the main checkout and lists the worktrees as covered. A file that already has the marker, or a restore instruction a phrase match finds, is reported as already covered.
+
+**Tracked files.** Editing a tracked `AGENTS.md` changes the repository for everyone who pulls it. By default MUTX writes a local file Git ignores instead: `CLAUDE.local.md` plus an entry in `.git/info/exclude` for Claude Code. Codex has no per-checkout local file, so it relies on `~/.codex/AGENTS.md`. Check which local override files each agent reads before building this. `--tracked` edits the tracked file and leaves the change unstaged. MUTX never commits and skips a file that already has uncommitted changes. Files outside Git are edited in place.
+
+**Safety.** Writes only ever touch the marker block. Before the first write MUTX keeps a copy of the original in `~/Library/Application Support/dev.mutx.desktop/agents-line/` and journals the write, so Undo works as for tidy actions. The plan lists each file, why it was chosen (user-wide, tidied, explicit) and the exact diff, and a person approves it: the schedule, hooks and MCP never write instruction files. `--remove` deletes only the block and leaves the rest of each file byte for byte. A symbolic link is edited at its target and reported once. iCloud conflict copies (`AGENTS 2.md`) are skipped and reported.
+
+### Open questions
+
+- Should a low free-space threshold, such as 15%, run Tidy between hourly runs?
+- Deep's idle times are per rule. Should pinned projects, or folders with `.mutx-keep`, also opt a checkout out of Deep while it stays in Tidy?
+- Bollard sees agent sessions start. Should it tell an agent that starts in a checkout with restore receipts, for agents that read no instruction file?
