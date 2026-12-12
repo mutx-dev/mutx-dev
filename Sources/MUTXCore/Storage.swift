@@ -21,7 +21,7 @@ package struct StorageLocation: Sendable, Identifiable {
         func add(
             _ group: StorageGroup, _ id: String, _ path: String, _ name: String,
             scope: InventoryScope = .recursive, review: InventoryReview = .none, builds: Bool = false,
-            location: URL? = nil
+            location: URL? = nil, families: Bool = false
         ) {
             guard groups.contains(group) else { return }
             let url = physical(location ?? home.appendingPathComponent(path, isDirectory: true))
@@ -30,7 +30,7 @@ package struct StorageLocation: Sendable, Identifiable {
                     group: group, name: name,
                     root: InventoryRoot(
                         id: group.rawValue + "." + id, url: url, scope: scope, review: review,
-                        groupBuilds: builds)))
+                        groupBuilds: builds, families: families)))
         }
         let databases = InventoryScope.shallow([
             "*.sqlite", "*.sqlite-shm", "*.sqlite-wal", "*.db", "*.db-shm", "*.db-wal",
@@ -67,8 +67,10 @@ package struct StorageLocation: Sendable, Identifiable {
             }
         }
         add(.captures, "screenshots", "Pictures/Screenshots", "Screenshots", review: .captures)
-        add(.temporary, "user", "", "User temporary files", review: .automationCaptures, location: temporary)
-        add(.temporary, "shared", "", "My files in /tmp", location: shared)
+        add(
+            .temporary, "user", "", "User temporary files", review: .automationCaptures, location: temporary,
+            families: true)
+        add(.temporary, "shared", "", "My files in /tmp", location: shared, families: true)
         add(.builds, "xcode", "Library/Developer/Xcode/DerivedData", "Xcode Derived Data")
         add(.builds, "playwright", "Library/Caches/ms-playwright", "Playwright browsers")
         add(.builds, "swift", "Library/Caches/org.swift.swiftpm", "Swift packages")
@@ -113,23 +115,54 @@ package struct StorageSnapshot: Sendable {
     package let available: Int64?
     package let capacity: Int64?
     package let issues: [StorageRow]
+    /// Complete measurements by location id. An absent location counts as empty, except a chosen folder,
+    /// which may sit on a disk that isn't connected.
     package let sizes: [String: Int64]
+    private let groups: [String: StorageGroup]
 
+    /// `completed` receives each row as soon as it and every earlier location are measured.
     package init(
         at date: Date, locations: [StorageLocation],
         disk: URL = FileManager.default.homeDirectoryForCurrentUser,
-        progress: @Sendable (String) -> Void = { _ in }
+        progress: @Sendable (String) -> Void = { _ in }, detail: (InventoryProgress) -> Void = { _ in },
+        completed: (StorageRow) -> Void = { _ in }
     ) throws {
-        let summaries = try Inventory.scan(locations.map(\.root), now: date, progress: progress)
+        var current: String?
+        let summaries = try Inventory.scan(
+            locations.map(\.root), now: date,
+            observe: {
+                if $0.root != current {
+                    current = $0.root
+                    progress($0.root)
+                }
+                detail($0)
+            },
+            completed: { summary in
+                if let location = locations.first(where: { $0.id == summary.id }) {
+                    completed(StorageRow(location: location, summary: summary))
+                }
+            })
         let all = zip(locations, summaries).map { StorageRow(location: $0.0, summary: $0.1) }
         self.date = date
         rows = all.filter { !$0.summary.missing && ($0.summary.fileCount > 0 || !$0.summary.issues.isEmpty) }
             .sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes }
         issues = all.filter { !$0.summary.issues.isEmpty }
-        sizes = Dictionary(uniqueKeysWithValues: all.filter { $0.summary.isComplete }.map { ($0.id, $0.bytes) })
+        sizes = Dictionary(
+            uniqueKeysWithValues: all.compactMap { row in
+                if row.summary.isComplete { return (row.id, row.bytes) }
+                let absent = row.summary.missing && row.summary.issues.isEmpty && row.group != .folders
+                return absent ? (row.id, 0) : nil
+            })
+        groups = Dictionary(uniqueKeysWithValues: locations.map { ($0.id, $0.group) })
         let info = try? disk.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
         available = info?.volumeAvailableCapacity.map(Int64.init)
         capacity = info?.volumeTotalCapacity.map(Int64.init)
+    }
+
+    /// Ids to compare against history, including emptied and absent locations that `rows` leaves out.
+    /// Comparing only the visible rows would hide the decrease of a folder that was emptied.
+    package func comparable(_ group: StorageGroup?) -> Set<String> {
+        Set(sizes.keys.filter { group == nil || groups[$0] == group })
     }
 }
 
@@ -146,5 +179,24 @@ package struct StoragePressure: Sendable, Equatable, Codable {
         if let free { low = freeLimit > 0 && free < freeLimit }
         if let increase { growth = growthLimit > 0 && increase >= growthLimit }
         return (!before.low && low) || (!before.growth && growth)
+    }
+}
+
+extension InventorySummary {
+    /// Bytes last modified in each bin. `bins` are ascending bin starts and the last bin ends at `end`.
+    /// Buckets are UTC hours, so in a zone with a half or quarter hour offset each bin takes the UTC hour starting in it.
+    package func modified(in bins: [Date], through end: Date) -> [Int64] {
+        var values = [Int64](repeating: 0, count: bins.count)
+        guard let first = bins.first else { return values }
+        for (hour, bytes) in buckets where hour >= first && hour <= end {
+            var low = 0
+            var high = bins.count - 1
+            while low < high {
+                let middle = (low + high + 1) / 2
+                if bins[middle] <= hour { low = middle } else { high = middle - 1 }
+            }
+            values[low] += bytes
+        }
+        return values
     }
 }

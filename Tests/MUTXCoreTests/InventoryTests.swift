@@ -229,3 +229,205 @@ private final class InventoryFixture {
     #expect(!result.issues.isEmpty)
     #expect(result.fileCount == 0)
 }
+
+private func describe(_ summary: InventorySummary) -> String {
+    func list(_ items: [InventoryItem]) -> String {
+        items.map { "\($0.url.path)=\($0.bytes)/\($0.fileCount)/\($0.isDirectory)" }.joined(separator: ",")
+    }
+    return [
+        "\(summary.bytes) \(summary.fileCount) \(String(describing: summary.lastModified)) \(summary.isComplete)",
+        summary.buckets.sorted { $0.key < $1.key }.map { "\($0.key.timeIntervalSince1970)=\($0.value)" }
+            .joined(separator: ","),
+        list(summary.children), list(summary.buildGroups), "\(summary.buildBytes)",
+        summary.candidates.map(\.url.path).joined(separator: ","), "\(summary.candidateBytes)",
+        summary.families.map { "\($0.name)=\($0.bytes)/\($0.members)" }.joined(separator: ","),
+        "\(summary.childrenTruncated) \(summary.buildGroupsTruncated) \(summary.candidatesTruncated)",
+    ].joined(separator: "\n")
+}
+
+/// Independent of the scanner: lstat every entry, one device, owned regular files, each inode once.
+private func referenceTotals(_ url: URL) throws -> (bytes: Int64, files: Int) {
+    var root = stat()
+    try #require(lstat(url.path, &root) == 0)
+    var seen = Set<UInt64>()
+    var bytes: Int64 = 0
+    var files = 0
+    var stack = [url.path]
+    while let path = stack.popLast() {
+        for name in try FileManager.default.contentsOfDirectory(atPath: path) {
+            var info = stat()
+            let child = path + "/" + name
+            try #require(lstat(child, &info) == 0)
+            guard info.st_dev == root.st_dev, info.st_uid == geteuid() else { continue }
+            if info.st_mode & S_IFMT == S_IFDIR { stack.append(child) }
+            guard info.st_mode & S_IFMT == S_IFREG, seen.insert(UInt64(info.st_ino)).inserted else { continue }
+            bytes += info.st_blocks * 512
+            files += 1
+        }
+    }
+    return (bytes, files)
+}
+
+@Test func inventoryParallelWalkMatchesOneWorkerAndAnIndependentWalk() throws {
+    let f = try InventoryFixture()
+    for i in 0..<40 {
+        try f.file("trees/w\(i)/.git/HEAD", size: 41)
+        try f.file(
+            "trees/w\(i)/src/\(i).swift", size: 100 * i, time: f.old.addingTimeInterval(Double(-i * 5_400)))
+        try f.file("trees/w\(i)/node_modules/p/dist/index.js", size: 2_000 + i)
+        try f.file("trees/group\(i % 3)/w\(i)/build/out.o", size: 512)
+    }
+    for i in 0..<30 { try f.file("trees/loose/d\(i)/e/f/g/h.txt", size: 7_000) }
+    let shared = try f.file("trees/w0/src/shared.bin", size: 9_000)
+    for i in 1..<12 {
+        try FileManager.default.linkItem(
+            at: shared, to: f.directory.appendingPathComponent("trees/w\(i)/src/shared.bin"))
+    }
+    for i in 0..<300 { try f.file("Screenshots/s\(i).png", size: 10 * i) }
+    try f.file("tmp/archon-a.Xy12Z9/x/y.txt", size: 5_000)
+    try f.file("tmp/archon-b/z.txt", size: 300)
+    try f.file("tmp/pytest-of-me/pytest-1/t.txt", size: 70)
+    try f.file("tmp/tmpk3j_x9w", size: 30)
+    try f.file("tmp/tmpq9w8e7r/a", size: 30)
+    try f.file("tmp/agent.db", size: 900)
+    let roots = [
+        InventoryRoot(id: "trees", url: try f.folder("trees"), groupBuilds: true),
+        InventoryRoot(id: "shots", url: try f.folder("Screenshots"), review: .captures),
+        InventoryRoot(id: "tmp", url: try f.folder("tmp"), families: true),
+        InventoryRoot(id: "db", url: try f.folder("tmp"), scope: .shallow(["*.db"])),
+        InventoryRoot(id: "loose", url: try f.folder("trees/loose")),
+    ]
+    let serial = try Inventory.scan(roots, now: f.now, workers: 1, observe: { _ in }, completed: { _ in })
+    for _ in 0..<5 {
+        let parallel = try Inventory.scan(roots, now: f.now, workers: 8, observe: { _ in }, completed: { _ in })
+        #expect(parallel.map(describe) == serial.map(describe))
+    }
+    #expect(serial.allSatisfy { $0.isComplete })
+    let trees = serial[0]
+    let reference = try referenceTotals(roots[0].url)
+    let loose = try referenceTotals(roots[4].url)
+    #expect(trees.bytes + serial[4].bytes == reference.bytes)
+    #expect(trees.fileCount + serial[4].fileCount == reference.files)
+    #expect(serial[4].fileCount == 30 && serial[4].bytes == loose.bytes)
+    #expect(trees.children.map(\.bytes).reduce(0, +) == trees.bytes)
+    #expect(trees.children.count == 40 + 40 && Set(trees.children.map(\.url.lastPathComponent)).count == 40)
+    #expect(trees.buildGroups.map(\.bytes).reduce(0, +) == trees.buildBytes)
+    #expect(trees.buildGroups.count == 80 && trees.candidates.isEmpty)
+    #expect(serial[1].candidateCount == 300 && serial[1].candidateBytes == serial[1].bytes)
+    #expect(serial[2].families.map(\.name) == ["archon-*", "tmp*", "pytest-of-me"])
+    #expect(serial[2].families.map(\.members) == [2, 2, 1])
+    #expect(serial[2].fileCount == 5 && serial[3].fileCount == 1)
+}
+
+@Test func inventoryCountsAHardLinkedFileOnceForTheFirstRootThatHoldsIt() throws {
+    let f = try InventoryFixture()
+    let original = try f.file("b/0/blob", size: 50_000)
+    for i in 1..<64 {
+        try f.file("b/\(i)/other", size: 1)
+        try FileManager.default.linkItem(at: original, to: f.directory.appendingPathComponent("b/\(i)/blob"))
+    }
+    try FileManager.default.createDirectory(
+        at: f.directory.appendingPathComponent("a"), withIntermediateDirectories: true)
+    try FileManager.default.linkItem(at: original, to: f.directory.appendingPathComponent("a/blob"))
+    let blob = try f.bytes(original)
+    let other = try f.bytes(f.directory.appendingPathComponent("b/1/other"))
+    let roots = [
+        InventoryRoot(id: "a", url: try f.folder("a")), InventoryRoot(id: "b", url: try f.folder("b")),
+    ]
+    for workers in [1, 8] {
+        let results = try Inventory.scan(roots, workers: workers, observe: { _ in }, completed: { _ in })
+        #expect(results[0].bytes == blob && results[0].fileCount == 1)
+        #expect(results[1].fileCount == 63 && results[1].bytes == 63 * other)
+        #expect(results[1].children.map(\.bytes).reduce(0, +) == results[1].bytes)
+        let reversed = try Inventory.scan(
+            roots.reversed(), workers: workers, observe: { _ in }, completed: { _ in })
+        #expect(reversed[0].fileCount == 64 && reversed[1].bytes == 0)
+        #expect(reversed[0].children.first { $0.url.lastPathComponent == "0" }?.bytes == blob)
+    }
+}
+
+@Test func inventoryStreamsRootsInOrderAndReportsProgress() throws {
+    let f = try InventoryFixture()
+    for i in 0..<3 { try f.file("r\(i)/a/b.txt", size: 100) }
+    let roots = (0..<4).map { InventoryRoot(id: "r\($0)", url: f.directory.appendingPathComponent("r\($0)")) }
+    var streamed = [String]()
+    var updates = [InventoryProgress]()
+    let results = try Inventory.scan(
+        roots, observe: { updates.append($0) }, completed: { streamed.append($0.id) })
+    #expect(streamed == ["r0", "r1", "r2", "r3"])
+    #expect(results[3].missing && results.prefix(3).allSatisfy { $0.fileCount == 1 })
+    #expect(updates.first?.root == "r0" && updates.first?.total == 4)
+}
+
+@Test func inventoryCancelsDuringTheWalkWithoutLeakingDescriptors() async throws {
+    let f = try InventoryFixture()
+    try f.file("small/a.txt")
+    for i in 0..<400 {
+        for j in 0..<25 { try f.file("large/d\(i)/e/\(j).txt", size: 1) }
+    }
+    let roots = [
+        InventoryRoot(id: "small", url: try f.folder("small")),
+        InventoryRoot(id: "large", url: try f.folder("large")),
+    ]
+    func descriptors() throws -> Int { try FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count }
+    let before = try descriptors()
+    for _ in 0..<3 {
+        let task = Task {
+            try Inventory.scan(
+                roots, observe: { _ in }, completed: { _ in withUnsafeCurrentTask { $0?.cancel() } })
+        }
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+    #expect(try descriptors() <= before)
+}
+
+@Test func inventoryNeverOffersScreenshotsInsideAGitWorkTree() throws {
+    let f = try InventoryFixture()
+    try f.file("site/assets/Screenshots/a.png")
+    let candidate = try #require(f.scan("site/assets/Screenshots", review: .captures).candidates.first)
+    #expect(try Inventory.validate(candidate, now: f.now) == candidate.url)
+    try f.file("site/.git/HEAD")
+    #expect(try f.scan("site/assets/Screenshots", review: .captures).candidates.isEmpty)
+    #expect(throws: POSIXError.self) { try Inventory.validate(candidate, now: f.now) }
+}
+
+/// Timing only. `MUTX_BENCH=1 swift test --filter inventoryBenchmark` builds 200,000 files and also reads (never writes)
+/// the real `~/.codex` and `$TMPDIR`.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MUTX_BENCH"] != nil))
+func inventoryBenchmark() throws {
+    let f = try InventoryFixture()
+    let tree = try f.folder("bench")
+    let payload = Data(repeating: 7, count: 100)
+    // Shaped like dependency trees: many small folders, a few levels deep.
+    for package in 0..<2_000 {
+        for part in 0..<10 {
+            let folder = tree.appendingPathComponent(
+                "p\(package / 100)/p\(package)/lib/m\(part)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for i in 0..<10 {
+                try #require(
+                    FileManager.default.createFile(
+                        atPath: folder.appendingPathComponent("f\(i).js").path, contents: payload))
+            }
+        }
+    }
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let temporary = try #require(realpath(FileManager.default.temporaryDirectory.path, nil))
+    defer { free(temporary) }
+    var targets = [("fixture", tree)]
+    if ProcessInfo.processInfo.environment["MUTX_BENCH"] == "real" {
+        targets += [
+            ("~/.codex", home.appendingPathComponent(".codex", isDirectory: true)),
+            ("$TMPDIR", URL(fileURLWithPath: String(cString: temporary), isDirectory: true)),
+        ]
+    }
+    for (name, url) in targets {
+        for pass in 1...2 {
+            let start = Date()
+            let result = try #require(Inventory.scan([InventoryRoot(id: name, url: url)]).first)
+            print(
+                "BENCH \(name) pass \(pass): \(String(format: "%.2f", Date().timeIntervalSince(start))) s,"
+                    + " \(result.fileCount) files, \(result.bytes) bytes, complete \(result.isComplete)")
+        }
+    }
+}

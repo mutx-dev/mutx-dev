@@ -86,7 +86,9 @@ extension TidyContext {
             !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
         else { return "The path isn’t absolute." }
         let fd = open(path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK)
-        guard fd >= 0 else { return errno == ELOOP ? "The path contains a symbolic link." : "It can’t be opened." }
+        guard fd >= 0 else {
+            return errno == ELOOP ? "The path contains a symbolic link." : "It can’t be opened."
+        }
         var st = stat()
         let owned = fstat(fd, &st) == 0 && st.st_uid == geteuid()
         close(fd)
@@ -100,3 +102,210 @@ extension TidyContext {
         return nil
     }
 }
+
+/// One directory entry from getattrlistbulk(2), shaped as the `stat` fields the scanners read.
+struct DirectoryEntry {
+    var name: String?
+    var info = stat()
+    /// Nonzero when the kernel could not read this entry's attributes.
+    var error: Int32 = 0
+    var isMountPoint = false
+    var type: mode_t { info.st_mode & S_IFMT }
+    var isDataless: Bool { info.st_flags & UInt32(SF_DATALESS) != 0 }
+}
+
+/// Lists a directory with one system call per batch instead of a stat per entry. One reader per thread.
+final class DirectoryReader {
+    private static let capacity = 256 * 1024
+    private let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 16)
+    private var request = attrlist()
+
+    init() {
+        request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        request.commonattr =
+            attrgroup_t(ATTR_CMN_RETURNED_ATTRS) | attrgroup_t(ATTR_CMN_NAME) | attrgroup_t(ATTR_CMN_ERROR)
+            | attrgroup_t(ATTR_CMN_DEVID) | attrgroup_t(ATTR_CMN_OBJTYPE) | attrgroup_t(ATTR_CMN_MODTIME)
+            | attrgroup_t(ATTR_CMN_CHGTIME) | attrgroup_t(ATTR_CMN_OWNERID) | attrgroup_t(ATTR_CMN_ACCESSMASK)
+            | attrgroup_t(ATTR_CMN_FLAGS) | attrgroup_t(ATTR_CMN_FILEID)
+        request.dirattr = attrgroup_t(ATTR_DIR_MOUNTSTATUS)
+        request.fileattr =
+            attrgroup_t(ATTR_FILE_LINKCOUNT) | attrgroup_t(ATTR_FILE_ALLOCSIZE)
+            | attrgroup_t(ATTR_FILE_DATALENGTH)
+    }
+
+    deinit { buffer.deallocate() }
+
+    /// Calls `body` for every entry of the open directory `fd`. Returns 0, or the errno that ended the listing early.
+    func read(_ fd: Int32, _ body: (inout DirectoryEntry) throws -> Void) rethrows -> Int32 {
+        var entry = DirectoryEntry()
+        while true {
+            let count = getattrlistbulk(fd, &request, buffer, Self.capacity, 0)
+            if count < 0 {
+                if errno == EINTR { continue }
+                return errno
+            }
+            if count == 0 { return 0 }
+            var cursor = UnsafeRawPointer(buffer)
+            for _ in 0..<count {
+                Self.parse(cursor, into: &entry)
+                try body(&entry)
+                cursor += Int(cursor.loadUnaligned(as: UInt32.self))
+            }
+        }
+    }
+
+    /// Without FSOPT_PACK_INVAL_ATTRS only the attributes in the returned set are packed, in bit order.
+    private static func parse(_ start: UnsafeRawPointer, into entry: inout DirectoryEntry) {
+        var field = start + 4
+        let returned = field.loadUnaligned(as: attribute_set_t.self)
+        field += MemoryLayout<attribute_set_t>.size
+        func has(_ bits: attrgroup_t, _ flag: Int32) -> Bool { bits & attrgroup_t(flag) != 0 }
+        func take<T>(_: T.Type) -> T {
+            defer { field += MemoryLayout<T>.size }
+            return field.loadUnaligned(as: T.self)
+        }
+        let common = returned.commonattr
+        entry = DirectoryEntry()
+        if common & attrgroup_t(ATTR_CMN_ERROR) != 0 { entry.error = Int32(bitPattern: take(UInt32.self)) }
+        if has(common, ATTR_CMN_NAME) {
+            let reference = field.loadUnaligned(as: attrreference_t.self)
+            entry.name = String(
+                validatingCString: (field + Int(reference.attr_dataoffset)).assumingMemoryBound(to: CChar.self))
+            field += MemoryLayout<attrreference_t>.size
+        }
+        if has(common, ATTR_CMN_DEVID) { entry.info.st_dev = take(dev_t.self) }
+        var type = mode_t(0)
+        if has(common, ATTR_CMN_OBJTYPE) {
+            switch take(fsobj_type_t.self) {
+            case fsobj_type_t(VREG.rawValue): type = S_IFREG
+            case fsobj_type_t(VDIR.rawValue): type = S_IFDIR
+            case fsobj_type_t(VLNK.rawValue): type = S_IFLNK
+            default: type = S_IFIFO
+            }
+        }
+        if has(common, ATTR_CMN_MODTIME) { entry.info.st_mtimespec = take(timespec.self) }
+        if has(common, ATTR_CMN_CHGTIME) { entry.info.st_ctimespec = take(timespec.self) }
+        if has(common, ATTR_CMN_OWNERID) { entry.info.st_uid = take(uid_t.self) }
+        if has(common, ATTR_CMN_ACCESSMASK) {
+            entry.info.st_mode = mode_t(truncatingIfNeeded: take(UInt32.self)) & 0o7777
+        }
+        entry.info.st_mode |= type
+        if has(common, ATTR_CMN_FLAGS) { entry.info.st_flags = take(UInt32.self) }
+        if has(common, ATTR_CMN_FILEID) { entry.info.st_ino = take(UInt64.self) }
+        if has(returned.dirattr, ATTR_DIR_MOUNTSTATUS) {
+            entry.isMountPoint = take(UInt32.self) & UInt32(DIR_MNTSTATUS_MNTPOINT) != 0
+        }
+        let file = returned.fileattr
+        if has(file, ATTR_FILE_LINKCOUNT) {
+            entry.info.st_nlink = nlink_t(truncatingIfNeeded: take(UInt32.self))
+        }
+        if has(file, ATTR_FILE_ALLOCSIZE) { entry.info.st_blocks = blkcnt_t(take(off_t.self) / 512) }
+        if has(file, ATTR_FILE_DATALENGTH) { entry.info.st_size = take(off_t.self) }
+    }
+}
+
+/// A bounded set of threads sharing a job stack. Jobs may add more jobs; `run` returns once none are left.
+final class WorkPool<Job>: @unchecked Sendable {
+    let workers: Int
+    private let condition = NSCondition()
+    private var jobs: [Job] = []
+    private var busy = 0
+    private var waiting = 0
+    private var stopped = false
+
+    init(workers: Int) { self.workers = max(1, workers) }
+
+    func add(_ job: Job) {
+        condition.lock()
+        jobs.append(job)
+        condition.signal()
+        condition.unlock()
+    }
+
+    /// True when a worker sits idle, so splitting off a subtree would add parallelism.
+    var wantsWork: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return waiting > jobs.count
+    }
+
+    var isStopped: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return stopped
+    }
+
+    /// Runs `process` on `workers` threads at the caller's quality of service. `tick` runs on the calling
+    /// thread about ten times a second; if it throws, the pool stops and the error is rethrown once every worker returns.
+    /// Dedicated threads, because the caller blocks: queued blocks could starve behind blocked pool threads.
+    func run(_ process: @escaping @Sendable (Job) -> Void, tick: () throws -> Void) throws {
+        let group = DispatchGroup()
+        let priority = Thread.current.qualityOfService
+        for _ in 0..<workers {
+            group.enter()
+            let thread = Thread {
+                self.work(process)
+                group.leave()
+            }
+            thread.qualityOfService = priority
+            thread.start()
+        }
+        do {
+            while group.wait(timeout: .now() + 0.1) == .timedOut { try tick() }
+        } catch {
+            stop()
+            group.wait()
+            throw error
+        }
+    }
+
+    /// Jobs a stopped pool never ran, so their owner can release them.
+    func drain() -> [Job] {
+        condition.lock()
+        defer { condition.unlock() }
+        defer { jobs.removeAll() }
+        return jobs
+    }
+
+    func stop() {
+        condition.lock()
+        stopped = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private func work(_ process: (Job) -> Void) {
+        // Listing must never download cloud-only files or folders.
+        setiopolicy_np(
+            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+        condition.lock()
+        while !stopped {
+            if let job = jobs.popLast() {
+                busy += 1
+                condition.unlock()
+                process(job)
+                condition.lock()
+                busy -= 1
+            } else if busy == 0 {
+                break
+            } else {
+                waiting += 1
+                condition.wait()
+                waiting -= 1
+            }
+        }
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+
+/// Each worker holds one descriptor per directory level, more than the default limit of 256 allows.
+let descriptorsReady: Void = {
+    var limit = rlimit()
+    guard getrlimit(RLIMIT_NOFILE, &limit) == 0 else { return }
+    let wanted = min(limit.rlim_max, rlim_t(OPEN_MAX), 4_096)
+    if limit.rlim_cur < wanted {
+        limit.rlim_cur = wanted
+        setrlimit(RLIMIT_NOFILE, &limit)
+    }
+}()

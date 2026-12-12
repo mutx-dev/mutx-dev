@@ -441,6 +441,42 @@ struct UsageReaderTests {
         #expect(snapshot.samples.map(\.tokens) == [TokenCounts(input: 5, cached: 15, output: 5)])
     }
 
+    @Test func logsWrittenBeforeTheWindowAreReadOnlyForAForkParent() async throws {
+        func read(age days: Double) async throws -> UsageSnapshot {
+            let home = try UsageHome()
+            defer { withExtendedLifetime(home) {} }
+            let parent = try home.write(
+                ".codex/sessions/2026/08/01/parent.jsonl",
+                [
+                    #"{"type":"session_meta","payload":{"id":"parent"}}"#,
+                    codex("2026-08-01T10:00:00Z", 1_000, 500, 100),
+                ])
+            try home.write(
+                ".codex/sessions/2026/12/12/child.jsonl",
+                [
+                    """
+                    {"type":"session_meta","payload":{"id":"child","forked_from_id":"parent",\
+                    "timestamp":"2026-12-12T12:00:00Z"}}
+                    """,
+                    codex("2026-12-12T12:20:00Z", 1_100, 540, 130),
+                ])
+            let corrupt = try home.write(".codex/sessions/2026/07/01/old.jsonl", ["{not json", "{\"usage\""])
+            let claude = try home.write(".claude/projects/p/old.jsonl", ["{\"usage\":"])
+            let manager = FileManager.default
+            for file in [parent, corrupt, claude] {
+                try manager.setAttributes(
+                    [.modificationDate: now.addingTimeInterval(-days * 86_400)], ofItemAtPath: file.path)
+            }
+            return try await home.reader.read(now: now, calendar: utc)
+        }
+        let stale = try await read(age: 120)
+        #expect(!stale.isPartial)
+        #expect(stale.samples.map(\.tokens) == [TokenCounts(input: 60, cached: 40, output: 30)])
+        let recent = try await read(age: 0)
+        #expect(recent.samples == stale.samples)
+        #expect(recent.isPartial)
+    }
+
     @Test func cancellationDoesNotReturnPartialTotals() async throws {
         let home = try UsageHome()
         defer { withExtendedLifetime(home) {} }
