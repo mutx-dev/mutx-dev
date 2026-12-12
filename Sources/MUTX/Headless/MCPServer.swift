@@ -45,7 +45,7 @@ enum MCPServer {
             [
                 "name": "tidy_apply",
                 "description":
-                    "Without plan_id, act now on automatic findings only (regenerable scratch and caches nothing uses), if the user turned automatic tidying on. With plan_id, apply a plan a person made with mutx --plan or the app; plans made by agents are refused. Every item is revalidated first and trashed items can be undone.",
+                    "Without plan_id, act now on automatic findings only (regenerable scratch and caches nothing uses), if the user turned automatic tidying on. With plan_id, apply a plan a person made in the app or at a terminal; plans made by agents or scripts are refused. Every item is revalidated first and trashed items can be undone.",
                 "annotations": [
                     "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false,
                     "openWorldHint": false,
@@ -98,13 +98,18 @@ enum MCPServer {
     }
 
     /// Newline-delimited messages, delivered as soon as each line arrives. `FileHandle.bytes` can hold
-    /// pipe input back until its buffer fills, which would stall a client waiting for one reply.
+    /// pipe input back until its buffer fills, which would stall a client waiting for one reply, and
+    /// `availableData` raises an Objective-C exception on a read error, so this reads the descriptor directly.
     static func lines(_ handle: FileHandle) -> AsyncStream<String> {
         AsyncStream { continuation in
             Thread {
                 var buffer = Data()
-                while case let chunk = handle.availableData, !chunk.isEmpty {
-                    buffer.append(chunk)
+                var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+                while true {
+                    let count = read(handle.fileDescriptor, &chunk, chunk.count)
+                    if count < 0 && errno == EINTR { continue }
+                    guard count > 0 else { break }
+                    buffer.append(contentsOf: chunk[..<count])
                     while let newline = buffer.firstIndex(of: 10) {
                         continuation.yield(String(decoding: buffer[..<newline], as: UTF8.self))
                         buffer.removeSubrange(...newline)
@@ -195,7 +200,7 @@ enum MCPServer {
                 return result(await tidier.tidy(trigger: .mcp, scope: nil))
             }
             guard let id = id as? String else { return text("plan_id must be text.", error: true) }
-            return result(await tidier.apply(id, agent: true))
+            return result(await tidier.apply(id, by: .agent))
         case "explain_path":
             guard let target = path("path") else { return text("path must be absolute.", error: true) }
             return result(await tidier.explain(target))

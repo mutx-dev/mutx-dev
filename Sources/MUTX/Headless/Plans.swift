@@ -2,12 +2,13 @@ import Foundation
 import MUTXCore
 
 /// A plan saved for a later `--apply`, with who made it. Agents must not approve their own review findings,
-/// so plans made over MCP are marked and refused by `tidy_apply`.
+/// so only plans made in the app or by a person at a terminal are accepted by `tidy_apply`.
 struct SavedPlan: Codable, Sendable {
     enum Creator: String, Codable, Sendable {
-        case app, cli, mcp
+        /// `script` is the command line without a person at a terminal, which includes an agent's shell.
+        case app, cli, script, mcp
 
-        var isPerson: Bool { self != .mcp }
+        var isPerson: Bool { self == .app || self == .cli }
         /// The trigger recorded when a person's plan is applied, so the engine treats it as attended.
         var trigger: TidyTrigger { self == .app ? .manual : .cli }
     }
@@ -24,10 +25,10 @@ enum PlanStore {
         support.appending(path: "plans", directoryHint: .isDirectory)
     }
 
-    static func save(_ plan: TidyPlan, creator: SavedPlan.Creator, in support: URL, now: Date) throws {
+    static func save(_ plan: TidyPlan, creator: SavedPlan.Creator, in support: URL) throws {
         let folder = directory(in: support)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        prune(folder, now: now)
+        prune(folder)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
@@ -56,8 +57,10 @@ enum PlanStore {
         id.utf8.count == 16 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    /// Removes this folder's own plan files once they can no longer be applied.
-    private static func prune(_ folder: URL, now: Date) {
+    /// Removes this folder's own plan files once they can no longer be applied. Modification times come
+    /// from the real clock, so they are compared with it rather than with the injected one.
+    private static func prune(_ folder: URL) {
+        let now = Date()
         let files =
             (try? FileManager.default.contentsOfDirectory(
                 at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey])) ?? []

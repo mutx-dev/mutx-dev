@@ -23,12 +23,21 @@ struct HeadlessTests {
         private let lock = NSLock()
         private var _contexts = 0
         private var _applied: [(TidyPlan, TidyTrigger)] = []
+        private var _surveyed: [[String]] = []
+        private var _prompts: [String] = []
+        private var _restored: [String] = []
         var contexts: Int { lock.withLock { _contexts } }
         var applied: [(TidyPlan, TidyTrigger)] { lock.withLock { _applied } }
+        var surveyed: [[String]] { lock.withLock { _surveyed } }
+        var prompts: [String] { lock.withLock { _prompts } }
+        var restored: [String] { lock.withLock { _restored } }
         func context() { lock.withLock { _contexts += 1 } }
         func apply(_ plan: TidyPlan, _ trigger: TidyTrigger) {
             lock.withLock { _applied.append((plan, trigger)) }
         }
+        func survey(_ rules: [String]) { lock.withLock { _surveyed.append(rules) } }
+        func prompt(_ text: String) { lock.withLock { _prompts.append(text) } }
+        func restore(_ path: String) { lock.withLock { _restored.append(path) } }
     }
 
     private final class Fixture {
@@ -39,6 +48,10 @@ struct HeadlessTests {
         var policyFile: URL { support.appending(path: "policy.json") }
         let calls = Calls()
         var now = Date(timeIntervalSince1970: 2_000_000_000)
+        /// Whether a person is at the terminal, and whether they approve what they are shown.
+        var attended = false
+        var approves = false
+        var runs: [TidyRun] = []
 
         init(automatic: Bool = true) throws {
             try FileManager.default.createDirectory(
@@ -55,6 +68,7 @@ struct HeadlessTests {
             [
                 Rule(id: "scratch", safety: .regenerable, root: scratch),
                 Rule(id: "checkouts", safety: .irreplaceable, group: .worktrees, root: scratch),
+                Rule(id: "elsewhere", safety: .regenerable, root: root.appending(path: "elsewhere")),
             ]
         }
 
@@ -76,6 +90,7 @@ struct HeadlessTests {
             let (support, policyFile, calls, now, rules, findings, home, scratch) = (
                 support, policyFile, calls, now, rules, findings, root, scratch
             )
+            let (attended, approves, runs) = (attended, approves, runs)
             return HeadlessEnvironment(
                 support: support, policyFile: policyFile, now: { now }, rules: { rules },
                 context: {
@@ -86,6 +101,7 @@ struct HeadlessTests {
                         policy: TidyPolicy.load(from: policyFile), projectFolders: [])
                 },
                 survey: { context, rules in
+                    calls.survey(rules.map(\.id))
                     let ids = Set(rules.map(\.id))
                     let kept = findings.filter { ids.contains($0.rule) }
                     return TidySurvey(
@@ -111,7 +127,13 @@ struct HeadlessTests {
                     let survey = TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
                     return (survey, TidyRun(id: "run-0", trigger: trigger, started: context.now))
                 },
-                runs: { [] }, restore: { _ in }, reclaimed: { _ in 0 }, free: { 1 << 30 }, schedule: { "off" })
+                runs: { runs }, restore: { calls.restore($0.original) }, reclaimed: { _ in 0 },
+                free: { 1 << 30 },
+                schedule: { "off" }, attended: { attended },
+                confirm: {
+                    calls.prompt($0)
+                    return approves
+                })
         }
 
         var tidier: Tidier { Tidier(environment: environment) }
@@ -170,7 +192,7 @@ struct HeadlessTests {
     @Test func plansRoundTripExpireAndRejectTampering() throws {
         let fixture = try Fixture()
         let plan = TidyPlan(findings: fixture.findings, created: fixture.now)
-        try PlanStore.save(plan, creator: .mcp, in: fixture.support, now: fixture.now)
+        try PlanStore.save(plan, creator: .mcp, in: fixture.support)
         let saved = try PlanStore.load(
             plan.id, from: fixture.support, now: fixture.now.addingTimeInterval(3599))
         #expect(saved.creator == .mcp && !saved.creator.isPerson)
@@ -198,14 +220,16 @@ struct HeadlessTests {
         }
     }
 
-    @Test func planGroupsByRuleAndApplyHonoursCreator() async throws {
+    @Test func planGroupsByRuleAndHasOneShape() async throws {
         let fixture = try Fixture()
         let scoped = await fixture.tidier.plan(
             rules: ["scratch"], scope: fixture.scratch.appending(path: "project").path, creator: .cli)
         #expect(scoped.code == HeadlessReport.done)
         let json = try object(scoped)
-        #expect(
-            Set(json.keys) == ["plan", "created", "expires", "creator", "bytes", "census", "rules", "problems"])
+        let keys: Set<String> = [
+            "plan", "created", "expires", "creator", "bytes", "census", "rules", "problems",
+        ]
+        #expect(Set(json.keys) == keys)
         let groups = try #require(json["rules"] as? [[String: Any]])
         #expect(groups.map { $0["id"] as? String } == ["scratch"])
         #expect(Set(groups[0].keys) == ["id", "title", "safety", "mode", "bytes", "findings"])
@@ -217,22 +241,62 @@ struct HeadlessTests {
             ])
         // A filtered survey says nothing about the whole disk, so it must not overwrite status.
         #expect(TidyStatusFile.load(from: fixture.support) == nil)
+        // Rules whose territory can't reach the scope aren't surveyed at all.
+        #expect(fixture.calls.surveyed.last == ["scratch"])
 
-        let cliPlan = try #require(json["plan"] as? String)
-        let applied = await fixture.tidier.apply(cliPlan, agent: true)
-        #expect(applied.code == HeadlessReport.done)
-        #expect(fixture.calls.applied.last?.1 == .cli)
-        #expect(fixture.calls.applied.last?.0.findings.count == 1)
+        let empty = await fixture.tidier.plan(
+            rules: [], scope: fixture.root.appending(path: "elsewhere").path, creator: .cli)
+        #expect(empty.code == HeadlessReport.nothing)
+        let emptyJSON = try object(empty)
+        #expect(Set(emptyJSON.keys) == keys)
+        #expect(emptyJSON["plan"] is NSNull)
+        #expect((emptyJSON["rules"] as? [Any])?.isEmpty == true)
+        #expect(fixture.calls.surveyed.last == ["elsewhere"])
 
-        let agentPlan = await fixture.tidier.plan(rules: [], scope: nil, creator: .mcp)
-        let agentID = try #require(try object(agentPlan)["plan"] as? String)
+        let whole = await fixture.tidier.plan(rules: [], scope: nil, creator: .script)
+        #expect(try object(whole)["creator"] as? String == "script")
         #expect(TidyStatusFile.load(from: fixture.support)?.findings == 3)
-        let refused = await fixture.tidier.apply(agentID, agent: true)
-        #expect(refused.code == HeadlessReport.refused)
+    }
+
+    @Test func onlyPeopleApproveReviewFindings() async throws {
+        let fixture = try Fixture()
+        func plan(_ rules: [String], _ creator: SavedPlan.Creator) async throws -> String {
+            try #require(
+                try object(await fixture.tidier.plan(rules: rules, scope: nil, creator: creator))["plan"]
+                    as? String)
+        }
+
+        // An agent may apply a person's plan, but never one an agent or a script made.
+        let personal = try await plan(["scratch"], .cli)
+        #expect(await fixture.tidier.apply(personal, by: .agent).code == HeadlessReport.done)
+        #expect(fixture.calls.applied.last?.1 == .cli)
+        for creator in [SavedPlan.Creator.mcp, .script] {
+            let id = try await plan([], creator)
+            let refused = await fixture.tidier.apply(id, by: .agent)
+            #expect(refused.code == HeadlessReport.refused)
+            #expect(!refused.text.contains("mutx") && !refused.text.contains("--apply"))
+        }
         #expect(fixture.calls.applied.count == 1)
-        // A person running the CLI may apply what an agent proposed.
-        #expect(await fixture.tidier.apply(agentID, agent: false).code == HeadlessReport.done)
+
+        // Review findings from the command line need a person at the terminal who confirms them.
+        let mixed = try await plan([], .mcp)
+        #expect(await fixture.tidier.apply(mixed, by: .commandLine).code == HeadlessReport.refused)
+        #expect(fixture.calls.prompts.isEmpty)
+        fixture.attended = true
+        #expect(await fixture.tidier.apply(mixed, by: .commandLine).code == HeadlessReport.refused)
+        let prompt = try #require(fixture.calls.prompts.last)
+        #expect(prompt.contains("checkouts") && !prompt.contains(".build"))
+        #expect(fixture.calls.applied.count == 1)
+        fixture.approves = true
+        #expect(await fixture.tidier.apply(mixed, by: .commandLine).code == HeadlessReport.done)
         #expect(fixture.calls.applied.last?.0.findings.count == 3)
+
+        // Automatic findings need no one, as with --tidy.
+        fixture.attended = false
+        let automatic = try await plan(["scratch"], .script)
+        let prompts = fixture.calls.prompts.count
+        #expect(await fixture.tidier.apply(automatic, by: .commandLine).code == HeadlessReport.done)
+        #expect(fixture.calls.prompts.count == prompts)
     }
 
     // MARK: Tidying
@@ -256,6 +320,79 @@ struct HeadlessTests {
         #expect(Set(json.keys) == ["run", "trigger", "started", "finished", "bytes", "entries", "skipped"])
     }
 
+    @Test func runsNeverOverlap() async throws {
+        let fixture = try Fixture()
+        let lock = try #require(try FileLock.attempt(FileLock.runs(in: fixture.support)))
+        defer { FileLock.release(lock) }
+        let scope = fixture.scratch.appending(path: "project").path
+        #expect(await fixture.tidier.tidy(trigger: .hook, scope: scope).code == HeadlessReport.nothing)
+        #expect(await fixture.tidier.tidy(trigger: .scheduled, scope: nil).code == HeadlessReport.nothing)
+        #expect(await fixture.tidier.tidy(trigger: .mcp, scope: nil).code == HeadlessReport.refused)
+        #expect(fixture.calls.contexts == 0)
+    }
+
+    @Test func undoRestoresOneUnambiguousRun() async throws {
+        let fixture = try Fixture()
+        func run(_ id: String, _ paths: [String]) -> TidyRun {
+            var run = TidyRun(id: id, trigger: .cli, started: fixture.now)
+            run.entries = paths.map {
+                TidyEntry(
+                    id: $0, run: id, rule: "scratch", original: $0, trashed: "/Trash" + $0, bytes: 1,
+                    date: fixture.now, state: $0.hasSuffix("gone") ? .purged : .trashed, restore: nil)
+            }
+            return run
+        }
+        fixture.runs = [run("a", ["/x/one", "/x/gone"]), run("b", ["/y"]), run("b", ["/z"])]
+        let undone = await fixture.tidier.undo("a")
+        #expect(undone.code == HeadlessReport.done)
+        #expect(fixture.calls.restored == ["/x/one"])
+        #expect(await fixture.tidier.undo("b").code == HeadlessReport.refused)
+        #expect(await fixture.tidier.undo("c").code == HeadlessReport.error)
+        #expect(fixture.calls.restored == ["/x/one"])
+    }
+
+    @Test func explainChecksTheGivenPathAndWorktreesListTheirGroup() async throws {
+        let fixture = try Fixture()
+        let link = fixture.root.appending(path: "link")
+        try FileManager.default.createSymbolicLink(
+            at: link, withDestinationURL: fixture.scratch.appending(path: "project"))
+        let explained = try object(await fixture.tidier.explain(link.path))
+        #expect(
+            Set(explained.keys) == ["path", "physical", "protected", "blocker", "holder", "rules", "findings"])
+        #expect(explained["path"] as? String == link.path)
+        #expect(explained["physical"] as? String == fixture.scratch.appending(path: "project").path)
+        #expect((explained["blocker"] as? String)?.contains("symbolic link") == true)
+        #expect(explained["rules"] as? [String] == ["scratch", "checkouts"])
+        #expect((explained["findings"] as? [Any])?.count == 2)
+
+        let direct = try object(await fixture.tidier.explain(fixture.scratch.appending(path: "projector").path))
+        #expect(direct["blocker"] is NSNull)
+
+        let worktrees = try #require(
+            JSONSerialization.jsonObject(with: Data(await fixture.tidier.worktrees().json.utf8))
+                as? [[String: Any]])
+        #expect(worktrees.map { $0["id"] as? String } == ["checkouts"])
+    }
+
+    @Test func protectKeepsAHandEditedPolicyAndRefusesAnUnreadableOne() throws {
+        let fixture = try Fixture()
+        let edited = Data(#"{"automatic":true,"protected":["/kept"],"note":"by hand"}"#.utf8)
+        try edited.write(to: fixture.policyFile)
+        let report = fixture.tidier.protect("/added")
+        // Saved, but the strict loader can't read a file missing keys, so the person is told.
+        #expect(report.code == HeadlessReport.refused)
+        #expect(try object(report)["policyReadable"] as? Bool == false)
+        let saved = try #require(
+            JSONSerialization.jsonObject(with: Data(contentsOf: fixture.policyFile)) as? [String: Any])
+        #expect(saved["protected"] as? [String] == ["/kept", "/added"])
+        #expect(saved["note"] as? String == "by hand" && saved["automatic"] as? Bool == true)
+
+        let broken = Data("{ not json".utf8)
+        try broken.write(to: fixture.policyFile)
+        #expect(fixture.tidier.protect("/other").code == HeadlessReport.error)
+        #expect(try Data(contentsOf: fixture.policyFile) == broken)
+    }
+
     @Test func statusRulesAndProtectReportStableKeys() async throws {
         let fixture = try Fixture()
         let status = try object(await fixture.tidier.status(fresh: true))
@@ -267,7 +404,7 @@ struct HeadlessTests {
 
         let rules = try #require(
             JSONSerialization.jsonObject(with: Data(fixture.tidier.rules().json.utf8)) as? [[String: Any]])
-        #expect(rules.map { $0["mode"] as? String } == ["automatic", "review"])
+        #expect(rules.map { $0["mode"] as? String } == ["automatic", "review", "automatic"])
         #expect(Set(rules[0].keys) == ["id", "title", "summary", "group", "safety", "mode", "hours"])
 
         let target = fixture.scratch.appending(path: "project").path
@@ -335,7 +472,7 @@ struct HeadlessTests {
         #expect(planText.contains("\"creator\" : \"mcp\""))
 
         let (refusal, refused) = try await call(4, "tidy_apply", ["plan_id": plan])
-        #expect(refused && refusal.contains("made by an agent"))
+        #expect(refused && refusal.contains("wasn’t made by a person"))
         #expect(fixture.calls.applied.isEmpty)
 
         let (_, extraError) = try await call(5, "explain_path", ["path": "/tmp", "force": true])
@@ -350,6 +487,21 @@ struct HeadlessTests {
 
         try input.fileHandleForWriting.close()
         await server.value
+        try output.fileHandleForWriting.close()
+    }
+
+    @Test func mcpTidyWithoutAPlanStopsWhenAutomaticIsOff() async throws {
+        let fixture = try Fixture(automatic: false)
+        let result = await MCPServer.call("tidy_apply", [:], fixture.tidier)
+        #expect(result["isError"] as? Bool == false)
+        let text = try #require((result["content"] as? [[String: Any]])?.first?["text"] as? String)
+        #expect(text.contains("\"automatic\" : false"))
+        #expect(fixture.calls.contexts == 0 && fixture.calls.applied.isEmpty)
+    }
+
+    @Test func appLaunchesFallThroughToTheApp() async throws {
+        #expect(await Headless.run([]) == nil)
+        #expect(await Headless.run(["-NSDocumentRevisionsDebugMode", "YES"]) == nil)
     }
 
     // MARK: Schedule and hooks
@@ -375,8 +527,16 @@ struct HeadlessTests {
         #expect(hook["type"] as? String == "command")
         #expect(
             hook["command"] as? String
-                == "/usr/bin/nohup '/Apps/It'\\''s MUTX.app/Contents/MacOS/MUTX' --tidy --trigger hook "
-                + "--scope \"$CLAUDE_PROJECT_DIR\" >/dev/null 2>&1 &")
-        #expect(Headless.hookSnippet(.codex, executable: "/m").json.contains("--scope \\\"$PWD\\\""))
+                == "'/Apps/It'\\''s MUTX.app/Contents/MacOS/MUTX' --tidy --trigger hook "
+                + "--scope \"$CLAUDE_PROJECT_DIR\" >/dev/null 2>&1")
+
+        let codex = try #require(
+            JSONSerialization.jsonObject(with: Data(Headless.hookSnippet(.codex, executable: "/m").json.utf8))
+                as? [String: Any])
+        let codexGroups = try #require((codex["hooks"] as? [String: Any])?["SessionEnd"] as? [[String: Any]])
+        let codexHook = try #require((codexGroups.first?["hooks"] as? [[String: Any]])?.first)
+        #expect(codexHook["type"] as? String == "command")
+        #expect(
+            codexHook["command"] as? String == "'/m' --tidy --trigger hook --scope \"$PWD\" >/dev/null 2>&1")
     }
 }

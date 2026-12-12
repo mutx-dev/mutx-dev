@@ -17,6 +17,10 @@ struct HeadlessEnvironment: Sendable {
     var reclaimed: @Sendable (Date) async -> Int64
     var free: @Sendable () -> Int64?
     var schedule: @Sendable () -> String
+    /// True when a person is at a terminal, so the command line may ask them to approve review findings.
+    var attended: @Sendable () -> Bool
+    /// Shows what needs approval and returns whether the person approved it.
+    var confirm: @Sendable (String) -> Bool
 
     static var live: Self {
         Self(
@@ -45,7 +49,8 @@ struct HeadlessEnvironment: Sendable {
                 return (try? home.resourceValues(forKeys: [.volumeAvailableCapacityKey]))?
                     .volumeAvailableCapacity.map(Int64.init)
             },
-            schedule: { TidySchedule.describe(TidySchedule.status) })
+            schedule: { TidySchedule.describe(TidySchedule.status) },
+            attended: { Attendance.attended() }, confirm: { Attendance.confirm($0) })
     }
 }
 
@@ -152,9 +157,13 @@ struct Tidier: Sendable {
             text: text.isEmpty ? "No rules." : text.joined(separator: "\n"))
     }
 
+    /// The gates run on the path as given, as the engine would see it; rules and findings use the physical
+    /// path they are recorded under, reported separately when a symbolic link leads there.
     func explain(_ argument: String) async -> HeadlessReport {
-        guard let path = Self.physical(argument) else { return .failure("Give an absolute or relative path.") }
-        let url = URL(filePath: path)
+        guard let given = Self.absolute(argument), let path = Self.physical(argument) else {
+            return .failure("Give an absolute or relative path.")
+        }
+        let url = URL(filePath: given)
         let context = await environment.context()
         let rules = environment.rules().filter { rule in
             rule.territory(in: context).contains { Self.within(path, StorageLocation.physical($0).path) }
@@ -166,14 +175,16 @@ struct Tidier: Sendable {
         let holder = context.liveness.holder(of: url)
         let blocker = context.blocker(for: url)
         let object: [String: Any] = [
-            "path": path,
-            "protected": context.policy.protects(url),
+            "path": given,
+            "physical": path,
+            "protected": context.policy.protects(url) || context.policy.protects(URL(filePath: path)),
             "blocker": blocker ?? NSNull(),
             "holder": holder.map { ["pid": $0.pid, "name": $0.name, "path": $0.path] as Any } ?? NSNull(),
             "rules": rules.map(\.id),
             "findings": findings.map(Self.describe),
         ]
-        var lines = [path]
+        var lines = [given]
+        if path != given { lines.append("Resolves to \(path)") }
         lines.append(rules.isEmpty ? "No rule covers it." : "Rules: " + rules.map(\.id).joined(separator: ", "))
         lines.append(blocker.map { "Untouchable: \($0)" } ?? "Nothing protects or holds it.")
         lines += findings.map { "\($0.rule)\t\(Self.size($0.bytes))\t\($0.path ?? "")\t\($0.detail)" }
@@ -201,55 +212,92 @@ struct Tidier: Sendable {
             bound = path
         }
         let context = await environment.context()
-        let rules = active(context.policy).filter { ids.isEmpty || ids.contains($0.id) }
+        let rules = overlapping(
+            active(context.policy).filter { ids.isEmpty || ids.contains($0.id) }, bound, context)
         let survey = await environment.survey(context, rules)
         if ids.isEmpty && bound == nil { _ = record(survey, policy: context.policy, acted: []) }
         let findings = survey.findings.filter { Self.inside($0, bound) }
-        guard !findings.isEmpty else {
-            var report = listing(survey, policy: context.policy, empty: "Nothing to tidy.", only: findings)
-            report.code = HeadlessReport.nothing
-            return report
-        }
         let plan = TidyPlan(findings: findings, created: environment.now())
-        do {
-            try PlanStore.save(plan, creator: creator, in: environment.support, now: environment.now())
-        } catch {
-            return .failure("Couldn’t save the plan. \(error.localizedDescription)")
-        }
-        var report = listing(survey, policy: context.policy, empty: "", only: plan.findings)
+        var report = listing(survey, policy: context.policy, empty: "Nothing to tidy.", only: plan.findings)
+        // One shape whether or not there is a plan, so scripts can always read `.plan`.
         report.object = [
-            "plan": plan.id, "created": Self.stamp(plan.created),
-            "expires": Self.stamp(plan.created.addingTimeInterval(PlanStore.lifetime)),
+            "plan": findings.isEmpty ? NSNull() : plan.id,
+            "created": findings.isEmpty ? NSNull() : Self.stamp(plan.created),
+            "expires": findings.isEmpty
+                ? NSNull() : Self.stamp(plan.created.addingTimeInterval(PlanStore.lifetime)),
             "creator": creator.rawValue, "bytes": plan.findings.reduce(Int64(0)) { $0 &+ $1.bytes },
             "census": survey.liveness.complete, "rules": report.object,
             "problems": survey.outcomes.compactMap { outcome in
                 outcome.problem.map { ["rule": outcome.rule, "problem": $0] }
             },
         ]
+        guard !findings.isEmpty else { return report }
+        do {
+            try PlanStore.save(plan, creator: creator, in: environment.support)
+        } catch {
+            return .failure("Couldn’t save the plan. \(error.localizedDescription)")
+        }
         report.text =
             "Plan \(plan.id) · \(plan.findings.count) items · \(Self.size(plan.findings.reduce(0) { $0 &+ $1.bytes }))"
             + "\n" + report.text + "\nApply within an hour with: mutx --apply \(plan.id)"
         return report
     }
 
-    /// Applies a saved plan. `agent` is set for MCP: an agent may only apply a plan a person created.
-    func apply(_ id: String, agent: Bool) async -> HeadlessReport {
+    /// Who is applying a saved plan, which decides whether its review findings may be applied.
+    enum Applier {
+        /// An MCP client: only plans a person made, in the app or at a terminal.
+        case agent
+        /// The command line: review findings only with a person at the terminal who confirms them.
+        case commandLine
+    }
+
+    /// Applies a saved plan. Findings whose rule isn't automatic need a person's approval: an agent may apply
+    /// them only from a plan a person made, and the command line only after a person at the terminal confirms.
+    func apply(_ id: String, by applier: Applier) async -> HeadlessReport {
         let saved: SavedPlan
         do {
             saved = try PlanStore.load(id, from: environment.support, now: environment.now())
         } catch {
             return .failure(error.localizedDescription, code: HeadlessReport.refused)
         }
-        if agent && !saved.creator.isPerson {
-            return .failure(
-                "Plan \(id) was made by an agent. A person must review it and run mutx --apply \(id).",
-                code: HeadlessReport.refused)
-        }
         guard !saved.plan.findings.isEmpty else {
             return .failure("Plan \(id) is empty.", code: HeadlessReport.nothing)
         }
+        let policy = TidyPolicy.load(from: environment.policyFile)
+        let rules = environment.rules()
+        let review = saved.plan.findings.filter { finding in
+            rules.first { $0.id == finding.rule }.map { policy.mode(for: $0) != .automatic } ?? true
+        }
+        switch applier {
+        case .agent:
+            // Deliberately names no command: an agent with a shell must not be shown a way to approve.
+            if !saved.creator.isPerson {
+                return .failure(
+                    "Plan \(id) wasn’t made by a person, so an agent can’t apply it. Its findings need a person’s review.",
+                    code: HeadlessReport.refused)
+            }
+        case .commandLine:
+            if !review.isEmpty {
+                guard environment.attended() else {
+                    return .failure(
+                        "Plan \(id) has \(review.count) findings that need a person’s review, and no person is at "
+                            + "this terminal to confirm them. Nothing was applied.",
+                        code: HeadlessReport.refused)
+                }
+                let listing = review.map {
+                    "  \($0.rule)\t\(Self.size($0.bytes))\t\($0.path ?? $0.action.arguments.joined(separator: " "))"
+                }
+                guard
+                    environment.confirm(
+                        "Plan \(id) includes \(review.count) findings that need your review:\n"
+                            + listing.joined(separator: "\n"))
+                else { return .failure("Nothing was applied.", code: HeadlessReport.refused) }
+            }
+        }
+        guard let lock = runLock() else { return busy(.cli) }
+        defer { FileLock.release(lock) }
         let context = await environment.context()
-        let run = await environment.apply(saved.plan, agent ? saved.creator.trigger : .cli, context)
+        let run = await environment.apply(saved.plan, applier == .agent ? saved.creator.trigger : .cli, context)
         return outcome(run)
     }
 
@@ -267,11 +315,14 @@ struct Tidier: Sendable {
             guard let path = Self.physical(scope) else { return .failure("The scope must be a path.") }
             bound = path
         }
+        guard let lock = runLock() else { return busy(trigger) }
+        defer { FileLock.release(lock) }
         let context = await environment.context()
         let survey: TidySurvey
         let run: TidyRun
         if let bound {
-            survey = await environment.survey(context, active(context.policy))
+            // A session-end hook pays only for the rules that can find something under its scope.
+            survey = await environment.survey(context, overlapping(active(context.policy), bound, context))
             let automatic = survey.findings.filter { finding in
                 Self.inside(finding, bound)
                     && environment.rules().first { $0.id == finding.rule }.map {
@@ -292,9 +343,15 @@ struct Tidier: Sendable {
     }
 
     func undo(_ id: String) async -> HeadlessReport {
-        guard let run = await environment.runs().first(where: { $0.id == id }) else {
-            return .failure("There’s no run \(id).")
+        let matches = await environment.runs().filter { $0.id == id }
+        guard let run = matches.first else { return .failure("There’s no run \(id).") }
+        guard matches.count == 1 else {
+            return .failure(
+                "\(matches.count) runs share the id \(id), so MUTX can’t tell which to undo. Nothing was restored.",
+                code: HeadlessReport.refused)
         }
+        guard let lock = runLock() else { return busy(.cli) }
+        defer { FileLock.release(lock) }
         let entries = run.entries.filter { $0.state == .trashed }
         guard !entries.isEmpty else {
             return .failure("Run \(id) has nothing left in Trash to put back.", code: HeadlessReport.nothing)
@@ -323,24 +380,26 @@ struct Tidier: Sendable {
         guard let physical = Self.physical(argument), let given = Self.absolute(argument) else {
             return .failure("Give an absolute or relative path.")
         }
-        var policy = TidyPolicy.load(from: environment.policyFile)
-        let added = [given, physical].reduce(into: [String]()) { list, path in
-            if !policy.protected.contains(path) && !list.contains(path) { list.append(path) }
-        }
-        guard !added.isEmpty else {
-            return HeadlessReport(
-                code: HeadlessReport.nothing, object: ["protected": [String](), "path": physical],
-                text: "\(physical) is already protected.")
-        }
-        policy.protected += added
+        let added: [String]
+        let readable: Bool
         do {
-            try policy.save(to: environment.policyFile)
+            (added, readable) = try PolicyFile.protect([given, physical], in: environment.policyFile)
         } catch {
             return .failure("Couldn’t save the policy. \(error.localizedDescription)")
         }
-        return HeadlessReport(
-            code: HeadlessReport.done, object: ["protected": added, "path": physical],
-            text: "MUTX will never touch \(physical) or anything inside it.")
+        var report = HeadlessReport(
+            code: added.isEmpty ? HeadlessReport.nothing : HeadlessReport.done,
+            object: ["protected": added, "path": physical, "policyReadable": readable],
+            text: added.isEmpty
+                ? "\(physical) is already protected."
+                : "MUTX will never touch \(physical) or anything inside it.")
+        if !readable {
+            report.code = HeadlessReport.refused
+            report.text +=
+                "\nBut MUTX can’t read \(environment.policyFile.path) as a whole, so until it’s fixed every run uses "
+                + "the default policy and ignores protections."
+        }
+        return report
     }
 
     // MARK: Helpers
@@ -349,6 +408,33 @@ struct Tidier: Sendable {
 
     private func active(_ policy: TidyPolicy) -> [any TidyRule] {
         environment.rules().filter { policy.mode(for: $0) != .off }
+    }
+
+    /// Rules whose territory contains the scope or lies inside it. Without a scope, every rule.
+    private func overlapping(_ rules: [any TidyRule], _ bound: String?, _ context: TidyContext)
+        -> [any TidyRule]
+    {
+        guard let bound else { return rules }
+        return rules.filter { rule in
+            rule.territory(in: context).contains { territory in
+                let path = StorageLocation.physical(territory).path
+                return Self.within(bound, path) || Self.within(path, bound)
+            }
+        }
+    }
+
+    /// Nil when another process is tidying, applying or undoing.
+    private func runLock() -> Int32? {
+        try? FileLock.attempt(FileLock.runs(in: environment.support))
+    }
+
+    /// Unattended runs simply yield to the run in progress; people and agents are told to retry.
+    private func busy(_ trigger: TidyTrigger) -> HeadlessReport {
+        let unattended = trigger == .scheduled || trigger == .hook
+        return HeadlessReport(
+            code: unattended ? HeadlessReport.nothing : HeadlessReport.refused,
+            object: ["run": NSNull(), "busy": true],
+            text: "Another MUTX run is tidying. Try again when it finishes.")
     }
 
     /// Saves what an unfiltered survey left pending. Status is best effort; a failed write never fails a run.

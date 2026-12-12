@@ -58,7 +58,11 @@ enum Headless {
             guard let parsed = try parse(arguments) else { return nil }
             command = parsed
         } catch {
-            FileHandle.standardError.write(Data("\(error.localizedDescription)\nSee mutx --help.\n".utf8))
+            if arguments.contains("--json") {
+                print(HeadlessReport.failure(error.localizedDescription).json)
+            } else {
+                FileHandle.standardError.write(Data("\(error.localizedDescription)\nSee mutx --help.\n".utf8))
+            }
             return HeadlessReport.error
         }
         let tidier = Tidier(environment: environment)
@@ -85,11 +89,21 @@ enum Headless {
         case .status(let asJSON, let fresh):
             (report, json) = (await tidier.status(fresh: fresh), asJSON)
         case .plan(let asJSON, let rules, let scope):
-            (report, json) = (await tidier.plan(rules: rules, scope: scope, creator: .cli), asJSON)
+            let creator: SavedPlan.Creator = environment.attended() ? .cli : .script
+            (report, json) = (await tidier.plan(rules: rules, scope: scope, creator: creator), asJSON)
         case .apply(let id, let asJSON):
-            (report, json) = (await tidier.apply(id, agent: false), asJSON)
+            (report, json) = (await tidier.apply(id, by: .commandLine), asJSON)
         case .tidy(let trigger, let scope, let asJSON):
-            (report, json) = (await tidier.tidy(trigger: trigger, scope: scope), asJSON)
+            if trigger == .hook && ProcessInfo.processInfo.environment[detachedVariable] == nil {
+                (report, json) = (detach(scope: scope), asJSON)
+            } else {
+                if trigger == .hook || trigger == .scheduled {
+                    // The LaunchAgent sets these too; hooks start from a harness at normal priority.
+                    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_THROTTLE)
+                    setpriority(PRIO_PROCESS, 0, 10)
+                }
+                (report, json) = (await tidier.tidy(trigger: trigger, scope: scope), asJSON)
+            }
         case .undo(let id, let asJSON):
             (report, json) = (await tidier.undo(id), asJSON)
         case .protect(let path, let asJSON):
@@ -204,12 +218,54 @@ enum Headless {
         }
     }
 
-    /// Session-end hooks have a budget of seconds, so the tidy runs detached and the hook returns at once.
+    static let detachedVariable = "MUTX_DETACHED_HOOK"
+
+    /// Session-end hooks have a budget of seconds and run in the harness's process group, which may be
+    /// signalled as the harness exits. The tidy goes on in a session of its own and the hook returns at once.
+    /// It starts from `/`, so its own working directory never holds the scope it tidies.
+    private static func detach(scope: String?) -> HeadlessReport {
+        var arguments = ["--tidy", "--trigger", "hook"]
+        if let scope {
+            guard let path = Tidier.physical(scope) else { return .failure("The scope must be a path.") }
+            arguments += ["--scope", path]
+        }
+        guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath().path else {
+            return .failure("MUTX can’t find its own executable.")
+        }
+        var attributes: posix_spawnattr_t?
+        var actions: posix_spawn_file_actions_t?
+        posix_spawnattr_init(&attributes)
+        posix_spawn_file_actions_init(&actions)
+        defer {
+            posix_spawnattr_destroy(&attributes)
+            posix_spawn_file_actions_destroy(&actions)
+        }
+        posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+        for descriptor in Int32(0)...2 {
+            posix_spawn_file_actions_addopen(
+                &actions, descriptor, "/dev/null", descriptor == 0 ? O_RDONLY : O_WRONLY, 0)
+        }
+        posix_spawn_file_actions_addchdir_np(&actions, "/")
+        var environment = ProcessInfo.processInfo.environment
+        environment[detachedVariable] = "1"
+        let argv = ([executable] + arguments).map { strdup($0) } + [nil]
+        let envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer { (argv + envp).forEach { free($0) } }
+        var pid: pid_t = 0
+        let failure = posix_spawn(&pid, executable, &actions, &attributes, argv, envp)
+        guard failure == 0 else {
+            return .failure("Couldn’t start the tidy. \(String(cString: strerror(failure)))")
+        }
+        return HeadlessReport(
+            code: HeadlessReport.done, object: ["detached": Int(pid)],
+            text: "Tidying in the background (\(pid)).")
+    }
+
+    /// The hook command returns at once: `--tidy --trigger hook` detaches itself.
     static func hookSnippet(_ harness: HookHarness, executable: String) -> (json: String, note: String) {
         let quoted = "'" + executable.replacingOccurrences(of: "'", with: "'\\''") + "'"
         let directory = harness == .claude ? "\"$CLAUDE_PROJECT_DIR\"" : "\"$PWD\""
-        let command =
-            "/usr/bin/nohup \(quoted) --tidy --trigger hook --scope \(directory) >/dev/null 2>&1 &"
+        let command = "\(quoted) --tidy --trigger hook --scope \(directory) >/dev/null 2>&1"
         let object = ["hooks": ["SessionEnd": [["hooks": [["type": "command", "command": command]]]]]]
         let data =
             (try? JSONSerialization.data(
@@ -229,11 +285,12 @@ enum Headless {
           mutx --status [--fresh] [--json]   free space, last run and what is pending; --fresh surveys now
           mutx --plan [--rule id]… [--scope path] [--json]
                                              survey and save a plan of findings grouped by rule
-          mutx --apply <plan-id> [--json]    apply a saved plan made within the last hour, review items included
+          mutx --apply <plan-id> [--json]    apply a saved plan made within the last hour; review items need
+                                             a person at the terminal to confirm them
           mutx --tidy [--trigger scheduled|hook|cli] [--scope path] [--json]
                                              act on automatic findings now, if automatic tidying is on
           mutx --undo <run-id> [--json]      put a run's trashed items back
-          mutx --protect <path>              never touch this path or anything inside it
+          mutx --protect <path> [--json]     never touch this path or anything inside it
           mutx --explain <path> [--json]     which rules cover it, what protects or holds it, and its finding
           mutx --rules [--json]              every rule with its safety class, mode and idle hours
           mutx --worktrees [--json]          worktree findings
