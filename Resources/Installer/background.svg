@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="616" viewBox="0 0 560 308">
+  <defs>
+    <linearGradient id="paper" x2="0" y2="1">
+      <stop stop-color="#fefdf9"/>
+      <stop offset="1" stop-color="#f3f0e7"/>
+    </linearGradient>
+    <pattern id="grid" patternUnits="userSpaceOnUse" width="16" height="16">
+      <circle cx="8" cy="8" r=".7" fill="#655f4e" opacity=".23"/>
+    </pattern>
+    <linearGradient id="fade" x2="0" y2="1">
+      <stop stop-color="white" stop-opacity="0"/>
+      <stop offset=".46" stop-color="white"/>
+      <stop offset=".7" stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="field"><rect width="560" height="240" fill="url(#fade)"/></mask>
+  </defs>
+  <rect width="560" height="308" fill="url(#paper)"/>
+  <rect width="560" height="240" fill="url(#grid)" mask="url(#field)"/>
+  <text x="280" y="61" fill="#191a17" text-anchor="middle" font-family="Helvetica Neue"
+        font-weight="600" font-size="21" letter-spacing="-.5">Drag MUTX to Applications</text>
+  <g fill="none" stroke="#ff4d00" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M225 142H239C259 142 259 161 279 161H337 M225 180H239C259 180 259 161 279 161"/>
+    <path d="M323 147L337 161 323 175"/>
+  </g>
+  <g fill="#ff4d00">
+    <circle cx="225" cy="142" r="5"/>
+    <circle cx="225" cy="180" r="5"/>
+  </g>
+</svg>

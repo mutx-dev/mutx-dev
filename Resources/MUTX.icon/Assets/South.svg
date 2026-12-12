@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs><linearGradient id="ember" gradientUnits="userSpaceOnUse" x1="512.000" y1="888.800" x2="247.605" y2="673.527"><stop offset="0" stop-color="#FF5400"/><stop offset="0.17" stop-color="#FF4B00"/><stop offset="0.5" stop-color="#F83700"/><stop offset="0.82" stop-color="#F43100"/><stop offset="0.93" stop-color="#D92800"/><stop offset="0.975" stop-color="#AC1900"/><stop offset="1" stop-color="#8C1000"/></linearGradient></defs>
+  <path d="M869.6 426.8 Q869.6 449.6 855.2 467.276 L552.152 839.48 Q512 888.8 471.848 839.48 L292.16 618.8 Q292.164 618.8 292.16 618.8 L379.124 512 Q379.121 512 379.124 512 L502.904 664.028 Q512 675.2 521.096 664.028 L856.724 251.816 Q869.6 236 869.6 256.4 Z" fill="url(#ember)"/>
+</svg>

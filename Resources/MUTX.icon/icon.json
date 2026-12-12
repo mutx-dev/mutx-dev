@@ -1,0 +1,64 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "extended-srgb:0.21176,0.21961,0.21569,1.00000",
+      "extended-srgb:0.04314,0.04706,0.04314,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "name": "Rails",
+      "layers": [
+        {
+          "image-name": "North.svg",
+          "name": "North rail"
+        },
+        {
+          "image-name": "South.svg",
+          "name": "South rail"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.55
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    },
+    {
+      "name": "Signal",
+      "layers": [
+        {
+          "image-name": "Contact.svg",
+          "name": "Porcelain contact"
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.44
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  },
+  "fill-specializations": [
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "extended-srgb:0.14902,0.15294,0.15294,1.00000",
+          "extended-srgb:0.03529,0.03922,0.03529,1.00000"
+        ]
+      }
+    }
+  ]
+}

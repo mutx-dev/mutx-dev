@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs><linearGradient id="lit" x1="0.23" y1="0.05" x2="0.79" y2="0.89"><stop offset="0" stop-color="#FFFFFE"/><stop offset="0.42" stop-color="#FFFDF7"/><stop offset="0.88" stop-color="#E9E4D9"/><stop offset="1" stop-color="#DAD5C7"/></linearGradient></defs>
+  <path d="M498.356 436.448 Q512 419.697 525.644 436.448 L571.556 492.848 Q585.2 509.6 571.556 526.352 L525.644 582.752 Q512 599.503 498.356 582.752 L452.444 526.352 Q438.8 509.6 452.444 492.848 Z" fill="url(#lit)"/>
+</svg>

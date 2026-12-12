@@ -1,0 +1,66 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "redirects": [
+    {
+      "source": "/:path*",
+      "has": [
+        {
+          "type": "host",
+          "value": "www.mutx.dev"
+        }
+      ],
+      "destination": "https://mutx.dev/:path*",
+      "permanent": true
+    },
+    {
+      "source": "/download",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.0/MUTX-2.0.0-macOS-universal.dmg",
+      "permanent": false
+    },
+    {
+      "source": "/download/macos",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.0/MUTX-2.0.0-macOS-universal.dmg",
+      "permanent": false
+    },
+    {
+      "source": "/download/macos/arm64",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.0/MUTX-2.0.0-macOS-universal.dmg",
+      "permanent": false
+    },
+    {
+      "source": "/download/macos/intel",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.0/MUTX-2.0.0-macOS-universal.dmg",
+      "permanent": false
+    },
+    {
+      "source": "/download/macos/zip",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.0.0/MUTX-2.0.0-macOS-universal.zip",
+      "permanent": false
+    },
+    {
+      "source": "/download/macos/release-notes",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/tag/v2.0.0",
+      "permanent": false
+    }
+  ],
+  "headers": [
+    {
+      "source": "/(.*)",
+      "headers": [
+        {
+          "key": "X-Content-Type-Options",
+          "value": "nosniff"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "no-referrer"
+        },
+        {
+          "key": "Content-Security-Policy",
+          "value": "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'none'"
+        }
+      ]
+    }
+  ]
+}
