@@ -28,6 +28,8 @@ struct HeadlessEnvironment: Sendable {
     var coverage: @Sendable (TidyContext, [any TidyRule]) async throws -> CoverageReport = {
         try await CoverageReport.measure($0, rules: $1)
     }
+    /// The last full survey, saved by the engine, for `--plan --cached`.
+    var saved: @Sendable () -> TidySurvey? = { TidySurvey.saved() }
     /// Local usage totals, or nil while usage reading is off.
     var usage: @Sendable () async throws -> HeadlessUsage? = { try await HeadlessEnvironment.readUsage() }
 
@@ -255,7 +257,11 @@ struct Tidier: Sendable {
 
     // MARK: Planning and acting
 
-    func plan(rules ids: [String], scope: String?, creator: SavedPlan.Creator) async -> HeadlessReport {
+    /// With `cached`, plans from the last full survey without surveying. The plan counts as made when that survey
+    /// ran, so an old one has already expired, and applying re-checks every item as always.
+    func plan(rules ids: [String], scope: String?, creator: SavedPlan.Creator, cached: Bool = false) async
+        -> HeadlessReport
+    {
         let all = environment.rules()
         if let unknown = ids.first(where: { id in !all.contains { $0.id == id } }) {
             return .failure("There’s no rule \(unknown). See mutx --rules.")
@@ -265,14 +271,31 @@ struct Tidier: Sendable {
             guard let path = Self.physical(scope) else { return .failure("The scope must be a path.") }
             bound = path
         }
-        let context = await environment.context()
-        let rules = overlapping(
-            active(context.policy).filter { ids.isEmpty || ids.contains($0.id) }, bound, context)
-        let survey = await environment.survey(context, rules)
-        if ids.isEmpty && bound == nil { _ = record(survey, policy: context.policy, acted: []) }
+        let survey: TidySurvey
+        let policy: TidyPolicy
+        let created: Date
+        if cached {
+            guard let saved = environment.saved() else {
+                return .failure("MUTX hasn’t saved a survey yet. Run mutx --plan without --cached.")
+            }
+            policy = TidyPolicy.load(from: environment.policyFile)
+            let wanted = Set(active(policy).filter { ids.isEmpty || ids.contains($0.id) }.map(\.id))
+            survey = TidySurvey(
+                date: saved.date, outcomes: saved.outcomes.filter { wanted.contains($0.rule) },
+                liveness: saved.liveness)
+            created = saved.date
+        } else {
+            let context = await environment.context()
+            let rules = overlapping(
+                active(context.policy).filter { ids.isEmpty || ids.contains($0.id) }, bound, context)
+            survey = await environment.survey(context, rules)
+            policy = context.policy
+            if ids.isEmpty && bound == nil { _ = record(survey, policy: policy, acted: []) }
+            created = environment.now()
+        }
         let findings = survey.findings.filter { Self.inside($0, bound) }
-        let plan = TidyPlan(findings: findings, created: environment.now())
-        var report = listing(survey, policy: context.policy, empty: "Nothing to tidy.", only: plan.findings)
+        let plan = TidyPlan(findings: findings, created: created)
+        var report = listing(survey, policy: policy, empty: "Nothing to tidy.", only: plan.findings)
         // One shape whether or not there is a plan, so scripts can always read `.plan`.
         report.object = [
             "plan": findings.isEmpty ? NSNull() : plan.id,
@@ -281,10 +304,12 @@ struct Tidier: Sendable {
                 ? NSNull() : Self.stamp(plan.created.addingTimeInterval(PlanStore.lifetime)),
             "creator": creator.rawValue, "bytes": plan.findings.reduce(Int64(0)) { $0 &+ $1.bytes },
             "census": survey.liveness.complete, "rules": report.object,
+            "surveyed": Self.stamp(survey.date), "cached": cached,
             "problems": survey.outcomes.compactMap { outcome in
                 outcome.problem.map { ["rule": outcome.rule, "problem": $0] }
             },
         ]
+        if cached { report.text = "From the survey of \(Self.stamp(survey.date))\n" + report.text }
         guard !findings.isEmpty else { return report }
         do {
             try PlanStore.save(plan, creator: creator, in: environment.support)
@@ -293,7 +318,10 @@ struct Tidier: Sendable {
         }
         report.text =
             "Plan \(plan.id) · \(plan.findings.count) items · \(Self.size(plan.findings.reduce(0) { $0 &+ $1.bytes }))"
-            + "\n" + report.text + "\nApply within an hour with: mutx --apply \(plan.id)"
+            + "\n" + report.text
+            + (environment.now().timeIntervalSince(created) < PlanStore.lifetime
+                ? "\nApply within an hour with: mutx --apply \(plan.id)"
+                : "\nThat survey is over an hour old, so this plan can’t be applied. Run mutx --plan for a new one.")
         return report
     }
 

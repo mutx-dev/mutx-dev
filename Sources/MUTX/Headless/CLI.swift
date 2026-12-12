@@ -6,7 +6,7 @@ enum HeadlessCommand: Equatable {
     case help
     case version
     case status(json: Bool, fresh: Bool)
-    case plan(json: Bool, rules: [String], scope: String?)
+    case plan(json: Bool, rules: [String], scope: String?, cached: Bool = false)
     case apply(String, json: Bool)
     case tidy(TidyTrigger, scope: String?, json: Bool)
     case undo(String, json: Bool)
@@ -90,9 +90,11 @@ enum Headless {
             return HeadlessReport.done
         case .status(let asJSON, let fresh):
             (report, json) = (await tidier.status(fresh: fresh), asJSON)
-        case .plan(let asJSON, let rules, let scope):
+        case .plan(let asJSON, let rules, let scope, let cached):
             let creator: SavedPlan.Creator = environment.attended() ? .cli : .script
-            (report, json) = (await tidier.plan(rules: rules, scope: scope, creator: creator), asJSON)
+            (report, json) = (
+                await tidier.plan(rules: rules, scope: scope, creator: creator, cached: cached), asJSON
+            )
         case .apply(let id, let asJSON):
             (report, json) = (await tidier.apply(id, by: .commandLine), asJSON)
         case .tidy(let trigger, let scope, let asJSON):
@@ -138,6 +140,7 @@ enum Headless {
         var rest = Array(arguments.dropFirst())
         var json = false
         var fresh = false
+        var cached = false
         var rules: [String] = []
         var scope: String?
         var trigger: TidyTrigger?
@@ -157,7 +160,7 @@ enum Headless {
             allowed = ["--json", "--fresh"]
             command = .status(json: false, fresh: false)
         case "--plan":
-            allowed = ["--json", "--rule", "--scope"]
+            allowed = ["--json", "--rule", "--scope", "--cached"]
             command = .plan(json: false, rules: [], scope: nil)
         case "--apply":
             allowed = ["--json"]
@@ -202,6 +205,7 @@ enum Headless {
             switch flag {
             case "--json": json = true
             case "--fresh": fresh = true
+            case "--cached": cached = true
             case "--rule": rules.append(try value(flag))
             case "--scope":
                 guard scope == nil else { throw Failure("Give one --scope.") }
@@ -225,7 +229,7 @@ enum Headless {
         }
         switch command {
         case .status: return .status(json: json, fresh: fresh)
-        case .plan: return .plan(json: json, rules: rules, scope: scope)
+        case .plan: return .plan(json: json, rules: rules, scope: scope, cached: cached)
         case .apply(let id, _): return .apply(id, json: json)
         case .tidy: return .tidy(trigger ?? .cli, scope: scope, json: json)
         case .undo(let id, _): return .undo(id, json: json)
@@ -304,8 +308,9 @@ enum Headless {
         """
         MUTX \(version) — deterministic cleanup for Macs that run coding agents
           mutx --status [--fresh] [--json]   free space, last run and what is pending; --fresh surveys now
-          mutx --plan [--rule id]… [--scope path] [--json]
-                                             survey and save a plan of findings grouped by rule
+          mutx --plan [--rule id]… [--scope path] [--cached] [--json]
+                                             survey and save a plan of findings grouped by rule;
+                                             --cached plans from the last full survey at once
           mutx --apply <plan-id> [--json]    apply a saved plan made within the last hour; review items need
                                              a person at the terminal to confirm them
           mutx --tidy [--trigger scheduled|hook|cli] [--scope path] [--json]

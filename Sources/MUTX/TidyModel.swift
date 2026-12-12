@@ -142,6 +142,8 @@ struct TidyActions: Sendable {
     var redo: @Sendable ([TidyEntry], TidyContext) async -> TidyRun
     var reconcile: @Sendable () async -> Void
     var journal: TidyJournal
+    /// The last survey the engine saved, shown at launch while a new one runs.
+    var saved: @Sendable () -> TidySurvey? = { nil }
 
     static let live = TidyActions(
         context: { await TidyEngine.context(bollard: $0, projectFolders: $1) },
@@ -150,7 +152,7 @@ struct TidyActions: Sendable {
         restore: { await TidyEngine.restore($0) },
         redo: { await TidyEngine.redo($0, context: $1) },
         reconcile: { await TidyEngine.reconcile() },
-        journal: .shared)
+        journal: .shared, saved: { TidySurvey.saved() })
 }
 
 /// What a finished run did, for the cleanup report: moved, kept with reasons, and failed.
@@ -266,6 +268,8 @@ final class TidyModel {
 
     func start() {
         guard timer == nil else { return }
+        // The last survey's figures right away, marked by its date; a fresh survey replaces them shortly.
+        if survey == nil { survey = actions.saved() }
         installNotificationActions()
         timer = Task(priority: .background) { [weak self] in
             await self?.actions.reconcile()

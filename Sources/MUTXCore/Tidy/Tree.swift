@@ -20,11 +20,104 @@ package struct TreeStats: Sendable, Hashable {
     /// Walk `url` with fts (physical, one device). Stops at `limit` entries, `deadline` or cancellation of the current
     /// task, marking the result incomplete. Cloud-only folders are skipped and nothing is downloaded.
     package static func measure(_ url: URL, limit: Int = 5_000_000, deadline: Date? = nil) -> TreeStats {
+        TreeWalk.of(url, limit: limit, deadline: deadline).stats
+    }
+}
+
+/// One walk of a tree, everything rules read from it, and what a later survey needs to trust it again. During a
+/// survey a complete walk is kept in `SurveyCache.current`; it is reused while FSEvents reports nothing changed
+/// below the root, the root's own identity is the same and every hard-linked file inside is unchanged.
+struct TreeWalk: Codable, Sendable {
+    var bytes: Int64 = 0
+    var files = 0
+    var entries = 0
+    /// Newest of each entry's mtime and ctime, as seconds and nanoseconds.
+    var newestSeconds: Int?
+    var newestNanoseconds = 0
+    var complete = true
+    var kept = false
+    /// A `.git` entry sits somewhere below the root.
+    var checkout = false
+    /// A cloud-only folder was skipped rather than listed.
+    var dataless = false
+    var root: PathIdentity?
+    /// Hard-linked files, which can change through a link outside the tree without an event inside it: inode,
+    /// mtime and ctime in nanoseconds and blocks, packed. Checked by inode through `/.vol` before reuse.
+    var links = Links()
+
+    struct Links: Codable, Sendable, Equatable {
+        var count = 0
+        var packed = Data()
+
+        mutating func add(_ info: stat) {
+            count += 1
+            let identity = PathIdentity(info)
+            for value in [
+                Int64(bitPattern: info.st_ino), identity.modified, identity.changed, Int64(info.st_blocks),
+            ] {
+                withUnsafeBytes(of: value.littleEndian) { packed.append(contentsOf: $0) }
+            }
+        }
+
+        /// Every linked file still has the inode, times and blocks it had. One lstat per file, by inode.
+        func unchanged(on device: Int32) -> Bool {
+            packed.withUnsafeBytes { raw in
+                var info = stat()
+                var offset = 0
+                while offset + 32 <= raw.count {
+                    func field(_ index: Int) -> Int64 {
+                        Int64(
+                            littleEndian: raw.loadUnaligned(fromByteOffset: offset + index * 8, as: Int64.self))
+                    }
+                    let inode = UInt64(bitPattern: field(0))
+                    guard lstat("/.vol/\(device)/\(inode)", &info) == 0, info.st_ino == inode else {
+                        return false
+                    }
+                    let identity = PathIdentity(info)
+                    guard identity.modified == field(1), identity.changed == field(2),
+                        Int64(info.st_blocks) == field(3)
+                    else { return false }
+                    offset += 32
+                }
+                return true
+            }
+        }
+    }
+
+    var stats: TreeStats {
         var stats = TreeStats()
+        stats.bytes = bytes
+        stats.files = files
+        stats.newest = newestSeconds.map {
+            Date(timeIntervalSince1970: TimeInterval($0) + TimeInterval(newestNanoseconds) / 1e9)
+        }
+        stats.complete = complete
+        stats.kept = kept
+        return stats
+    }
+
+    /// The walk for `url`, from the survey's cache when nothing changed since it was kept.
+    static func of(_ url: URL, limit: Int = 5_000_000, deadline: Date? = nil) -> TreeWalk {
+        guard let cache = SurveyCache.current, let place = cache.place(url.path) else {
+            return walk(url, limit: limit, deadline: deadline)
+        }
+        if let kept = cache.walk(place.key), kept.root == place.identity, kept.entries <= limit,
+            kept.links.unchanged(on: place.identity.device)
+        {
+            return kept
+        }
+        var fresh = walk(url, limit: limit, deadline: deadline)
+        fresh.root = place.identity
+        if fresh.complete && fresh.links.count <= SurveyCache.linkLimit { cache.remember(fresh, at: place.key) }
+        return fresh
+    }
+
+    static func walk(_ url: URL, limit: Int, deadline: Date?) -> TreeWalk {
+        var walk = TreeWalk()
         let path = url.path
         guard path.hasPrefix("/"), !path.utf8.contains(0) else {
-            stats.complete = false
-            return stats
+            walk.complete = false
+            return walk
         }
         var seen = Set<UInt64>()
         let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
@@ -39,54 +132,58 @@ package struct TreeStats: Sendable, Hashable {
         let paths = [strdup(path), nil]
         defer { free(paths[0]) }
         guard let stream = fts_open(paths.map { UnsafeMutablePointer($0) }, options, nil) else {
-            stats.complete = false
-            return stats
+            walk.complete = false
+            return walk
         }
         defer { fts_close(stream) }
-        var count = 0
+        var newest: (Int, Int)?
         while let entry = fts_read(stream) {
-            count += 1
-            if count > limit
-                || (count & 1023 == 0 && (Task.isCancelled || deadline.map { Date() > $0 } == true))
+            walk.entries += 1
+            if walk.entries > limit
+                || (walk.entries & 1023 == 0 && (Task.isCancelled || deadline.map { Date() > $0 } == true))
             {
-                stats.complete = false
+                walk.complete = false
                 break
             }
             let info = Int32(entry.pointee.fts_info)
             switch info {
             case FTS_DNR, FTS_ERR, FTS_NS:
-                stats.complete = false
+                walk.complete = false
                 continue
             case FTS_DP:
                 continue
             default: break
             }
-            if entry.pointee.fts_level > 0, let path = entry.pointee.fts_path,
-                TidyPolicy.keeps(Self.name(path, Int(entry.pointee.fts_pathlen)))
-            {
-                stats.kept = true
+            if entry.pointee.fts_level > 0, let path = entry.pointee.fts_path {
+                let name = Self.name(path, Int(entry.pointee.fts_pathlen))
+                if TidyPolicy.keeps(name) { walk.kept = true }
+                if name == ".git" { walk.checkout = true }
             }
             guard let st = entry.pointee.fts_statp?.pointee else { continue }
-            if info == FTS_D && st.st_flags & UInt32(SF_DATALESS) != 0 { fts_set(stream, entry, FTS_SKIP) }
-            let changed = max(Self.date(st.st_mtimespec), Self.date(st.st_ctimespec))
-            if stats.newest.map({ changed > $0 }) ?? true { stats.newest = changed }
+            if info == FTS_D && st.st_flags & UInt32(SF_DATALESS) != 0 {
+                fts_set(stream, entry, FTS_SKIP)
+                walk.dataless = true
+            }
+            let modified = (Int(st.st_mtimespec.tv_sec), st.st_mtimespec.tv_nsec)
+            let status = (Int(st.st_ctimespec.tv_sec), st.st_ctimespec.tv_nsec)
+            let changed = status > modified ? status : modified
+            if newest.map({ changed > $0 }) ?? true { newest = changed }
             if st.st_nlink > 1 && (st.st_mode & S_IFMT) != S_IFDIR {
                 guard seen.insert(UInt64(st.st_ino)).inserted else { continue }
+                if walk.links.count <= SurveyCache.linkLimit { walk.links.add(st) }
             }
-            stats.bytes &+= Int64(st.st_blocks) * 512
-            if (st.st_mode & S_IFMT) == S_IFREG { stats.files += 1 }
+            walk.bytes &+= Int64(st.st_blocks) * 512
+            if (st.st_mode & S_IFMT) == S_IFREG { walk.files += 1 }
         }
-        return stats
+        walk.newestSeconds = newest?.0
+        walk.newestNanoseconds = newest?.1 ?? 0
+        return walk
     }
 
     private static func name(_ path: UnsafeMutablePointer<CChar>, _ length: Int) -> String {
         let bytes = UnsafeRawBufferPointer(start: path, count: length)
         let start = bytes.lastIndex(of: UInt8(ascii: "/")).map { $0 + 1 } ?? 0
         return String(decoding: bytes[start...], as: UTF8.self)
-    }
-
-    private static func date(_ time: timespec) -> Date {
-        Date(timeIntervalSince1970: TimeInterval(time.tv_sec) + TimeInterval(time.tv_nsec) / 1e9)
     }
 }
 

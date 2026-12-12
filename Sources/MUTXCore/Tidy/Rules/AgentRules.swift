@@ -120,7 +120,8 @@ struct AgentRule: TidyRule {
         }
         let fingerprint = try Fingerprint.of(url)
         let itemDeadline = min(deadline, Date().addingTimeInterval(30))
-        let activity = Self.activity(url, deadline: itemDeadline)
+        let walk = TreeWalk.of(url, deadline: itemDeadline)
+        let activity = Self.activity(walk)
         guard activity.complete else { throw Failure("MUTX couldn’t read all of it.") }
         if refusesCheckouts && activity.checkout { throw Failure("A Git checkout sits inside it.") }
         let hours = context.hours(for: self)
@@ -128,7 +129,7 @@ struct AgentRule: TidyRule {
         else {
             throw Failure("It was used in the last \(Self.age(Double(hours) * 3600)).")
         }
-        let stats = TreeStats.measure(url, deadline: itemDeadline)
+        let stats = walk.stats
         guard stats.complete else { throw Failure("MUTX couldn’t read all of it.") }
         try Fingerprint.verify(url, fingerprint)
         return TidyFinding(
@@ -174,37 +175,12 @@ extension AgentRule {
 
     /// Newest change of anything in the tree, counting ctime because copies and unpacked archives (`cp -p`,
     /// `rsync -a`, `tar x`, `ditto`) keep old mtimes, and renames such as archiving don't touch mtime at all.
-    /// Also notes any `.git` entry. Walks physically on one device; a cut-off walk is incomplete.
-    static func activity(_ url: URL, deadline: Date) -> (newest: Date?, checkout: Bool, complete: Bool) {
-        var newest: Date?
-        var checkout = false
-        let path = url.path
-        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return (nil, false, false) }
-        let paths = [strdup(path), nil]
-        defer { free(paths[0]) }
-        guard
-            let stream = fts_open(
-                paths.map { UnsafeMutablePointer($0) }, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR, nil)
-        else { return (nil, false, false) }
-        defer { fts_close(stream) }
-        var count = 0
-        while let entry = fts_read(stream) {
-            count += 1
-            if count & 1023 == 0 && Date() > deadline { return (newest, checkout, false) }
-            switch Int32(entry.pointee.fts_info) {
-            case FTS_DNR, FTS_ERR, FTS_NS: return (newest, checkout, false)
-            case FTS_DP: continue
-            default: break
-            }
-            if entry.pointee.fts_level > 0, String(cString: entry.pointee.fts_path).hasSuffix("/.git") {
-                checkout = true
-            }
-            guard let item = entry.pointee.fts_statp?.pointee else { return (newest, checkout, false) }
-            let changed = Date(
-                timeIntervalSince1970: TimeInterval(max(item.st_mtimespec.tv_sec, item.st_ctimespec.tv_sec)))
-            if newest.map({ changed > $0 }) ?? true { newest = changed }
-        }
-        return (newest, checkout, true)
+    /// Also notes any `.git` entry. A cut-off walk, or one that skipped a cloud-only folder, is incomplete.
+    static func activity(_ walk: TreeWalk) -> (newest: Date?, checkout: Bool, complete: Bool) {
+        (
+            walk.newestSeconds.map { Date(timeIntervalSince1970: TimeInterval($0)) }, walk.checkout,
+            walk.complete && !walk.dataless
+        )
     }
 
     static func matches(_ name: String, _ pattern: String) -> Bool { fnmatch(pattern, name, 0) == 0 }

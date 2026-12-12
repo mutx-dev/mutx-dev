@@ -136,7 +136,14 @@ struct TidyExecutor: Sendable {
 
     /// Must hold the lock. Re-checks every item immediately before acting, against a census at most
     /// `censusSeconds` old. Writes an intent line right before each action and stops if the journal can't be written.
+    /// Never with a survey's cache: everything acting reads is measured now.
     private func act(_ plan: TidyPlan, _ started: TidyRun, attended: Bool, _ context: TidyContext) async
+        -> TidyRun
+    {
+        await SurveyCache.$current.withValue(nil) { await acting(plan, started, attended: attended, context) }
+    }
+
+    private func acting(_ plan: TidyPlan, _ started: TidyRun, attended: Bool, _ context: TidyContext) async
         -> TidyRun
     {
         var run = started

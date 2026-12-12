@@ -70,13 +70,17 @@ Landed worktrees qualify after 24 idle hours and the rest after a week, or after
 
 **Journal:** `~/Library/Application Support/dev.mutx.desktop/journal.jsonl`, append-only. Undo works across restarts. The journal never stores file contents, commands from repositories or transcripts.
 
+**Survey cache:** a survey keeps what it measured in `survey-cache.plist` beside the journal: tree sizes and dates, folder listings and per-worktree Git results, each with the folders it depends on. The next survey replays FSEvents from the saved event id and measures again only what changed below those folders. Lost or wrapped event history, another volume's history, an event id from the future or a cache over a day old starts over. It holds paths, sizes, dates, file identities and Git-derived names and counts, never file contents. Only finding reads it. Acting checks every item from scratch.
+
+**Snapshot:** a survey of every shipped rule is saved to `survey.json`. The app shows it at launch, marked "Updating…" until the new survey finishes, and `mutx --plan --cached` plans from it at once. A plan is as old as its survey, so one from a survey over an hour old can't be applied.
+
 ## Surfaces
 
 - **App:** a Tidy section that shows how much space was reclaimed and what is next, plus the rule list with per-rule modes, the worktree census, coverage, and activity with Undo.
 - **Menu bar:** free space, reclaimed today, the next run and the last run's result.
 - **Schedule:** a LaunchAgent (`SMAppService.agent`) runs `MUTX --tidy --trigger scheduled` hourly, even when the app is closed. It has no UI and makes no network calls.
 - **CLI** (bundle executable, symlinked as `mutx` by the user):
-  - `--status`, `--plan`, `--apply <plan-id>`, `--tidy`, `--undo <run-id>`, `--protect <path>`, `--explain <path>`, `--coverage`
+  - `--status`, `--plan [--cached]`, `--apply <plan-id>`, `--tidy`, `--undo <run-id>`, `--protect <path>`, `--explain <path>`, `--coverage`
   - `--json` everywhere
   - Exit codes: 0 done, 2 refused or partial, 3 nothing to do, 1 error
 - **MCP** (`MUTX --mcp`, stdio):
