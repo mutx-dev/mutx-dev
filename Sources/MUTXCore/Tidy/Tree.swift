@@ -6,14 +6,19 @@ package struct TreeStats: Sendable, Hashable {
     /// Allocated bytes (st_blocks × 512), each hard-linked inode counted once.
     package var bytes: Int64 = 0
     package var files = 0
-    /// Newest modification time of any entry, the root included.
+    /// Newest modification or status change of any entry, the root included. Copies and extractions can backdate
+    /// mtime, but ctime always records when the entry last changed on this disk.
     package var newest: Date?
-    /// False when the walk hit an unreadable entry, the entry limit or the deadline.
+    /// False when the walk hit an unreadable entry, the entry limit, the deadline or task cancellation.
     package var complete = true
+    /// True when something below the root carries a keep marker or protected name (`TidyPolicy.keeps(_:)`), so the
+    /// tree as a whole must not be removed.
+    package var kept = false
 
     package init() {}
 
-    /// Walk `url` with fts (physical, one device). Stops at `limit` entries or `deadline`, marking the result incomplete.
+    /// Walk `url` with fts (physical, one device). Stops at `limit` entries, `deadline` or cancellation of the current
+    /// task, marking the result incomplete.
     package static func measure(_ url: URL, limit: Int = 5_000_000, deadline: Date? = nil) -> TreeStats {
         var stats = TreeStats()
         let path = url.path
@@ -33,7 +38,9 @@ package struct TreeStats: Sendable, Hashable {
         var count = 0
         while let entry = fts_read(stream) {
             count += 1
-            if count > limit || (count & 1023 == 0 && deadline.map { Date() > $0 } == true) {
+            if count > limit
+                || (count & 1023 == 0 && (Task.isCancelled || deadline.map { Date() > $0 } == true))
+            {
                 stats.complete = false
                 break
             }
@@ -46,9 +53,14 @@ package struct TreeStats: Sendable, Hashable {
                 continue
             default: break
             }
+            if entry.pointee.fts_level > 0, let path = entry.pointee.fts_path,
+                TidyPolicy.keeps(Self.name(path, Int(entry.pointee.fts_pathlen)))
+            {
+                stats.kept = true
+            }
             guard let st = entry.pointee.fts_statp?.pointee else { continue }
-            let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
-            if stats.newest.map({ modified > $0 }) ?? true { stats.newest = modified }
+            let changed = max(Self.date(st.st_mtimespec), Self.date(st.st_ctimespec))
+            if stats.newest.map({ changed > $0 }) ?? true { stats.newest = changed }
             if st.st_nlink > 1 && (st.st_mode & S_IFMT) != S_IFDIR {
                 guard seen.insert(UInt64(st.st_ino)).inserted else { continue }
             }
@@ -56,6 +68,16 @@ package struct TreeStats: Sendable, Hashable {
             if (st.st_mode & S_IFMT) == S_IFREG { stats.files += 1 }
         }
         return stats
+    }
+
+    private static func name(_ path: UnsafeMutablePointer<CChar>, _ length: Int) -> String {
+        let bytes = UnsafeRawBufferPointer(start: path, count: length)
+        let start = bytes.lastIndex(of: UInt8(ascii: "/")).map { $0 + 1 } ?? 0
+        return String(decoding: bytes[start...], as: UTF8.self)
+    }
+
+    private static func date(_ time: timespec) -> Date {
+        Date(timeIntervalSince1970: TimeInterval(time.tv_sec) + TimeInterval(time.tv_nsec) / 1e9)
     }
 }
 
@@ -86,7 +108,9 @@ extension TidyContext {
             !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
         else { return "The path isn’t absolute." }
         let fd = open(path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK)
-        guard fd >= 0 else { return errno == ELOOP ? "The path contains a symbolic link." : "It can’t be opened." }
+        guard fd >= 0 else {
+            return errno == ELOOP ? "The path contains a symbolic link." : "It can’t be opened."
+        }
         var st = stat()
         let owned = fstat(fd, &st) == 0 && st.st_uid == geteuid()
         close(fd)

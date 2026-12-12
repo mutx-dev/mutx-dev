@@ -1,15 +1,136 @@
 import Foundation
 
-/// Runs rules and applies plans. Owner: engine. Skeleton until the executor lands.
+/// Runs rules and applies plans. Surveys only read; acting goes through `TidyExecutor`.
 package enum TidyEngine {
     /// Every rule MUTX ships, in display order.
     package static var rules: [any TidyRule] { agentRules + worktreeRules + toolchainRules }
 
     package static func rule(_ id: String) -> (any TidyRule)? { rules.first { $0.id == id } }
 
-    /// Run every rule whose mode is not `.off`, concurrently, each bounded and cancellable.
+    /// How long one rule may search before it is stopped and reported.
+    static let ruleSeconds: Double = 120
+    /// Rules searching at the same time.
+    static let concurrentRules = 4
+
+    /// Run every rule whose mode is not `.off`, concurrently, each bounded and cancellable. A rule that throws or runs
+    /// out of time contributes a problem and no findings. Overlapping findings are kept once, outermost first.
+    /// Changes nothing on disk except `status.json`, which a survey of every shipped rule updates.
     package static func survey(_ context: TidyContext, rules: [any TidyRule] = rules) async -> TidySurvey {
-        TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
+        let result = await survey(context, rules: rules, seconds: ruleSeconds)
+        if rules.map(\.id) == Self.rules.map(\.id) {
+            await TidyExecutor(rules: rules).publish(survey: result, context: context)
+        }
+        return result
+    }
+
+    static func survey(_ context: TidyContext, rules: [any TidyRule], seconds: Double) async -> TidySurvey {
+        let active = rules.filter { context.policy.mode(for: $0) != .off }
+        var outcomes = [TidySurvey.Outcome?](repeating: nil, count: active.count)
+        await withTaskGroup(of: (Int, TidySurvey.Outcome).self) { group in
+            var next = 0
+            while next < active.count || !group.isEmpty {
+                while next < active.count && next - outcomes.lazy.compactMap({ $0 }).count < concurrentRules {
+                    let index = next
+                    group.addTask { (index, await outcome(active[index], context, seconds: seconds)) }
+                    next += 1
+                }
+                guard let (index, outcome) = await group.next() else { break }
+                outcomes[index] = outcome
+            }
+        }
+        return TidySurvey(
+            date: context.now, outcomes: distinct(outcomes.compactMap { $0 }),
+            liveness: context.liveness.summary)
+    }
+
+    /// Returns at the deadline even if the rule ignores cancellation; the abandoned rule is cancelled and its result
+    /// discarded, so it can hold a thread but never a survey slot.
+    private static func outcome(_ rule: any TidyRule, _ context: TidyContext, seconds: Double) async
+        -> TidySurvey.Outcome
+    {
+        let start = ContinuousClock.now
+        let work = Task { try await rule.findings(in: context) }
+        let race = Race<Result<[TidyFinding], any Error>>()
+        let timer = Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            race.finish(nil)
+        }
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                race.start(continuation)
+                Task { race.finish(await work.result) }
+            }
+        } onCancel: {
+            race.finish(nil)
+        }
+        timer.cancel()
+        work.cancel()
+        let elapsed = start.duration(to: .now)
+        let time = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        guard let result else {
+            let problem = Task.isCancelled ? "Stopped." : "Stopped after \(Int(seconds)) seconds."
+            return .init(rule: rule.id, findings: [], problem: problem, seconds: time)
+        }
+        switch result {
+        case .success(let findings):
+            return .init(
+                rule: rule.id, findings: findings.filter { $0.rule == rule.id }, problem: nil, seconds: time)
+        case .failure(let error):
+            return .init(rule: rule.id, findings: [], problem: error.localizedDescription, seconds: time)
+        }
+    }
+
+    /// Keep each target once: a finding at or inside another finding's path is dropped, so nothing is acted on
+    /// twice. The outer finding wins; at equal paths the earlier rule wins. Path-less findings are kept once by id.
+    /// Reports never act, so they neither shadow nor get shadowed.
+    static func distinct(_ outcomes: [TidySurvey.Outcome]) -> [TidySurvey.Outcome] {
+        let kept = keep(outcomes.map(\.findings))
+        return outcomes.enumerated().map { index, outcome in
+            .init(
+                rule: outcome.rule,
+                findings: outcome.findings.indices.filter { kept.contains([index, $0]) }.map {
+                    outcome.findings[$0]
+                },
+                problem: outcome.problem, seconds: outcome.seconds)
+        }
+    }
+
+    static func distinct(_ findings: [TidyFinding]) -> [TidyFinding] {
+        let kept = keep(findings.map { [$0] })
+        return findings.indices.filter { kept.contains([$0, 0]) }.map { findings[$0] }
+    }
+
+    private static func keep(_ groups: [[TidyFinding]]) -> Set<[Int]> {
+        let items = groups.enumerated().flatMap { group, findings in
+            findings.enumerated().map { (position: [group, $0], finding: $1, key: $1.path.map(key)) }
+        }
+        let ordered = items.sorted {
+            ($0.key?.count ?? 0, $0.position[0], $0.position[1]) < (
+                $1.key?.count ?? 0, $1.position[0], $1.position[1]
+            )
+        }
+        var paths = Set<[Substring]>()
+        var ids = Set<String>()
+        var kept = Set<[Int]>()
+        for item in ordered {
+            if item.finding.action.kind == .report {
+                kept.insert(item.position)
+            } else if let key = item.key {
+                guard !(0...key.count).contains(where: { paths.contains(Array(key.prefix($0))) }) else {
+                    continue
+                }
+                paths.insert(key)
+            } else {
+                guard ids.insert(item.finding.id).inserted else { continue }
+            }
+            kept.insert(item.position)
+        }
+        return kept
+    }
+
+    private static func key(_ path: String) -> [Substring] {
+        StorageLocation.physical(URL(filePath: path)).path.precomposedStringWithCanonicalMapping.lowercased()
+            .split(separator: "/")
     }
 
     /// Build a context with a fresh liveness census and the saved policy.
@@ -21,29 +142,51 @@ package enum TidyEngine {
             projectFolders: projectFolders)
     }
 
-    /// Re-check and act on each finding of an approved plan, recording every outcome in the journal.
-    /// Unattended triggers act only on findings whose rule mode is `.automatic` and only when `policy.automatic` is on.
+    /// Re-check and act on each finding of a plan, recording every outcome in the journal.
+    /// `.manual` means a person confirmed this exact plan in the app, so review findings may act. `.cli` and `.mcp`
+    /// count as attended only for a plan the app recorded with `approve(_:for:)`, once and before it expires.
+    /// Everything else is unattended: it acts only on findings whose rule mode is `.automatic`, and only when
+    /// `policy.automatic` is on. Plans older than four hours are refused. Returns a run with a single skip when
+    /// another tidy holds the lock.
     package static func apply(_ plan: TidyPlan, trigger: TidyTrigger, context: TidyContext) async -> TidyRun {
-        TidyRun(id: plan.id, trigger: trigger, started: context.now)
+        await TidyExecutor().apply(plan, trigger: trigger, context: context)
     }
 
-    /// Survey, then apply every automatic finding. Used by the schedule, CLI `--tidy` and hooks.
-    package static func tidy(trigger: TidyTrigger, context: TidyContext) async -> (TidySurvey, TidyRun) {
-        let survey = await survey(context)
-        return (survey, await apply(TidyPlan(findings: [], created: context.now), trigger: trigger, context: context))
+    /// Record that a person reviewed and approved exactly `plan` in the app, so `mutx --apply` or MCP may apply it,
+    /// review findings included, once within `seconds`. Only the app's confirmation UI may call this.
+    package static func approve(_ plan: TidyPlan, for seconds: TimeInterval = 3600) throws {
+        try TidyExecutor().approve(plan, until: Date().addingTimeInterval(seconds))
     }
+
+    /// Survey, purge expired grace items, then apply every automatic finding unattended.
+    /// Used by the schedule, CLI `--tidy`, MCP `tidy` without a plan, and hooks.
+    package static func tidy(trigger: TidyTrigger, context: TidyContext) async -> (TidySurvey, TidyRun) {
+        await TidyExecutor().tidy(trigger: trigger, context: context)
+    }
+
 }
 
-/// Persistent record of every run and every item acted on. Owner: engine.
-package actor TidyJournal {
-    package static let shared = TidyJournal()
-    package static var directory: URL { URL.applicationSupportDirectory.appending(path: "MUTX") }
+/// Resumes a continuation with whichever result arrives first.
+private final class Race<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value?, Never>?
+    private var done = false
 
-    package func runs(limit: Int = 200) -> [TidyRun] { [] }
-    /// Put a trashed entry back where it was. Never overwrites.
-    package func restore(_ entry: TidyEntry) async throws {}
-    /// Permanently remove MUTX's own trashed items older than the grace period. Only items MUTX moved, verified by identity.
-    package func purge(graceHours: Int, now: Date) async -> Int64 { 0 }
-    /// Bytes reclaimed by completed runs, for the overview.
-    package func reclaimed(since: Date) -> Int64 { 0 }
+    func start(_ continuation: CheckedContinuation<Value?, Never>) {
+        let finished = lock.withLock {
+            if !done { self.continuation = continuation }
+            return done
+        }
+        if finished { continuation.resume(returning: nil) }
+    }
+
+    func finish(_ value: Value?) {
+        let waiting = lock.withLock { () -> CheckedContinuation<Value?, Never>? in
+            guard !done else { return nil }
+            done = true
+            defer { continuation = nil }
+            return continuation
+        }
+        waiting?.resume(returning: value)
+    }
 }

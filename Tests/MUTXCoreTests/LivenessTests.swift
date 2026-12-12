@@ -1,0 +1,110 @@
+import Darwin
+import Foundation
+import Testing
+
+@testable import MUTXCore
+
+struct LivenessTests {
+    @Test func theCensusSeesWorkingDirectoriesAndOpenFiles() async throws {
+        let fixture = try TidyFixture()
+        let busy = try fixture.folder("busy")
+        let open = try fixture.file("open/notes.txt")
+        let quiet = try fixture.folder("quiet")
+        let handle = try FileHandle(forReadingFrom: open)
+        defer { try? handle.close() }
+        let sleeper = Task {
+            try await Command.run("/bin/sleep", ["30"], in: busy, environment: [:], timeout: 60)
+        }
+        defer { sleeper.cancel() }
+
+        var census = await Liveness.capture(bollard: false)
+        for _ in 0..<50 where census.holder(of: busy)?.name != "sleep" {
+            try await Task.sleep(for: .milliseconds(100))
+            census = await Liveness.capture(bollard: false)
+        }
+        #expect(census.summary.complete)
+        #expect(!census.summary.bollard && census.summary.bollardProblem == nil)
+        #expect(census.holder(of: busy)?.name == "sleep")
+        #expect(census.running(["sleep"]))
+        #expect(census.holder(of: open)?.pid == getpid())
+        #expect(census.holder(of: open.deletingLastPathComponent())?.pid == getpid())
+        #expect(census.holder(of: quiet) == nil)
+        let directory = try #require(realpath(FileManager.default.currentDirectoryPath, nil))
+        defer { free(directory) }
+        #expect(census.holders.contains { $0.pid == getpid() && $0.path == String(cString: directory) })
+        // The running executable and the test bundle mapped into this process count too.
+        let loaded = [Bundle.main.executablePath] + Bundle.allBundles.map(\.executablePath)
+        for path in loaded.compactMap({ $0 }).filter({ !$0.hasPrefix("/System/") && !$0.hasPrefix("/usr/lib/") }
+        ) {
+            let real = try #require(realpath(path, nil))
+            defer { free(real) }
+            #expect(census.holder(of: URL(filePath: String(cString: real)))?.pid == getpid(), "\(path)")
+        }
+    }
+
+    @Test func onlyThePathAndWhatIsInsideItCount() {
+        let census = Liveness(
+            holders: [
+                .init(pid: 7, name: "agent", path: "/Users/me/Developer/app"),
+                .init(pid: 8, name: "node", path: "/private/tmp/work/server.log"),
+            ], programs: ["agent", "node"], complete: true)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app"))?.pid == 7)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app/"))?.pid == 7)
+        #expect(census.holder(of: URL(filePath: "/users/ME/developer/APP"))?.pid == 7)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer"))?.pid == 7)
+        #expect(census.holder(of: URL(filePath: "/"))?.pid != nil)
+        // An agent's working directory doesn't hold the projects below it, only the dependencies its project loads.
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app/src")) == nil)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app/node_modules"))?.pid == 7)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app/.venv"))?.pid == 7)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app/node_modules/left-pad")) == nil)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app/pkg/node_modules")) == nil)
+        #expect(census.holder(of: URL(filePath: "/Users/me/node_modules")) == nil)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/ap")) == nil)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app-old")) == nil)
+        #expect(census.holder(of: URL(filePath: "/Users/me/Developer/app.backup")) == nil)
+        #expect(census.holder(of: URL(filePath: "/tmp/work"))?.pid == 8)
+        #expect(census.holder(of: URL(filePath: "/private/tmp/workspace")) == nil)
+        #expect(census.running(["node", "pytest"]) && !census.running(["pytest"]))
+    }
+
+    @Test func manyHoldersStayExact() {
+        let holders = (0..<20_000).map { Liveness.Holder(pid: Int32($0), name: "p", path: "/w/\($0)/src") }
+        let census = Liveness(holders: holders, programs: [], complete: true)
+        #expect(census.holder(of: URL(filePath: "/w/1234"))?.pid == 1234)
+        #expect(census.holder(of: URL(filePath: "/w/12345/src"))?.pid == 12345)
+        #expect(census.holder(of: URL(filePath: "/w/20000")) == nil)
+        #expect(census.holder(of: URL(filePath: "/w/1234/src/main.swift")) == nil)
+    }
+
+    @Test func anIncompleteCensusHoldsEverything() throws {
+        let fixture = try TidyFixture()
+        let item = try fixture.file("scratch/output.txt")
+        let census = Liveness(holders: [], programs: [], complete: false)
+        #expect(census.holder(of: item)?.pid == 0)
+        let context = fixture.context(liveness: census)
+        #expect(context.blocker(for: item)?.contains("couldn’t check every process") == true)
+    }
+
+    @Test func bollardWorkloadsHoldEveryFolderTheyReport() throws {
+        let workloads: [[String: Any]] = [
+            [
+                "name": "web", "pid": 41, "directory": "/Users/me/app/web",
+                "projectDirectory": "/Users/me/app", "directories": ["/tmp/app-cache", "relative", "/"],
+            ],
+            ["name": "old", "directory": "/Users/me/legacy"],
+        ]
+        let activity = try BollardActivity(data: JSONSerialization.data(withJSONObject: workloads))
+        let census = Liveness.combine(Census(), .success(activity))
+        #expect(census.summary.complete && census.summary.bollard)
+        #expect(census.holder(of: URL(filePath: "/Users/me/app"))?.name == "web")
+        #expect(census.holder(of: URL(filePath: "/private/tmp/app-cache"))?.pid == 41)
+        #expect(census.holder(of: URL(filePath: "/Users/me/legacy"))?.name == "old")
+        #expect(census.holder(of: URL(filePath: "/Users/me/app/web/docs")) == nil)
+        #expect(activity.touches(URL(filePath: "/Users/me/app/web/docs")))
+
+        let failed = Liveness.combine(Census(), .failure(Failure("Bollard isn’t installed.")))
+        #expect(failed.summary.complete && !failed.summary.bollard)
+        #expect(failed.summary.bollardProblem == "Bollard isn’t installed.")
+    }
+}
