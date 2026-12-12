@@ -155,24 +155,17 @@ package struct CoverageReport: Sendable {
             case .shallow(let names): patterns[location.root.url.path, default: []] += names
             }
         }
-        let home = StorageLocation.physical(context.home).path
         // Areas reach four levels under home, down to single checkouts such as ~/Developer/Code/Repos/Y.
-        let walk = CoverageWalk(
-            roots: [
-                (home, 4, false),
-                (StorageLocation.physical(context.temporary).path, 1, true),
-                (StorageLocation.physical(shared).path, 1, true),
-            ], known: known, patterns: patterns,
-            skipped: fullDiskAccess ? [] : Set(promptingFolders.map { home + "/" + $0 }),
-            skippedExtensions: fullDiskAccess ? [] : promptingExtensions,
-            protectedRoot: StorageLocation.physical(context.temporary).path)
-        let found = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                Thread { continuation.resume(with: Result { try walk.run() }) }.start()
-            }
-        } onCancel: {
-            walk.pool.stop()
+        let scope = DiskIndexScope(
+            home: context.home, temporary: context.temporary, shared: shared, fullDiskAccess: fullDiskAccess)
+        guard let (index, _) = try await DiskIndex.open(scope, in: context.caches) else {
+            throw CancellationError()
         }
+        try Task.checkCancellation()
+        let found = CoverageCount(
+            index: index, areaDepths: [4, 1, 1], known: known, patterns: patterns,
+            protectedRoot: StorageLocation.physical(context.temporary).path
+        ).run()
         var volume = statfs()
         let measuredVolume = statfs(context.home.path, &volume) == 0
         let block = Int64(volume.f_bsize)
@@ -305,248 +298,149 @@ private struct CoverageResult {
     }
 }
 
-private struct CoverageUnit {
-    let root: Int
-    let fd: Int32
-    let path: String
-    let depth: Int
-    let area: String
-    let explained: Bool
-    let project: Bool
-}
-
-private struct Stopped: Error {}
-
-/// A metadata walk of whole trees: one device, no symlinks, no mount points, no cloud-only folders, hard links once.
-private final class CoverageWalk: @unchecked Sendable {
-    let roots: [(path: String, areaDepth: Int, ownedOnly: Bool)]
+/// Totals by area from the disk index, as a walk of the same roots would find them: one device, no symlinks, no
+/// mount points or cloud-only folders, hard links once, and only the person's own folders and files in temporary
+/// roots.
+private struct CoverageCount {
+    let index: DiskIndex
+    /// Levels below each root that make areas of their own.
+    let areaDepths: [Int]
     let known: Set<String>
     let patterns: [String: [String]]
-    /// Folders that directly contain an explained path, so other folders skip the lookup.
-    let parents: Set<String>
-    /// Folders never opened, reported as unreadable instead.
-    let skipped: Set<String>
-    /// Folder name endings never opened, such as Photos libraries.
-    let skippedExtensions: [String]
     /// The root where `StorageLocation.systemProtected` names are recognized, at any depth.
     let protectedRoot: String
-    let pool = WorkPool<CoverageUnit>(workers: Inventory.workers)
-    private let lock = NSLock()
-    private var result = CoverageResult()
-    private var links = Set<DiskKey>()
-    private var devices: [dev_t] = []
 
-    init(
-        roots: [(String, Int, Bool)], known: Set<String>, patterns: [String: [String]], skipped: Set<String>,
-        skippedExtensions: [String], protectedRoot: String
-    ) {
-        self.roots = roots.map { (path: $0.0, areaDepth: $0.1, ownedOnly: $0.2) }
-        self.known = known
-        self.patterns = patterns
-        self.skipped = skipped
-        self.skippedExtensions = skippedExtensions
-        self.protectedRoot = protectedRoot
-        parents = Set(known.map { ($0 as NSString).deletingLastPathComponent })
+    private struct Frame {
+        let end: Int
+        let record: Int32
+        /// Empty below area depth, where paths are built only when needed.
+        let path: String
+        let depth: Int
+        let area: AreaTally
+        let explained: Bool
+        let project: Bool
     }
 
-    func run() throws -> CoverageResult {
-        _ = descriptorsReady
-        var seen = Set<DiskKey>()
-        for (index, root) in roots.enumerated() {
-            let fd: Int32
-            let key: DiskKey
-            do {
-                (fd, key) = try openRoot(URL(filePath: root.path, directoryHint: .isDirectory))
-            } catch {
-                if [.EACCES, .EPERM].contains((error as? POSIXError)?.code) {
-                    result.unreadable.insert(root.path)
+    func run() -> CoverageResult {
+        typealias Flag = DiskIndex.Flag
+        var result = CoverageResult()
+        var seen = Set<UInt64>()
+        func exact(_ path: String) -> Int32? {
+            if case .exact(let record) = index.locate(path) { return record }
+            return nil
+        }
+        let knownRecords = Set(known.compactMap(exact))
+        let parentRecords = Set(known.compactMap { exact(($0 as NSString).deletingLastPathComponent) })
+        // The index keeps a folder's file totals, not names, so folders where a rule names single files are listed
+        // again: shallow storage locations and the folders of known paths that aren't recorded folders.
+        var named = [Int32: [String]]()
+        for (path, names) in patterns { if let record = exact(path) { named[record, default: []] += names } }
+        for path in known where exact(path) == nil {
+            if let record = exact((path as NSString).deletingLastPathComponent) { named[record, default: []] += [] }
+        }
+        let owner = geteuid()
+        for (position, top) in index.rootRecords.enumerated() {
+            guard let top else { continue }
+            let root = index.scope.roots[position]
+            let areaDepth = areaDepths[position]
+            let rootDepth = root.path.utf8.count { $0 == 47 }
+            let device = index.rootKeys[position]?.device ?? 0
+            func denied(_ path: String) {
+                // Kept whole: one protected folder inside a daemon's temporary folder doesn't make all of it unreadable.
+                if root.path == protectedRoot,
+                    StorageLocation.systemProtected.contains((path as NSString).lastPathComponent)
+                {
+                    result.unreadable.insert(path)
+                    result.systemProtected.insert(path)
+                    return
                 }
-                devices.append(0)
-                continue
+                let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+                result.unreadable.insert(parts.prefix(rootDepth + 1 + areaDepth).joined(separator: "/"))
             }
-            devices.append(key.device)
-            guard seen.insert(key).inserted else {
-                close(fd)
+            func refused(_ record: DiskIndex.Record) -> Bool {
+                Int32(record.error) == EACCES || Int32(record.error) == EPERM
+            }
+            let first = index.records[Int(top)]
+            if first.has(Flag.unreadable) && first.inode == 0 {
+                if refused(first) { result.unreadable.insert(root.path) }
                 continue
             }
             result.roots.append(root.path)
-            pool.add(
-                CoverageUnit(
-                    root: index, fd: fd, path: root.path, depth: 0, area: root.path,
-                    explained: known.contains(root.path), project: false))
-        }
-        defer {
-            for unit in pool.drain() { close(unit.fd) }
-        }
-        try pool.run(
-            { unit in self.walk(unit) }, tick: { if self.pool.isStopped { throw CancellationError() } })
-        if pool.isStopped { throw CancellationError() }
-        return lock.withLock { result }
-    }
-
-    /// `.git` (a folder, or a file in linked worktrees and submodules) marks a checkout; `HEAD`, `objects` and `refs`
-    /// together mark a bare repository.
-    static let repositoryMarkers: [String: Set<mode_t>] = [
-        ".git": [S_IFDIR, S_IFREG], "HEAD": [S_IFREG], "objects": [S_IFDIR], "refs": [S_IFDIR],
-    ]
-    static let bareBits = ["HEAD": 1, "objects": 2, "refs": 4]
-
-    /// Admits each hard-linked inode once across all workers.
-    private func first(_ key: DiskKey) -> Bool {
-        lock.withLock { links.insert(key).inserted }
-    }
-
-    /// One open directory per level; subfolders open one at a time.
-    private final class Frame {
-        let fd: Int32
-        let path: String
-        let depth: Int
-        let area: (String, AreaTally)
-        let explained: Bool
-        /// Inside a Git checkout or repository. Settled once the folder's own entries are read.
-        var project: Bool
-        var pending: [(String, DiskKey)] = []
-
-        init(
-            _ fd: Int32, path: String, depth: Int, area: (String, AreaTally), explained: Bool, project: Bool
-        ) {
-            self.fd = fd
-            self.path = path
-            self.depth = depth
-            self.area = area
-            self.explained = explained
-            self.project = project
-        }
-
-        deinit { close(fd) }
-    }
-
-    private func walk(_ unit: CoverageUnit) {
-        let reader = DirectoryReader()
-        let root = roots[unit.root]
-        let device = devices[unit.root]
-        let owner = geteuid()
-        let rootDepth = root.path.utf8.count { $0 == 47 }
-        var local = CoverageResult()
-        var visited = 0
-        func tally(_ area: String) -> AreaTally {
-            if let found = local.direct[area] { return found }
-            let created = AreaTally()
-            local.direct[area] = created
-            return created
-        }
-        /// Records a denied folder as its ancestor at area depth, so one checkout or container stands for its insides.
-        func denied(_ path: String) {
-            // Kept whole: one protected folder inside a daemon's temporary folder doesn't make all of it unreadable.
-            if root.path == protectedRoot,
-                StorageLocation.systemProtected.contains((path as NSString).lastPathComponent)
-            {
-                local.unreadable.insert(path)
-                local.systemProtected.insert(path)
-                return
+            var tallies = [String: AreaTally]()
+            func tally(_ area: String) -> AreaTally {
+                if let found = tallies[area] { return found }
+                let created = AreaTally()
+                tallies[area] = created
+                return created
             }
-            let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-            local.unreadable.insert(parts.prefix(rootDepth + 1 + root.areaDepth).joined(separator: "/"))
-        }
-        func list(_ folder: Frame) throws {
-            let filePatterns = patterns[folder.path] ?? []
-            let lookUp = parents.contains(folder.path)
-            // File bytes of this folder that no rule explains, and the entries that make it a repository.
-            var loose: Int64 = 0
-            var markers = 0
-            let failure = try reader.read(folder.fd) { entry in
-                visited += 1
-                if visited & 4_095 == 0 && pool.isStopped { throw Stopped() }
-                guard let name = entry.name else { return }
-                if let marker = Self.repositoryMarkers[name], entry.error == 0,
-                    marker.contains(entry.type)
+            var stack = [Frame]()
+            for position in Int(top)..<Int(top) + Int(first.size) {
+                while let last = stack.last, position >= last.end { stack.removeLast() }
+                let item = Int32(position)
+                let record = index.records[position]
+                let parent = stack.last
+                func path() -> String {
+                    guard let parent, !parent.path.isEmpty else { return index.path(item) }
+                    return parent.path + "/" + index.name(item)
+                }
+                if parent != nil {
+                    if record.has(Flag.failedEntry) {
+                        if refused(record) { denied(path()) }
+                        continue
+                    }
+                    if record.has(Flag.skipped) {
+                        denied(path())
+                        continue
+                    }
+                    if record.has(Flag.dataless | Flag.unwalked) { continue }
+                    if record.has(Flag.deep) {
+                        result.deep = true
+                        continue
+                    }
+                }
+                let depth = parent.map { $0.depth + 1 } ?? 0
+                let full = depth <= areaDepth ? path() : ""
+                let area = depth <= areaDepth ? tally(full) : parent!.area
+                let explained =
+                    parent.map {
+                        $0.explained || (parentRecords.contains($0.record) && knownRecords.contains(item))
+                    } ?? known.contains(root.path)
+                var project = parent?.project ?? false
+                var bytes: Int64 = 0
+                var covered: Int64 = 0
+                if let names = named[item], let listed = list(
+                    full.isEmpty ? path() : full, device: device, ownedOnly: root.ownedOnly, owner: owner,
+                    explained: explained, patterns: names, seen: &seen)
                 {
-                    markers |= name == ".git" ? 8 : Self.bareBits[name, default: 0]
-                }
-                guard entry.error == 0 else {
-                    if entry.error == EACCES || entry.error == EPERM { denied(folder.path + "/" + name) }
-                    return
-                }
-                let info = entry.info
-                guard info.st_dev == device, !root.ownedOnly || info.st_uid == owner, !entry.isDataless else {
-                    return
-                }
-                switch entry.type {
-                case S_IFDIR:
-                    guard !entry.isMountPoint else { return }
-                    if folder.depth >= 256 {
-                        local.deep = true
-                    } else {
-                        folder.pending.append((name, DiskKey(info)))
+                    (bytes, covered) = listed
+                } else {
+                    bytes = record.ownedBytes &+ (root.ownedOnly ? 0 : record.foreignBytes)
+                    let links = Int(record.linkStart)..<Int(record.linkStart + record.linkCount)
+                    for link in index.links[links] where (!root.ownedOnly || link.owned != 0) {
+                        if seen.insert(link.inode).inserted { bytes &+= link.bytes }
                     }
-                case S_IFREG:
-                    if info.st_nlink > 1 && !first(DiskKey(info)) { return }
-                    let bytes = Int64(info.st_blocks) * 512
-                    folder.area.1.bytes += bytes
-                    if folder.explained || filePatterns.contains(where: { fnmatch($0, name, 0) == 0 })
-                        || (lookUp && known.contains(folder.path + "/" + name))
-                    {
-                        folder.area.1.explained += bytes
-                    } else {
-                        loose += bytes
-                    }
-                default:
-                    return
+                    covered = explained ? bytes : 0
+                }
+                area.bytes += bytes
+                area.explained += covered
+                if record.has(Flag.unreadable) && refused(record) { denied(path()) }
+                // A walk root is never a checkout of its own: a dotfiles repository in home isn't all of home.
+                if !project, depth > 0,
+                    record.has(Flag.markerGit)
+                        || record.flags & (Flag.markerHead | Flag.markerObjects | Flag.markerRefs)
+                            == Flag.markerHead | Flag.markerObjects | Flag.markerRefs
+                {
+                    project = true
+                }
+                if project { area.project += bytes - covered }
+                if record.size > 1 || parent == nil {
+                    stack.append(
+                        Frame(
+                            end: position + Int(record.size), record: item, path: full, depth: depth, area: area,
+                            explained: explained, project: project))
                 }
             }
-            if failure == EACCES || failure == EPERM { denied(folder.path) }
-            // A walk root is never a checkout of its own: a dotfiles repository in home isn't all of home.
-            if !folder.project, folder.depth > 0, markers & 8 != 0 || markers & 7 == 7 { folder.project = true }
-            if folder.project { folder.area.1.project += loose }
-        }
-        let start = Frame(
-            unit.fd, path: unit.path, depth: unit.depth, area: (unit.area, tally(unit.area)),
-            explained: unit.explained, project: unit.project)
-        var stack = [start]
-        do {
-            try list(start)
-            while let folder = stack.last, !pool.isStopped {
-                guard let (name, expected) = folder.pending.popLast() else {
-                    stack.removeLast()
-                    continue
-                }
-                let path = folder.path + "/" + name
-                if skipped.contains(path) || skippedExtensions.contains(where: name.hasSuffix) {
-                    denied(path)
-                    continue
-                }
-                let fd = openat(folder.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                guard fd >= 0 else {
-                    if errno == EACCES || errno == EPERM { denied(path) }
-                    continue
-                }
-                var opened = stat()
-                guard fstat(fd, &opened) == 0, DiskKey(opened) == expected else {
-                    close(fd)
-                    continue
-                }
-                let depth = folder.depth + 1
-                let area = depth <= root.areaDepth ? path : folder.area.0
-                let explained = folder.explained || (parents.contains(folder.path) && known.contains(path))
-                if pool.wantsWork {
-                    pool.add(
-                        CoverageUnit(
-                            root: unit.root, fd: fd, path: path, depth: depth, area: area, explained: explained,
-                            project: folder.project))
-                    continue
-                }
-                let child = Frame(
-                    fd, path: path, depth: depth,
-                    area: area == folder.area.0 ? folder.area : (area, tally(area)), explained: explained,
-                    project: folder.project)
-                stack.append(child)
-                try list(child)
-            }
-        } catch {
-            // Stopped: the walk was cancelled and its result is discarded.
-        }
-        lock.withLock {
-            for (path, found) in local.direct {
+            for (path, found) in tallies {
                 if let existing = result.direct[path] {
                     existing.add(found)
                 } else {
@@ -554,9 +448,37 @@ private final class CoverageWalk: @unchecked Sendable {
                 }
                 result.total.add(found)
             }
-            result.unreadable.formUnion(local.unreadable)
-            result.systemProtected.formUnion(local.systemProtected)
-            result.deep = result.deep || local.deep
         }
+        return result
+    }
+
+    /// Bytes of the regular files directly in `path` and the part a rule explains, from a fresh listing, or nil when
+    /// it can't be listed and the index's totals stand.
+    private func list(
+        _ path: String, device: dev_t, ownedOnly: Bool, owner: uid_t, explained: Bool, patterns: [String],
+        seen: inout Set<UInt64>
+    ) -> (Int64, Int64)? {
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var bytes: Int64 = 0
+        var covered: Int64 = 0
+        var linked = Set<UInt64>()
+        let failure = DirectoryReader().read(fd) { entry in
+            guard let name = entry.name, entry.error == 0, entry.type == S_IFREG, !entry.isDataless else { return }
+            let info = entry.info
+            guard info.st_dev == device, !ownedOnly || info.st_uid == owner else { return }
+            if info.st_nlink > 1 && (seen.contains(info.st_ino) || !linked.insert(info.st_ino).inserted) { return }
+            let size = Int64(info.st_blocks) * 512
+            bytes += size
+            if explained || patterns.contains(where: { fnmatch($0, name, 0) == 0 })
+                || known.contains(path + "/" + name)
+            {
+                covered += size
+            }
+        }
+        guard failure == 0 else { return nil }
+        seen.formUnion(linked)
+        return (bytes, covered)
     }
 }
