@@ -89,6 +89,63 @@ struct ReportsTests {
         #expect(history.points.count == 1)
     }
 
+    @Test func emptyingOrRemovingAFolderCountsAsADecrease() throws {
+        let home = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let manager = FileManager.default
+        for (path, size) in [
+            (".claude/debug/a.txt", 40_000), (".claude/projects/p/s.jsonl", 1_000), (".claude/tasks/t", 9_000),
+        ] {
+            let file = home.appending(path: path)
+            try manager.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(repeating: 1, count: size).write(to: file)
+        }
+        let locations = StorageLocation.locations(for: [.claude], home: home)
+        let first = try StorageSnapshot(at: now.addingTimeInterval(-7_200), locations: locations, disk: home)
+        var history = StorageHistory()
+        history.record(first.sizes, at: first.date)
+        try manager.removeItem(at: home.appending(path: ".claude/debug/a.txt"))
+        try manager.removeItem(at: home.appending(path: ".claude/tasks"))
+        try Data(repeating: 1, count: 5_000).write(to: home.appending(path: ".claude/projects/p/s.jsonl"))
+        let second = try StorageSnapshot(at: now, locations: locations, disk: home)
+        history.record(second.sizes, at: second.date)
+        #expect(second.rows.map(\.id) == ["claude.projects"])
+        let visible = history.change(for: Set(second.rows.map(\.id)), since: first.date)
+        let all = try #require(history.change(for: second.comparable(.claude), since: first.date))
+        #expect((visible?.bytes ?? 0) > 0)
+        #expect(all.bytes < 0)
+        #expect(second.comparable(.claude).isSuperset(of: ["claude.debug", "claude.tasks", "claude.projects"]))
+        #expect(second.comparable(.codex).isEmpty)
+    }
+
+    @Test func hourlyBucketsFillBinsInHalfHourTimeZones() throws {
+        var india = calendar
+        india.timeZone = try #require(TimeZone(identifier: "Asia/Kolkata"))
+        let folder = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let modified = [
+            now.addingTimeInterval(-600), now.addingTimeInterval(-3 * 3_600 - 600),
+            now.addingTimeInterval(-40 * 3_600),
+        ]
+        for (index, date) in modified.enumerated() {
+            let file = folder.appending(path: "\(index)")
+            try Data(repeating: 1, count: 100).write(to: file)
+            try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+        }
+        let root = InventoryRoot(id: "r", url: StorageLocation.physical(folder))
+        let summary = try #require(Inventory.scan([root]).first)
+        let bins = TimeRange.hours.bins(ending: now, calendar: india)
+        #expect(
+            bins.allSatisfy {
+                india.component(.minute, from: $0) == 0 && calendar.component(.minute, from: $0) == 30
+            })
+        let values = summary.modified(in: bins, through: now)
+        #expect(values.filter { $0 > 0 }.count == 2)
+        #expect(values.reduce(0, +) == summary.bytes * 2 / 3)
+        #expect(values[bins.count - 2] > 0 && values[bins.count - 5] > 0)
+    }
+
     @Test func warningsAreEdgeTriggeredEvenWhenReadingsDropOut() {
         var pressure = StoragePressure()
         func update(_ free: Int64?, _ growth: Int64?) -> Bool {

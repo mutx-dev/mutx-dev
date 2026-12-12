@@ -17,16 +17,19 @@ public struct InventoryRoot: Identifiable, Hashable, Sendable {
     public let scope: InventoryScope
     public let review: InventoryReview
     public let groupBuilds: Bool
+    /// Also total the direct children by name family, for shared temporary folders.
+    public let families: Bool
 
     public init(
         id: String, url: URL, scope: InventoryScope = .recursive,
-        review: InventoryReview = .none, groupBuilds: Bool = false
+        review: InventoryReview = .none, groupBuilds: Bool = false, families: Bool = false
     ) {
         self.id = id
         self.url = url
         self.scope = scope
         self.review = review
         self.groupBuilds = groupBuilds
+        self.families = families
     }
 }
 
@@ -37,6 +40,17 @@ public struct InventoryItem: Identifiable, Hashable, Sendable {
     public let fileCount: Int
     public let lastModified: Date?
     public let isDirectory: Bool
+}
+
+/// Direct children of a root whose names share a generated pattern, such as `archon-*` or `TemporaryDirectory.*`.
+public struct InventoryFamily: Identifiable, Hashable, Sendable {
+    public var id: String { name }
+    /// A member's own name when it has no siblings in the family.
+    public let name: String
+    public let members: Int
+    public let bytes: Int64
+    public let fileCount: Int
+    public let lastModified: Date?
 }
 
 public struct InventorySummary: Identifiable, Sendable {
@@ -56,6 +70,8 @@ public struct InventorySummary: Identifiable, Sendable {
     public fileprivate(set) var childrenTruncated = false
     public fileprivate(set) var buildGroupsTruncated = false
     public fileprivate(set) var candidatesTruncated = false
+    /// Largest name families among direct children, for roots that ask for them.
+    public fileprivate(set) var families: [InventoryFamily] = []
     public fileprivate(set) var issues: [String] = []
     public fileprivate(set) var missing = false
     public var isComplete: Bool { !missing && issues.isEmpty }
@@ -65,11 +81,44 @@ public struct InventorySummary: Identifiable, Sendable {
     }
 }
 
+public struct InventoryProgress: Sendable {
+    /// The earliest root still being measured.
+    public let root: String
+    /// Measured so far in that root. Hard-linked files are added when the root finishes.
+    public let bytes: Int64
+    public let entries: Int
+    /// Roots delivered so far, in any order.
+    public let finished: Int
+    public let total: Int
+}
+
 public enum Inventory {
+    public static let workers = min(ProcessInfo.processInfo.activeProcessorCount, 8)
+
     /// Synchronous, cancellable metadata walk. Specific child roots and shallow filters take precedence.
     public static func scan(
         _ roots: [InventoryRoot], now: Date = Date(), progress: @Sendable (String) -> Void = { _ in }
     ) throws -> [InventorySummary] {
+        var current: String?
+        return try scan(
+            roots, now: now,
+            observe: {
+                if $0.root != current {
+                    current = $0.root
+                    progress($0.root)
+                }
+            }, completed: { _ in })
+    }
+
+    /// Walks roots and large subtrees concurrently. `observe` runs on the calling thread at least every quarter second.
+    /// `completed` delivers each root's final summary on the calling thread as soon as it is done. A hard-linked file
+    /// counts toward the first root, and the first path within it, that contains it, so a root holding hard-linked
+    /// files waits for every earlier root.
+    public static func scan(
+        _ roots: [InventoryRoot], now: Date = Date(), workers: Int = workers,
+        observe: (InventoryProgress) -> Void, completed: (InventorySummary) -> Void
+    ) throws -> [InventorySummary] {
+        _ = descriptorsReady
         let plan = ScanPlan()
         var results = roots.map { InventorySummary(root: $0) }
         for index in roots.indices {
@@ -84,15 +133,122 @@ public enum Inventory {
                 results[index].record(error.localizedDescription)
             }
         }
-        for index in roots.indices {
-            try Task.checkCancellation()
-            progress(roots[index].id)
-            guard let key = plan.keys[index] else { continue }
-            let walker = Walker(index: index, root: roots[index], key: key, plan: plan, now: now)
-            results[index] = try walker.run()
+        let scan = Scan(roots: roots, plan: plan, now: now, workers: workers)
+        for index in roots.indices.reversed() {
+            guard let key = plan.keys[index], roots[index].scope != .recursive || plan.recursive[key] == index
+            else { continue }
+            scan.start(index)
+        }
+        var delivered = Array(repeating: false, count: roots.count)
+        var finished = 0
+        // The earliest root not yet delivered.
+        var next = 0
+        var reported = Date.distantPast
+        func deliver() {
+            for index in next..<roots.count where !delivered[index] {
+                guard let part = scan.finished(index, inOrder: index == next) else { continue }
+                results[index] = scan.summary(index, part, into: results[index])
+                completed(results[index])
+                delivered[index] = true
+                finished += 1
+                while next < roots.count && delivered[next] { next += 1 }
+            }
+        }
+        func report() {
+            guard next < roots.count else { return }
+            let (bytes, entries) = scan.progress(next)
+            observe(
+                InventoryProgress(
+                    root: roots[next].id, bytes: bytes, entries: entries, finished: finished, total: roots.count
+                ))
+            reported = Date()
+        }
+        report()
+        defer {
+            for unit in scan.pool.drain() where unit.fd >= 0 { close(unit.fd) }
         }
         try Task.checkCancellation()
+        try scan.pool.run(
+            { unit in Walker(scan, unit: unit).run() },
+            tick: {
+                try Task.checkCancellation()
+                let before = finished
+                deliver()
+                if finished != before || Date().timeIntervalSince(reported) >= 0.25 { report() }
+            })
+        try Task.checkCancellation()
+        deliver()
+        try Task.checkCancellation()
         return results
+    }
+
+    /// Generated parts of a name become `*`: `archon-queue-17` and `archon-queue-9` share `archon-queue-*`, mktemp's
+    /// `receipt.zJchUa` is `receipt.*` and Python's `tmpk3j_x9w` is `tmp*`. Names without generated parts, such as
+    /// `com.apple.Safari` or `node-compile-cache`, stay whole.
+    static func family(_ name: String) -> String {
+        let rest = name.utf8.dropFirst(3)
+        if name.hasPrefix("tmp"), rest.count >= 6,
+            rest.allSatisfy({ $0 == 95 || (48...57).contains($0) || (97...122).contains($0) })
+        {
+            return "tmp*"
+        }
+        var family = ""
+        var segment = ""
+        var starred = false
+        func close() {
+            if generated(segment) {
+                // Adjacent generated parts collapse into one `*`, dropping the separator between them.
+                if starred { family.removeLast() } else { family += "*" }
+                starred = true
+            } else {
+                family += segment
+                starred = false
+            }
+            segment = ""
+        }
+        for character in name {
+            if character == "-" || character == "." || character == "_" {
+                close()
+                family.append(character)
+            } else {
+                segment.append(character)
+            }
+        }
+        close()
+        return family
+    }
+
+    /// Digits, or mktemp's mixed-case letters such as `QHUawb`. Words and Title-case names are not generated.
+    private static func generated(_ segment: String) -> Bool {
+        let bytes = segment.utf8
+        if bytes.contains(where: { (48...57).contains($0) }) { return true }
+        let upper = bytes.filter { (65...90).contains($0) }.count
+        let title = upper == 1 && bytes.first.map { (65...90).contains($0) } == true
+        return (6...10).contains(bytes.count) && upper > 0 && upper < bytes.count && !title
+    }
+
+    /// Review never offers files from a Git work tree: they may be tracked. That includes a work tree whose
+    /// repository lives elsewhere, such as a bare dotfiles repository beside it that tracks home.
+    static func insideGitWorkTree(_ url: URL) -> Bool {
+        var path = url.path
+        while path.count > 1 {
+            var info = stat()
+            if lstat(path + "/.git", &info) == 0 || holdsBareRepository(path) { return true }
+            path = (path as NSString).deletingLastPathComponent
+        }
+        return false
+    }
+
+    /// A hidden direct child with Git's `HEAD` file and `objects` folder.
+    private static func holdsBareRepository(_ path: String) -> Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { return false }
+        return names.contains { name in
+            guard name.hasPrefix("."), name != ".git" else { return false }
+            var head = stat()
+            var objects = stat()
+            return lstat(path + "/" + name + "/HEAD", &head) == 0 && head.st_mode & S_IFMT == S_IFREG
+                && lstat(path + "/" + name + "/objects", &objects) == 0 && objects.st_mode & S_IFMT == S_IFDIR
+        }
     }
 }
 
@@ -121,11 +277,11 @@ func openRoot(_ url: URL) throws -> (Int32, DiskKey) {
     return (fd, DiskKey(info))
 }
 
-private final class ScanPlan {
+/// Built before the walk and only read during it.
+private final class ScanPlan: @unchecked Sendable {
     var keys: [Int: DiskKey] = [:]
     var recursive: [DiskKey: Int] = [:]
     var shallow: [DiskKey: [(Int, [String])]] = [:]
-    var hardLinks: Set<DiskKey> = []
 
     func add(_ index: Int, root: InventoryRoot, key: DiskKey) {
         keys[index] = key
@@ -166,16 +322,25 @@ private struct Largest<Entry: SizedEntry> {
     let limit: Int
     private var entries: [(id: String, item: Entry)] = []
     private var threshold: Int64 = 0
-    private(set) var truncated = false
+    /// Every entry offered, kept or not.
+    private(set) var offered = 0
 
     init(_ limit: Int) { self.limit = limit }
 
+    var truncated: Bool { offered > limit }
+
     mutating func add(bytes: Int64, _ value: @autoclosure () -> Entry) {
-        if entries.count >= limit { truncated = true }
+        offered += 1
         guard bytes >= threshold else { return }
         let item = value()
         entries.append((item.id, item))
         if entries.count == 2 * limit { trim() }
+    }
+
+    /// Exact, because each side kept at least its own largest `limit` entries.
+    mutating func merge(_ other: Self) {
+        for entry in other.entries { add(bytes: entry.item.bytes, entry.item) }
+        offered += other.offered - other.entries.count
     }
 
     mutating func trim() {
@@ -190,202 +355,435 @@ private struct Largest<Entry: SizedEntry> {
     }
 }
 
-/// One open directory per level. Swift worker threads have small stacks, even on deep source trees.
-private final class Folder {
-    let fd: Int32
-    let stream: UnsafeMutablePointer<DIR>
-    let url: URL
-    let filters: [(Int, [String])]
-    let showChildren: Bool
-    let inBuild: Bool
-    var total = Tally()
-
-    init?(_ fd: Int32, url: URL, filters: [(Int, [String])], showChildren: Bool, inBuild: Bool) {
-        guard let stream = fdopendir(fd) else { return nil }
-        self.fd = fd
-        self.stream = stream
-        self.url = url
-        self.filters = filters
-        self.showChildren = showChildren
-        self.inBuild = inBuild
-    }
-
-    deinit { closedir(stream) }
+private final class Slot {
+    var tally = Tally()
 }
 
-private final class Walker {
-    let index: Int
-    let root: InventoryRoot
+/// A hard-linked file, counted once its root and every earlier root are done.
+private struct LinkUse {
     let key: DiskKey
-    let plan: ScanPlan
-    let now: Date
-    let owner = geteuid()
-    let reviewAllowed: Bool
-    var summary: InventorySummary
-    var children = Largest<InventoryItem>(200)
-    var groups = Largest<InventoryItem>(200)
-    var candidates = Largest<InventoryCandidate>(1_000)
-    var visited = 0
+    let path: String
+    let tally: Tally
+    let hour: Int
+    let child: String?
+    let group: String?
+    /// Listed as an item of its own, because its folder shows its children.
+    let item: Bool
+    let topLevel: Bool
+}
 
-    init(index: Int, root: InventoryRoot, key: DiskKey, plan: ScanPlan, now: Date) {
-        self.index = index
-        self.root = root
-        self.key = key
-        self.plan = plan
-        self.now = now
-        reviewAllowed =
-            root.review != .none && !root.groupBuilds && !root.url.path.hasPrefix("/private/tmp/")
-            && !root.url.pathComponents.contains { Self.protectedFolders.contains($0.lowercased()) }
-        summary = InventorySummary(root: root)
+/// What one unit of work found in one root. Units of the same root merge into one part.
+private final class Part {
+    var total = Tally()
+    var entries = 0
+    var hours: [Int: Int64] = [:]
+    var children: [String: Slot] = [:]
+    var groups: [String: Slot] = [:]
+    var items = Largest<InventoryItem>(200)
+    var topFiles: [String: Tally] = [:]
+    var candidates = Largest<InventoryCandidate>(1_000)
+    var candidateCount = 0
+    var candidateBytes: Int64 = 0
+    /// The first path of each hard-linked inode met in this part.
+    var links: [DiskKey: LinkUse] = [:]
+    var issues: [String] = []
+
+    func record(_ issue: String) {
+        if issues.count < 6 && !issues.contains(issue) { issues.append(issue) }
     }
 
-    func run() throws -> InventorySummary {
-        if root.scope == .recursive && plan.recursive[key] != index { return summary }
-        do {
-            let (fd, current) = try openRoot(root.url)
-            guard key == current else {
-                close(fd)
-                throw POSIXError(.ESTALE)
+    func slot(_ table: ReferenceWritableKeyPath<Part, [String: Slot]>, _ path: String) -> Slot {
+        if let slot = self[keyPath: table][path] { return slot }
+        let slot = Slot()
+        self[keyPath: table][path] = slot
+        return slot
+    }
+
+    func merge(_ other: Part) {
+        total.add(other.total)
+        entries += other.entries
+        hours.merge(other.hours, uniquingKeysWith: +)
+        for table in [\Part.children, \Part.groups] {
+            for (path, found) in other[keyPath: table] { slot(table, path).tally.add(found.tally) }
+        }
+        items.merge(other.items)
+        for (name, tally) in other.topFiles { topFiles[name, default: Tally()].add(tally) }
+        candidates.merge(other.candidates)
+        candidateCount += other.candidateCount
+        candidateBytes += other.candidateBytes
+        for (key, use) in other.links where links[key].map({ use.path < $0.path }) ?? true { links[key] = use }
+        other.issues.forEach(record)
+    }
+}
+
+/// A directory to walk. The root unit opens its root; split units arrive with their directory already open.
+private struct Unit {
+    let root: Int
+    let fd: Int32
+    let path: String
+    let depth: Int
+    let showChildren: Bool
+    let inBuild: Bool
+    let child: String?
+    let group: String?
+}
+
+/// State shared by the workers of one scan. Everything mutable is guarded by `lock`.
+private final class Scan: @unchecked Sendable {
+    let roots: [InventoryRoot]
+    let plan: ScanPlan
+    let now: Date
+    let pool: WorkPool<Unit>
+    let reviewAllowed: [Bool]
+    private let lock = NSLock()
+    private var parts: [Part?]
+    private var outstanding: [Int]
+    private var bytes: [Int64]
+    private var entries: [Int]
+    private var linked = Set<DiskKey>()
+    /// Read and written only on the calling thread, in root order.
+    private var claimed = Set<DiskKey>()
+
+    init(roots: [InventoryRoot], plan: ScanPlan, now: Date, workers: Int) {
+        self.roots = roots
+        self.plan = plan
+        self.now = now
+        pool = WorkPool(workers: workers)
+        reviewAllowed = roots.map { root in
+            let path = root.url.path
+            return root.review != .none && !root.groupBuilds && path != "/private/tmp"
+                && !path.hasPrefix("/private/tmp/")
+                && !root.url.pathComponents.contains { Walker.protectedFolders.contains($0.lowercased()) }
+                && !Inventory.insideGitWorkTree(root.url)
+        }
+        parts = roots.map { _ in Part() }
+        outstanding = Array(repeating: 0, count: roots.count)
+        bytes = Array(repeating: 0, count: roots.count)
+        entries = Array(repeating: 0, count: roots.count)
+    }
+
+    func start(_ index: Int) {
+        outstanding[index] = 1
+        pool.add(
+            Unit(
+                root: index, fd: -1, path: roots[index].url.path, depth: 0, showChildren: true, inBuild: false,
+                child: nil, group: nil))
+    }
+
+    func split(_ unit: Unit) {
+        lock.withLock { outstanding[unit.root] += 1 }
+        pool.add(unit)
+    }
+
+    func finish(_ index: Int, _ part: Part) {
+        lock.withLock {
+            parts[index]?.merge(part)
+            outstanding[index] -= 1
+        }
+    }
+
+    func count(_ index: Int, bytes: Int64, entries: Int) {
+        lock.withLock {
+            self.bytes[index] += bytes
+            self.entries[index] += entries
+        }
+    }
+
+    func progress(_ index: Int) -> (Int64, Int) {
+        lock.withLock { (bytes[index], entries[index]) }
+    }
+
+    /// False for a new inode once the scan has deferred too many distinct hard-linked inodes to keep in memory.
+    func admitLink(_ key: DiskKey) -> Bool {
+        lock.withLock {
+            linked.contains(key) || (linked.count < 200_000 && linked.insert(key).inserted)
+        }
+    }
+
+    /// The merged part of a root whose every unit is done, handed over once. Out of order only without hard links,
+    /// which an earlier root may claim.
+    func finished(_ index: Int, inOrder: Bool) -> Part? {
+        lock.withLock {
+            guard outstanding[index] == 0, let part = parts[index], inOrder || part.links.isEmpty else {
+                return nil
             }
-            let total = try walk(fd)
-            summary.bytes = total.bytes
-            summary.fileCount = total.count
-            summary.lastModified = total.latest
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            summary.record(error.localizedDescription)
+            parts[index] = nil
+            return part
+        }
+    }
+
+    func summary(_ index: Int, _ part: Part, into initial: InventorySummary) -> InventorySummary {
+        var summary = initial
+        let root = roots[index]
+        for use in part.links.values where claimed.insert(use.key).inserted {
+            part.total.add(use.tally)
+            part.hours[use.hour, default: 0] += use.tally.bytes
+            if let child = use.child { part.slot(\.children, child).tally.add(use.tally) }
+            if let group = use.group { part.slot(\.groups, group).tally.add(use.tally) }
+            let url = URL(filePath: use.path, directoryHint: .notDirectory)
+            if use.item { part.items.add(bytes: use.tally.bytes, use.tally.item(url, directory: false)) }
+            if use.topLevel && root.families {
+                part.topFiles[url.lastPathComponent, default: Tally()].add(use.tally)
+            }
+        }
+        part.issues.forEach { summary.record($0) }
+        summary.bytes = part.total.bytes
+        summary.fileCount = part.total.count
+        summary.lastModified = part.total.latest
+        var hours = part.hours
+        if hours.count > 100_000 {
+            summary.record("The modification history exceeds 100,000 distinct hours.")
+            hours = Dictionary(
+                uniqueKeysWithValues: hours.sorted { $0.key > $1.key }.prefix(100_000).map { $0 })
+        }
+        summary.buckets = Dictionary(
+            uniqueKeysWithValues: hours.map { (Date(timeIntervalSince1970: Double($0.key) * 3600), $0.value) })
+        var children = part.items
+        for (path, slot) in part.children {
+            children.add(
+                bytes: slot.tally.bytes,
+                slot.tally.item(URL(filePath: path, directoryHint: .isDirectory), directory: true))
         }
         summary.children = children.result()
         summary.childrenTruncated = children.truncated
+        var groups = Largest<InventoryItem>(200)
+        for (path, slot) in part.groups {
+            summary.buildBytes += slot.tally.bytes
+            groups.add(
+                bytes: slot.tally.bytes,
+                slot.tally.item(URL(filePath: path, directoryHint: .isDirectory), directory: true))
+        }
         summary.buildGroups = groups.result()
         summary.buildGroupsTruncated = groups.truncated
-        summary.candidates = candidates.result()
-        summary.candidatesTruncated = candidates.truncated
+        summary.candidates = part.candidates.result()
+        summary.candidatesTruncated = part.candidates.truncated
+        summary.candidateCount = part.candidateCount
+        summary.candidateBytes = part.candidateBytes
+        if root.families && !root.groupBuilds {
+            var members = part.topFiles.map { ($0.key, $0.value) }
+            members += part.children.map { (($0.key as NSString).lastPathComponent, $0.value.tally) }
+            let named = Dictionary(grouping: members) { Inventory.family($0.0) }
+            summary.families = named.map { name, members in
+                var total = Tally()
+                members.forEach { total.add($0.1) }
+                return InventoryFamily(
+                    name: members.count == 1 ? members[0].0 : name, members: members.count, bytes: total.bytes,
+                    fileCount: total.count, lastModified: total.latest)
+            }
+            .sorted { $0.bytes == $1.bytes ? $0.name < $1.name : $0.bytes > $1.bytes }
+            .prefix(50).map { $0 }
+        }
         return summary
     }
+}
 
-    private func walk(_ fd: Int32) throws -> Tally {
-        guard
-            let start = Folder(
-                fd, url: root.url, filters: plan.shallow[key] ?? [], showChildren: true, inBuild: false
-            )
-        else {
-            accessIssue(root.url.lastPathComponent)
-            close(fd)
-            return Tally()
-        }
-        try Task.checkCancellation()
-        var stack = [start]
-        while let current = stack.last {
-            errno = 0
-            guard let entry = readdir(current.stream) else {
-                if errno != 0 { accessIssue(current.url.lastPathComponent) }
-                stack.removeLast()
-                if let parent = stack.last { finish(current, in: parent) }
-                continue
-            }
-            visited += 1
-            if visited.isMultiple(of: 256) { try Task.checkCancellation() }
-            let length = Int(entry.pointee.d_namlen)
-            let name = withUnsafeBytes(of: &entry.pointee.d_name) {
-                String(bytes: $0.prefix(length), encoding: .utf8)
-            }
-            guard let name else {
-                summary.record("Skipped an unreadable filename.")
-                continue
-            }
-            if name == "." || name == ".." { continue }
-            let selected = current.filters.first { rule in rule.1.contains { fnmatch($0, name, 0) == 0 } }?.0
-            if root.scope != .recursive && selected != index { continue }
-            var info = stat()
-            guard fstatat(current.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                accessIssue(name)
-                continue
-            }
-            guard info.st_dev == key.device, info.st_uid == owner else { continue }
-            switch info.st_mode & S_IFMT {
-            case S_IFDIR:
-                guard root.scope == .recursive, plan.recursive[DiskKey(info)] == nil else { continue }
-                if stack.count > 128 {
-                    summary.record("Skipped folders deeper than 128 levels.")
-                } else if let child = openChild(
-                    name, in: current, expected: DiskKey(info), atRoot: current === start)
-                {
-                    stack.append(child)
-                }
-            case S_IFREG:
-                guard selected == nil || selected == index, includeLink(info) else { continue }
-                record(name, in: current, info: info, atRoot: current === start)
-            default:
-                continue
-            }
-        }
-        return start.total
+/// One open directory per level. Swift worker threads have small stacks, even on deep source trees.
+private final class Frame {
+    let fd: Int32
+    let path: String
+    let depth: Int
+    let filters: [(Int, [String])]
+    let showChildren: Bool
+    let inBuild: Bool
+    let child: (String, Slot)?
+    let group: (String, Slot)?
+    var pending: [(String, DiskKey)] = []
+
+    init(
+        _ fd: Int32, path: String, depth: Int, filters: [(Int, [String])], showChildren: Bool, inBuild: Bool,
+        child: (String, Slot)?, group: (String, Slot)?
+    ) {
+        self.fd = fd
+        self.path = path
+        self.depth = depth
+        self.filters = filters
+        self.showChildren = showChildren
+        self.inBuild = inBuild
+        self.child = child
+        self.group = group
     }
 
-    private func openChild(_ name: String, in parent: Folder, expected: DiskKey, atRoot: Bool) -> Folder? {
+    deinit { close(fd) }
+}
+
+private struct Stopped: Error {}
+
+private final class Walker {
+    let scan: Scan
+    let unit: Unit
+    let index: Int
+    let root: InventoryRoot
+    let key: DiskKey
+    let owner = geteuid()
+    let part = Part()
+    let reader = DirectoryReader()
+    private var unreported: (bytes: Int64, entries: Int) = (0, 0)
+
+    init(_ scan: Scan, unit: Unit) {
+        self.scan = scan
+        self.unit = unit
+        index = unit.root
+        root = scan.roots[unit.root]
+        key = scan.plan.keys[unit.root]!
+    }
+
+    func run() {
+        defer {
+            scan.count(index, bytes: unreported.bytes, entries: unreported.entries)
+            scan.finish(index, part)
+        }
+        var fd = unit.fd
+        if fd < 0 {
+            do {
+                let (opened, current) = try openRoot(root.url)
+                guard key == current else {
+                    close(opened)
+                    throw POSIXError(.ESTALE)
+                }
+                fd = opened
+            } catch {
+                part.record(error.localizedDescription)
+                return
+            }
+        }
+        let start = Frame(
+            fd, path: unit.path, depth: unit.depth, filters: filters(fd), showChildren: unit.showChildren,
+            inBuild: unit.inBuild, child: unit.child.map { ($0, part.slot(\.children, $0)) },
+            group: unit.group.map { ($0, part.slot(\.groups, $0)) })
+        var stack = [start]
+        do {
+            try list(start)
+            while let current = stack.last {
+                guard let (name, expected) = current.pending.popLast() else {
+                    stack.removeLast()
+                    continue
+                }
+                guard let child = try descend(name, expected: expected, in: current) else { continue }
+                stack.append(child)
+                try list(child)
+            }
+        } catch {
+            // Stopped: the scan was cancelled and its results are discarded.
+        }
+    }
+
+    private func filters(_ fd: Int32) -> [(Int, [String])] {
+        var info = stat()
+        guard !scan.plan.shallow.isEmpty, fstat(fd, &info) == 0 else { return [] }
+        return scan.plan.shallow[DiskKey(info)] ?? []
+    }
+
+    private func list(_ folder: Frame) throws {
+        let failure = try reader.read(folder.fd) { entry in try visit(entry, in: folder) }
+        if failure != 0 { accessIssue((folder.path as NSString).lastPathComponent, failure) }
+    }
+
+    private func visit(_ entry: DirectoryEntry, in folder: Frame) throws {
+        part.entries += 1
+        unreported.entries += 1
+        if unreported.entries >= 4_096 {
+            scan.count(index, bytes: unreported.bytes, entries: unreported.entries)
+            unreported = (0, 0)
+            if scan.pool.isStopped { throw Stopped() }
+        }
+        guard let name = entry.name else {
+            part.record("Skipped an unreadable filename.")
+            return
+        }
+        let selected = folder.filters.first { rule in rule.1.contains { fnmatch($0, name, 0) == 0 } }?.0
+        if root.scope != .recursive && selected != index { return }
+        guard entry.error == 0 else {
+            accessIssue(name, entry.error)
+            return
+        }
+        let info = entry.info
+        guard info.st_dev == key.device, info.st_uid == owner else { return }
+        switch entry.type {
+        case S_IFDIR:
+            // Mount points and cloud-only folders are not local data; opening the latter would download it.
+            guard root.scope == .recursive, !entry.isMountPoint, !entry.isDataless,
+                scan.plan.recursive[DiskKey(info)] == nil
+            else { return }
+            if folder.depth >= 128 {
+                part.record("Skipped folders deeper than 128 levels.")
+            } else {
+                folder.pending.append((name, DiskKey(info)))
+            }
+        case S_IFREG:
+            guard selected == nil || selected == index else { return }
+            record(name, in: folder, info: info)
+        default:
+            return
+        }
+    }
+
+    /// Opens a subfolder and either returns it or, when another worker is idle, hands it to that worker.
+    private func descend(_ name: String, expected: DiskKey, in parent: Frame) throws -> Frame? {
         let fd = openat(parent.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else {
-            accessIssue(name)
+            accessIssue(name, errno)
             return nil
         }
         var opened = stat()
         guard fstat(fd, &opened) == 0, DiskKey(opened) == expected, opened.st_uid == owner else {
             close(fd)
-            summary.record("A folder changed while scanning.")
+            part.record("A folder changed while scanning.")
             return nil
         }
-        let inBuild = parent.inBuild || (root.groupBuilds && Self.buildFolders.contains(name))
-        let drillDown = atRoot && root.groupBuilds && !inBuild && !hasGitMarker(fd)
-        guard
-            let child = Folder(
-                fd, url: parent.url.appendingPathComponent(name, isDirectory: true),
-                filters: plan.shallow[expected] ?? [], showChildren: drillDown, inBuild: inBuild
-            )
-        else {
-            accessIssue(name)
-            close(fd)
+        let path = parent.path + "/" + name
+        let inBuild = parent.inBuild || (root.groupBuilds && Walker.buildFolders.contains(name))
+        let drillDown = parent.depth == 0 && root.groupBuilds && !inBuild && !hasGitMarker(fd)
+        let child = parent.showChildren && !drillDown ? path : parent.child?.0
+        let group = inBuild && !parent.inBuild ? path : parent.group?.0
+        if scan.pool.wantsWork {
+            scan.split(
+                Unit(
+                    root: index, fd: fd, path: path, depth: parent.depth + 1, showChildren: drillDown,
+                    inBuild: inBuild, child: child, group: group))
             return nil
         }
-        return child
+        return Frame(
+            fd, path: path, depth: parent.depth + 1, filters: scan.plan.shallow[expected] ?? [],
+            showChildren: drillDown, inBuild: inBuild,
+            child: child.map { $0 == parent.child?.0 ? parent.child! : ($0, part.slot(\.children, $0)) },
+            group: group.map { $0 == parent.group?.0 ? parent.group! : ($0, part.slot(\.groups, $0)) })
     }
 
-    private func finish(_ folder: Folder, in parent: Folder) {
-        let total = folder.total
-        parent.total.add(total)
-        if parent.showChildren && !folder.showChildren {
-            children.add(bytes: total.bytes, total.item(folder.url, directory: true))
+    private func record(_ name: String, in folder: Frame, info: stat) {
+        let tally = Tally(bytes: info.st_blocks * 512, count: 1, latest: modifiedDate(info))
+        let hour = Int((Double(info.st_mtimespec.tv_sec) / 3600).rounded(.down))
+        if info.st_nlink > 1 {
+            let key = DiskKey(info)
+            let path = folder.path + "/" + name
+            if let kept = part.links[key], kept.path <= path { return }
+            guard scan.admitLink(key) else {
+                part.record("Skipped additional hard-linked files after 200,000 distinct inodes.")
+                return
+            }
+            part.links[key] = LinkUse(
+                key: key, path: path, tally: tally, hour: hour, child: folder.child?.0, group: folder.group?.0,
+                item: folder.showChildren, topLevel: folder.depth == 0)
+            return
         }
-        if folder.inBuild && !parent.inBuild {
-            summary.buildBytes += total.bytes
-            groups.add(bytes: total.bytes, total.item(folder.url, directory: true))
-        }
-    }
-
-    private func record(_ name: String, in folder: Folder, info: stat, atRoot: Bool) {
-        let bytes = info.st_blocks * 512
-        let modified = modifiedDate(info)
-        let tally = Tally(bytes: bytes, count: 1, latest: modified)
-        folder.total.add(tally)
-        let hour = Date(timeIntervalSince1970: floor(Double(info.st_mtimespec.tv_sec) / 3600) * 3600)
-        if summary.buckets.count < 100_000 || summary.buckets[hour] != nil {
-            summary.buckets[hour, default: 0] += bytes
-        } else {
-            summary.record("The modification history exceeds 100,000 distinct hours.")
-        }
+        unreported.bytes += tally.bytes
+        part.total.add(tally)
+        part.hours[hour, default: 0] += tally.bytes
+        folder.child?.1.tally.add(tally)
+        folder.group?.1.tally.add(tally)
         if folder.showChildren {
-            children.add(
-                bytes: bytes,
-                tally.item(folder.url.appendingPathComponent(name, isDirectory: false), directory: false)
-            )
+            part.items.add(
+                bytes: tally.bytes,
+                tally.item(
+                    URL(filePath: folder.path + "/" + name, directoryHint: .notDirectory), directory: false))
         }
-        if atRoot, reviewAllowed,
-            let candidate = InventoryCandidate(root: root, key: key, name: name, info: info, now: now)
+        guard folder.depth == 0 else { return }
+        if root.families { part.topFiles[name, default: Tally()].add(tally) }
+        if scan.reviewAllowed[index],
+            let candidate = InventoryCandidate(root: root, key: key, name: name, info: info, now: scan.now)
         {
-            summary.candidateBytes += bytes
-            summary.candidateCount += 1
-            candidates.add(bytes: bytes, candidate)
+            part.candidateBytes += tally.bytes
+            part.candidateCount += 1
+            part.candidates.add(bytes: tally.bytes, candidate)
         }
     }
 
@@ -394,29 +792,17 @@ private final class Walker {
         return fstatat(fd, ".git", &info, AT_SYMLINK_NOFOLLOW) == 0
     }
 
-    private func includeLink(_ info: stat) -> Bool {
-        if info.st_nlink == 1 { return true }
-        let key = DiskKey(info)
-        if plan.hardLinks.contains(key) { return false }
-        guard plan.hardLinks.count < 200_000 else {
-            summary.record("Skipped additional hard-linked files after 200,000 distinct inodes.")
-            return false
-        }
-        plan.hardLinks.insert(key)
-        return true
+    /// An entry removed after its folder was listed is gone, not unmeasured; busy temporary folders do this constantly.
+    private func accessIssue(_ name: String, _ code: Int32) {
+        guard part.issues.count < 6, code != ENOENT else { return }
+        part.record("\(name) — \(POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO).localizedDescription)")
     }
 
-    private func accessIssue(_ name: String) {
-        guard summary.issues.count < 6 else { return }
-        let message = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO).localizedDescription
-        summary.record("\(name) — \(message)")
-    }
-
-    private static let protectedFolders: Set<String> = Set(buildFolders.map { $0.lowercased() }).union([
+    static let protectedFolders: Set<String> = Set(buildFolders.map { $0.lowercased() }).union([
         "worktrees", "sessions", "projects", ".git",
     ])
 
-    private static let buildFolders: Set<String> = [
+    static let buildFolders: Set<String> = [
         ".build", ".gradle", ".next", ".nuxt", ".turbo",
         "DerivedData", "build", "dist", "node_modules", "target",
     ]

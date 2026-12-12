@@ -1,0 +1,190 @@
+import Darwin
+import Foundation
+import Testing
+
+@testable import MUTXCore
+
+private struct TerritoryRule: TidyRule {
+    let id: String
+    let paths: [URL]
+    var title: String { id }
+    var summary: String { id }
+    var group: TidyGroup { .temporary }
+    var safety: TidySafety { .regenerable }
+    var defaultHours: Int { 1 }
+    func territory(in context: TidyContext) -> [URL] { paths }
+    func findings(in context: TidyContext) async throws -> [TidyFinding] { [] }
+    func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {}
+}
+
+private final class CoverageFixture {
+    let base: URL
+    var home: URL { base.appending(path: "home") }
+    var temporary: URL { base.appending(path: "T") }
+    var shared: URL { base.appending(path: "shared") }
+    var context: TidyContext {
+        TidyContext(
+            home: home, temporary: temporary, now: Date(timeIntervalSince1970: 1_800_000_000),
+            liveness: Liveness(holders: [], programs: [], complete: true), policy: TidyPolicy(),
+            projectFolders: [])
+    }
+
+    init() throws {
+        let physical = try #require(realpath(FileManager.default.temporaryDirectory.path, nil))
+        defer { free(physical) }
+        base = URL(filePath: String(cString: physical)).appending(path: UUID().uuidString)
+        for folder in [home, temporary, shared] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+    }
+
+    deinit {
+        for path in ["Secret", "Library/Mail", "Library/Mail b", "Data/x/y/z/w"] {
+            chmod(home.appending(path: path).path, 0o700)
+        }
+        try? FileManager.default.removeItem(at: base)
+    }
+
+    @discardableResult
+    func file(_ path: String, size: Int) throws -> Int64 {
+        let url = base.appending(path: path)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(repeating: 3, count: size).write(to: url)
+        var info = stat()
+        try #require(lstat(url.path, &info) == 0)
+        return info.st_blocks * 512
+    }
+}
+
+struct CoverageTests {
+    @Test func attributesAreasToTerritoriesAndCountsEachByteOnce() async throws {
+        let f = try CoverageFixture()
+        let trees = try f.file("home/.codex/worktrees/a/main.swift", size: 8_000)
+        let database = try f.file("home/.codex/thread.sqlite", size: 6_000)
+        let cache = try f.file("home/Library/Caches/Foo/big", size: 100_000)
+        let linked = try f.file("home/Library/Caches/Bar/blob", size: 40_000)
+        try FileManager.default.linkItem(
+            at: f.base.appending(path: "home/Library/Caches/Bar/blob"),
+            to: f.base.appending(path: "home/Library/Caches/Bar/copy"))
+        let repo = try f.file("home/Developer/Code/Repos/Y/.claude/worktrees/x/f", size: 50_000)
+        let loose = try f.file("home/notes.txt", size: 1_000)
+        let pytest = try f.file("T/pytest-of-me/pytest-1/t", size: 2_000)
+        let mine = try f.file("shared/mine", size: 3_000)
+        try f.file("outside/huge", size: 300_000)
+        try FileManager.default.createSymbolicLink(
+            at: f.home.appending(path: "link"), withDestinationURL: f.base.appending(path: "outside"))
+        let secret = try f.file("home/Secret/hidden", size: 9_000)
+        try #require(chmod(f.home.appending(path: "Secret").path, 0) == 0)
+        let total = trees + database + cache + linked + repo + loose + pytest + mine
+
+        let plain = try await CoverageReport.measure(
+            f.context, rules: [], shared: f.shared, fullDiskAccess: true)
+        #expect(plain.measured == total)
+        #expect(plain.explained == trees + database)
+        #expect(plain.complete && plain.fullDiskAccess && plain.unreadableOmitted == 0)
+        let plainAreas = Dictionary(uniqueKeysWithValues: plain.areas.map { ($0.path, $0) })
+        // Storage locations explain bytes without any rule.
+        #expect(plainAreas[f.home.appending(path: ".codex/worktrees/a").path]?.explained == trees)
+        #expect(plain.areas.map(\.explained).reduce(0, +) == plain.explained)
+        #expect(plain.unreadable == [f.home.appending(path: "Secret").path])
+        #expect(plain.used > 0 && plain.free > 0)
+        #expect(secret > 0)
+
+        let rules = [
+            TerritoryRule(
+                id: "repo-trees", paths: [f.home.appending(path: "Developer/Code/Repos/Y/.claude/worktrees")]),
+            TerritoryRule(id: "pytest", paths: [f.temporary.appending(path: "pytest-of-me")]),
+            TerritoryRule(id: "caches", paths: [f.home.appending(path: "Library/Caches/Foo")]),
+        ]
+        let report = try await CoverageReport.measure(
+            f.context, rules: rules, shared: f.shared, fullDiskAccess: true)
+        #expect(report.measured == total)
+        #expect(report.explained == trees + database + repo + pytest + cache)
+        let areas = Dictionary(uniqueKeysWithValues: report.areas.map { ($0.path, $0) })
+        #expect(areas[f.home.appending(path: "Library/Caches/Foo").path]?.rules == ["caches"])
+        #expect(areas[f.home.appending(path: "Library/Caches/Foo").path]?.explained == cache)
+        #expect(areas[f.home.appending(path: "Library/Caches/Bar").path]?.rules == [])
+        #expect(areas[f.home.appending(path: "Library/Caches/Bar").path]?.bytes == linked)
+        #expect(areas[f.home.appending(path: "Library/Caches/Bar").path]?.explained == 0)
+        #expect(areas[f.home.appending(path: "Developer/Code/Repos/Y").path]?.rules == ["repo-trees"])
+        #expect(areas[f.home.appending(path: "Developer/Code/Repos/Y").path]?.explained == repo)
+        #expect(areas[f.temporary.appending(path: "pytest-of-me").path]?.rules == ["pytest"])
+        #expect(report.areas.map(\.explained).reduce(0, +) == report.explained)
+        #expect(report.areas.map(\.bytes).reduce(0, +) == total)
+        #expect(report.areas.map(\.bytes) == report.areas.map(\.bytes).sorted(by: >))
+    }
+
+    @Test func skipsPromptingFoldersWithoutFullDiskAccessAndFoldsDeniedPaths() async throws {
+        let f = try CoverageFixture()
+        let open = try f.file("home/notes.txt", size: 1_000)
+        try f.file("home/Desktop/a", size: 50_000)
+        try f.file("home/Documents/b", size: 50_000)
+        try f.file("home/Library/Containers/com.example.app/Data/c", size: 50_000)
+        try f.file("home/Library/Mail/V10/m", size: 10)
+        try f.file("home/Library/Mail b/m", size: 10)
+        try f.file("home/Data/x/y/z/w/v/deep", size: 10)
+        for path in ["Library/Mail", "Library/Mail b", "Data/x/y/z/w"] {
+            try #require(chmod(f.home.appending(path: path).path, 0) == 0)
+        }
+        let report = try await CoverageReport.measure(
+            f.context, rules: [], shared: f.shared, fullDiskAccess: false)
+        #expect(report.measured == open)
+        #expect(!report.fullDiskAccess)
+        let home = f.home.path
+        #expect(
+            report.unreadable == [
+                home + "/Desktop", home + "/Documents", home + "/Library/Containers", home + "/Library/Mail",
+                home + "/Library/Mail b", home + "/Data/x/y/z",
+            ])
+        let granted = try await CoverageReport.measure(
+            f.context, rules: [], shared: f.shared, fullDiskAccess: true)
+        #expect(granted.measured > open + 150_000)
+        #expect(granted.unreadable == [home + "/Library/Mail", home + "/Library/Mail b", home + "/Data/x/y/z"])
+    }
+
+    @Test func marksTheReportIncompleteBelowTheDepthLimit() async throws {
+        let f = try CoverageFixture()
+        try f.file("home/" + String(repeating: "d/", count: 258) + "leaf", size: 10)
+        let report = try await CoverageReport.measure(
+            f.context, rules: [], shared: f.shared, fullDiskAccess: true)
+        #expect(!report.complete)
+    }
+
+    @Test func stopsWhenCancelled() async throws {
+        let f = try CoverageFixture()
+        for i in 0..<200 { try f.file("home/d\(i)/f", size: 10) }
+        let context = f.context
+        let shared = f.shared
+        let task = Task {
+            try await CoverageReport.measure(context, rules: [], shared: shared, fullDiskAccess: true)
+        }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
+    /// Timing only, read-only: `MUTX_BENCH=real swift test --filter realHome` measures this Mac's home and temporary folders.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MUTX_BENCH"] == "real")) func realHome()
+        async throws
+    {
+        let context = TidyContext(
+            home: FileManager.default.homeDirectoryForCurrentUser,
+            temporary: StorageLocation.physical(FileManager.default.temporaryDirectory), now: Date(),
+            liveness: Liveness(holders: [], programs: [], complete: true), policy: TidyPolicy(),
+            projectFolders: [])
+        let start = Date()
+        let report = try await CoverageReport.measure(context, rules: [])
+        print("COVERAGE full disk access \(report.fullDiskAccess), complete \(report.complete)")
+        let gib = { (bytes: Int64) in String(format: "%.1f GiB", Double(bytes) / 1_073_741_824) }
+        print(
+            "COVERAGE \(String(format: "%.1f", Date().timeIntervalSince(start))) s, measured \(gib(report.measured)),"
+                + " explained \(gib(report.explained)) (\(String(format: "%.1f", report.ratio * 100)) %),"
+                + " used \(gib(report.used)), free \(gib(report.free)), \(report.areas.count) areas,"
+                + " \(report.unreadable.count) unreadable")
+        for area in report.areas {
+            print("COVERAGE area", gib(area.bytes), "explained", gib(area.explained), area.rules, area.path)
+        }
+        for path in report.unreadable { print("COVERAGE unreadable", path) }
+        print("COVERAGE unreadable omitted \(report.unreadableOmitted)")
+    }
+}

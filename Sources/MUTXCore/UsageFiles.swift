@@ -30,6 +30,8 @@ struct UsageFiles {
     let now: Date
     var files = Cache()
     var skipped = 0
+    /// Codex logs last written before the window, read only if a fork in the window needs its parent's counters.
+    private var stale: [(path: [String], version: Version)] = []
 
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
 
@@ -58,12 +60,49 @@ struct UsageFiles {
                     if errno != ENOENT { skipped += 1 }
                     continue
                 }
-                try visit(root, provider: provider, since: since, depth: 0)
+                try visit(root, provider: provider, since: since, path: ["." + provider.rawValue, name])
             }
+        }
+        try readParents(home: fd, since: since)
+    }
+
+    /// Newest first, until every fork in the window has its parent or no stale log is left.
+    private mutating func readParents(home: Int32, since: Date) throws {
+        var sessions = Set(files.values.lazy.filter { $0.provider == .codex }.map(\.session))
+        var wanted = Set(files.values.compactMap { $0.fork?.parent }).subtracting(sessions)
+        stale.sort {
+            ($0.version.modified, $0.version.nanoseconds) > ($1.version.modified, $1.version.nanoseconds)
+        }
+        for entry in stale where !wanted.isEmpty {
+            guard let file = Self.reopen(entry.path, from: home) else {
+                skipped += 1
+                continue
+            }
+            defer { close(file) }
+            guard
+                let log = try load(
+                    file, name: entry.path.last!, provider: .codex, since: since, listed: entry.version)
+            else { continue }
+            sessions.insert(log.session)
+            wanted.remove(log.session)
+            if let parent = log.fork?.parent, !sessions.contains(parent) { wanted.insert(parent) }
         }
     }
 
-    private mutating func visit(_ fd: Int32, provider: AgentProvider, since: Date, depth: Int) throws {
+    private static func reopen(_ path: [String], from home: Int32) -> Int32? {
+        var fd = dup(home)
+        for (offset, name) in path.enumerated() {
+            let last = offset == path.count - 1
+            let next = openat(fd, name, last ? O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK : directoryFlags)
+            close(fd)
+            guard next >= 0 else { return nil }
+            fd = next
+        }
+        return fd
+    }
+
+    private mutating func visit(_ fd: Int32, provider: AgentProvider, since: Date, path: [String]) throws {
+        let depth = path.count - 2
         guard depth <= 64, let folder = fdopendir(fd) else {
             close(fd)
             skipped += 1
@@ -99,12 +138,17 @@ struct UsageFiles {
                     skipped += 1
                     continue
                 }
-                try visit(child, provider: provider, since: since, depth: depth + 1)
+                try visit(child, provider: provider, since: since, path: path + [name])
             case Int(S_IFREG) where name.hasSuffix(".jsonl"):
                 let listed = Version(provider, info)
                 if files[listed] != nil { continue }
                 if let cached = previous[listed], cached.since <= since, cached.limits.covers(now) {
                     files[listed] = cached
+                    continue
+                }
+                // Every event in a log precedes its last write, so nothing in it can fall inside the window.
+                if modifiedDate(info) < since {
+                    if provider == .codex { stale.append((path + [name], listed)) }
                     continue
                 }
                 let file = openat(fd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
@@ -113,24 +157,35 @@ struct UsageFiles {
                     continue
                 }
                 defer { close(file) }
-                guard fstat(file, &info) == 0, Int(info.st_mode) & Int(S_IFMT) == Int(S_IFREG) else {
-                    skipped += 1
-                    continue
-                }
-                // An active transcript may have grown between listing and opening.
-                let version = Version(provider, info)
-                var log = UsageLog(provider: provider, name: name, since: since, now: now)
-                if try log.read(file, size: version.size) {
-                    files[version] = log
-                } else {
-                    skipped += 1
-                }
+                _ = try load(file, name: name, provider: provider, since: since, listed: nil)
             case Int(S_IFLNK):
                 skipped += 1
             default:
                 break
             }
         }
+    }
+
+    /// Reads an opened log, which must still be the listed file when `listed` is given.
+    private mutating func load(
+        _ file: Int32, name: String, provider: AgentProvider, since: Date, listed: Version?
+    ) throws -> UsageLog? {
+        var info = stat()
+        guard fstat(file, &info) == 0, Int(info.st_mode) & Int(S_IFMT) == Int(S_IFREG),
+            listed.map({ $0.device == info.st_dev && $0.inode == info.st_ino }) != false
+        else {
+            skipped += 1
+            return nil
+        }
+        // An active transcript may have grown between listing and opening.
+        let version = Version(provider, info)
+        var log = UsageLog(provider: provider, name: name, since: since, now: now)
+        guard try log.read(file, size: version.size) else {
+            skipped += 1
+            return nil
+        }
+        files[version] = log
+        return log
     }
 }
 

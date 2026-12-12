@@ -99,6 +99,7 @@ extension InventoryRoot {
 extension Inventory {
     /// Call immediately before the action. A candidate is tied to both its original parent and its inode.
     public static func validate(_ candidate: InventoryCandidate, now: Date = Date()) throws -> URL {
+        guard !insideGitWorkTree(candidate.root.url) else { throw POSIXError(.EPERM) }
         let (fd, key) = try openRoot(candidate.root.url)
         defer { close(fd) }
         var info = stat()
