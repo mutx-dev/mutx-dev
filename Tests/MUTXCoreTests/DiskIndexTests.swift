@@ -123,8 +123,10 @@ struct DiskIndexTests {
         try handle.close()
         try f.write("T/new/deeper/file", bytes: 20_000)
         let (index, status) = try f.open()
-        #expect(status.rebuilt == nil)
-        #expect(status.applied.reread >= 1)
+        // FSEvents drops events when the volume is busier than it can record; then the index must start over.
+        let replayed = status.rebuilt == nil
+        #expect(replayed || status.rebuilt == "FSEvents lost events", "\(status.rebuilt ?? "")")
+        #expect(!replayed || status.applied.reread >= 1)
         #expect(f.indexed(index) == f.bruteForce())
         #expect(
             same(
@@ -146,7 +148,7 @@ struct DiskIndexTests {
         try FileManager.default.removeItem(at: f.url("home/gone"))
         try FileManager.default.moveItem(at: f.url("home/from/moved"), to: f.url("home/to/moved"))
         let (index, status) = try f.open()
-        #expect(status.rebuilt == nil)
+        #expect(status.rebuilt == nil || status.rebuilt == "FSEvents lost events", "\(status.rebuilt ?? "")")
         #expect(index.walk(f.url("home/gone"), limit: .max) == nil)
         #expect(index.walk(f.url("home/from/moved"), limit: .max) == nil)
         #expect(
