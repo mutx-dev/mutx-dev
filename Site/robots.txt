@@ -1,2 +1,4 @@
 User-agent: *
 Allow: /
+
+Sitemap: https://mutx.dev/sitemap.xml

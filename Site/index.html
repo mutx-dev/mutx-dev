@@ -4,22 +4,45 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>MUTX for Mac — Clean up after your agents</title>
-  <meta name="description" content="MUTX removes what coding agents leave on your Mac: landed worktrees, /tmp workspaces, test folders and caches. Fixed rules, no model, nothing in use, and Undo for every step.">
+  <meta name="description" content="Free Mac app that cleans up after Codex, Claude Code, Cursor and T3 Code: landed git worktrees, /tmp workspaces, test folders and caches. Fixed rules, no tokens, nothing in use is touched, and Undo for every step.">
   <meta name="theme-color" content="#f6f5f0">
   <meta property="og:title" content="MUTX for Mac — Clean up after your agents">
   <meta property="og:description" content="Agents leave worktrees, temp folders and caches behind. MUTX tidies them with fixed rules, skips anything in use and can undo every step.">
   <meta property="og:type" content="website">
+  <meta property="og:site_name" content="MUTX">
   <meta property="og:url" content="https://mutx.dev/">
   <meta property="og:image" content="https://mutx.dev/share.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="MUTX for Mac. Test changes together.">
+  <meta property="og:image:alt" content="MUTX for Mac. Clean up after your agents. Removes the worktrees, /tmp folders and caches agents leave behind.">
+  <meta property="og:image:type" content="image/png">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image:alt" content="MUTX for Mac. Clean up after your agents.">
   <link rel="canonical" href="https://mutx.dev/">
   <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon.png">
   <link rel="preload" href="/fonts/Geist.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/style.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "MUTX",
+    "url": "https://mutx.dev/",
+    "description": "MUTX removes the git worktrees, /tmp workspaces, test folders and caches that coding agents leave on a Mac, using fixed rules instead of a model. It skips anything in use and can undo every step.",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "macOS 14 or later",
+    "softwareVersion": "2.1.0",
+    "downloadUrl": "https://mutx.dev/download/macos",
+    "installUrl": "https://mutx.dev/download/macos",
+    "releaseNotes": "https://mutx.dev/download/macos/release-notes",
+    "image": "https://mutx.dev/share.png",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "isAccessibleForFree": true,
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+    "codeRepository": "https://github.com/mutx-dev/mutx-dev"
+  }
+  </script>
   <script defer src="/site.js"></script>
 </head>
 <body>
@@ -67,23 +90,18 @@
           <p>Agents can call the same engine through <code>mutx --tidy</code>, a session-end hook or MCP. They can act only on automatic rules or on a plan you approved.</p>
         </details>
         <details>
-          <summary>What can I check?</summary>
-          <p>Pick branches or worktrees from a Git project. MUTX combines them in a temporary folder, including any local edits you select. You can inspect the diff or run a command you trust. Your branches stay put.</p>
-          <p>Turn on failure isolation for up to six inputs. If the combined check fails, MUTX tests the base, individual changes and pairs until it finds a failure. You can then try leaving out each change in turn.</p>
+          <summary>Does it work with Codex, Claude Code, Cursor and T3 Code?</summary>
+          <p>Yes. MUTX recognizes the worktrees and temporary folders each of them creates, and respects T3 Code threads that are still running. Worktrees made by hand count too. Keep working in whatever you use.</p>
+          <p>MUTX doesn’t launch or direct agents and needs no AI account or API key. With <a href="https://getbollard.pages.dev/">Bollard</a> running, it also skips any folder a dev server is using.</p>
         </details>
         <details>
-          <summary>Can I use it alongside T3 Code?</summary>
-          <p>Yes. Keep working in T3 Code, Codex, Claude Code or your editor. MUTX picks up new Git worktrees and can test their changes together. It works with hand-written code too.</p>
-          <p>MUTX doesn’t launch or direct agents. It needs no AI account or API key.</p>
-        </details>
-        <details>
-          <summary>How do I add my projects?</summary>
-          <p>Choose <b>Find my projects</b> and select your code folders. MUTX groups repositories with their worktrees and watches for new ones. To open just one project, press ⌘O.</p>
-          <p>Connect GitHub through the optional GitHub CLI to browse and clone selected repositories.</p>
+          <summary>Can I still test branches together?</summary>
+          <p>Yes. Choose <b>Projects</b>, pick branches or worktrees, and MUTX combines them in a temporary folder, including any local edits you select. Inspect the diff or run a command you trust. Your branches stay put.</p>
+          <p>Turn on failure isolation for up to six inputs. If the combined check fails, MUTX tests the base, individual changes and pairs until it finds the failure.</p>
         </details>
         <details id="privacy">
           <summary>What stays on my Mac?</summary>
-          <p>Everything runs locally and offline, with no telemetry. MUTX stores settings, folder paths and a journal of what it tidied, never file contents. If you connect GitHub, its CLI requests a repository list and clones only what you select.</p>
+          <p>Everything runs locally and offline, with no telemetry. The hourly job makes no network calls. MUTX stores settings, folder paths and a journal of what it tidied, never file contents. If you connect GitHub, its CLI requests a repository list and clones only what you select.</p>
           <p>Checks run with your permissions and can access other files and the network. Only run code you trust. See the <a href="/docs">guide</a> for details.</p>
         </details>
       </div>
