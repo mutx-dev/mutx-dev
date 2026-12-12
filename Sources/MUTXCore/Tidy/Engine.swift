@@ -3,7 +3,7 @@ import Foundation
 /// Runs rules and applies plans. Owner: engine. Skeleton until the executor lands.
 package enum TidyEngine {
     /// Every rule MUTX ships, in display order.
-    package static var rules: [any TidyRule] { [] }
+    package static var rules: [any TidyRule] { agentRules + worktreeRules + toolchainRules }
 
     package static func rule(_ id: String) -> (any TidyRule)? { rules.first { $0.id == id } }
 
