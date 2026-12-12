@@ -120,7 +120,7 @@ package struct StorageSnapshot: Sendable {
     package let sizes: [String: Int64]
     private let groups: [String: StorageGroup]
 
-    /// `completed` receives each row as soon as it and every earlier location are measured.
+    /// `completed` receives each row as soon as it is measured; see `Inventory.scan` for the order.
     package init(
         at date: Date, locations: [StorageLocation],
         disk: URL = FileManager.default.homeDirectoryForCurrentUser,
@@ -188,7 +188,7 @@ extension InventorySummary {
     package func modified(in bins: [Date], through end: Date) -> [Int64] {
         var values = [Int64](repeating: 0, count: bins.count)
         guard let first = bins.first else { return values }
-        for (hour, bytes) in buckets where hour >= first && hour <= end {
+        for (hour, bytes) in buckets where hour >= first && hour < end {
             var low = 0
             var high = bins.count - 1
             while low < high {

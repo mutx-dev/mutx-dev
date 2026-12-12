@@ -14,6 +14,7 @@ package struct TreeStats: Sendable, Hashable {
     package init() {}
 
     /// Walk `url` with fts (physical, one device). Stops at `limit` entries or `deadline`, marking the result incomplete.
+    /// Cloud-only folders are skipped and nothing is downloaded: their contents take no local space.
     package static func measure(_ url: URL, limit: Int = 5_000_000, deadline: Date? = nil) -> TreeStats {
         var stats = TreeStats()
         let path = url.path
@@ -22,6 +23,14 @@ package struct TreeStats: Sendable, Hashable {
             return stats
         }
         var seen = Set<UInt64>()
+        let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
+        setiopolicy_np(
+            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+        defer {
+            if previous >= 0 {
+                setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, previous)
+            }
+        }
         let options = FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR
         let paths = [strdup(path), nil]
         defer { free(paths[0]) }
@@ -47,6 +56,7 @@ package struct TreeStats: Sendable, Hashable {
             default: break
             }
             guard let st = entry.pointee.fts_statp?.pointee else { continue }
+            if info == FTS_D && st.st_flags & UInt32(SF_DATALESS) != 0 { fts_set(stream, entry, FTS_SKIP) }
             let modified = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
             if stats.newest.map({ modified > $0 }) ?? true { stats.newest = modified }
             if st.st_nlink > 1 && (st.st_mode & S_IFMT) != S_IFDIR {

@@ -87,6 +87,7 @@ public struct InventoryProgress: Sendable {
     /// Measured so far in that root. Hard-linked files are added when the root finishes.
     public let bytes: Int64
     public let entries: Int
+    /// Roots delivered so far, in any order.
     public let finished: Int
     public let total: Int
 }
@@ -110,8 +111,9 @@ public enum Inventory {
     }
 
     /// Walks roots and large subtrees concurrently. `observe` runs on the calling thread at least every quarter second.
-    /// `completed` delivers each root's final summary, in root order, as soon as it and every earlier root are done:
-    /// a hard-linked file counts toward the first root, and the first path within it, that contains it.
+    /// `completed` delivers each root's final summary on the calling thread as soon as it is done. A hard-linked file
+    /// counts toward the first root, and the first path within it, that contains it, so a root holding hard-linked
+    /// files waits for every earlier root.
     public static func scan(
         _ roots: [InventoryRoot], now: Date = Date(), workers: Int = workers,
         observe: (InventoryProgress) -> Void, completed: (InventorySummary) -> Void
@@ -137,13 +139,19 @@ public enum Inventory {
             else { continue }
             scan.start(index)
         }
+        var delivered = Array(repeating: false, count: roots.count)
+        var finished = 0
+        // The earliest root not yet delivered.
         var next = 0
         var reported = Date.distantPast
         func deliver() {
-            while next < roots.count, let part = scan.finished(next) {
-                results[next] = scan.summary(next, part, into: results[next])
-                completed(results[next])
-                next += 1
+            for index in next..<roots.count where !delivered[index] {
+                guard let part = scan.finished(index, inOrder: index == next) else { continue }
+                results[index] = scan.summary(index, part, into: results[index])
+                completed(results[index])
+                delivered[index] = true
+                finished += 1
+                while next < roots.count && delivered[next] { next += 1 }
             }
         }
         func report() {
@@ -151,7 +159,8 @@ public enum Inventory {
             let (bytes, entries) = scan.progress(next)
             observe(
                 InventoryProgress(
-                    root: roots[next].id, bytes: bytes, entries: entries, finished: next, total: roots.count))
+                    root: roots[next].id, bytes: bytes, entries: entries, finished: finished, total: roots.count
+                ))
             reported = Date()
         }
         report()
@@ -163,9 +172,9 @@ public enum Inventory {
             { unit in Walker(scan, unit: unit).run() },
             tick: {
                 try Task.checkCancellation()
-                let before = next
+                let before = finished
                 deliver()
-                if next != before || Date().timeIntervalSince(reported) >= 0.25 { report() }
+                if finished != before || Date().timeIntervalSince(reported) >= 0.25 { report() }
             })
         try Task.checkCancellation()
         deliver()
@@ -173,7 +182,9 @@ public enum Inventory {
         return results
     }
 
-    /// `archon-a.Xy12Z9` and `archon-b` share `archon-*`; Python's `tmpk3j_x9w` names share `tmp*`.
+    /// Generated parts of a name become `*`: `archon-queue-17` and `archon-queue-9` share `archon-queue-*`, mktemp's
+    /// `receipt.zJchUa` is `receipt.*` and Python's `tmpk3j_x9w` is `tmp*`. Names without generated parts, such as
+    /// `com.apple.Safari` or `node-compile-cache`, stay whole.
     static func family(_ name: String) -> String {
         let rest = name.utf8.dropFirst(3)
         if name.hasPrefix("tmp"), rest.count >= 6,
@@ -181,20 +192,63 @@ public enum Inventory {
         {
             return "tmp*"
         }
-        guard let mark = name.firstIndex(where: { $0 == "-" || $0 == "." || $0 == "_" }), mark > name.startIndex
-        else { return name }
-        return name[...mark] + "*"
+        var family = ""
+        var segment = ""
+        var starred = false
+        func close() {
+            if generated(segment) {
+                // Adjacent generated parts collapse into one `*`, dropping the separator between them.
+                if starred { family.removeLast() } else { family += "*" }
+                starred = true
+            } else {
+                family += segment
+                starred = false
+            }
+            segment = ""
+        }
+        for character in name {
+            if character == "-" || character == "." || character == "_" {
+                close()
+                family.append(character)
+            } else {
+                segment.append(character)
+            }
+        }
+        close()
+        return family
     }
 
-    /// Review never offers files from a Git work tree: they may be tracked.
+    /// Digits, or mktemp's mixed-case letters such as `QHUawb`. Words and Title-case names are not generated.
+    private static func generated(_ segment: String) -> Bool {
+        let bytes = segment.utf8
+        if bytes.contains(where: { (48...57).contains($0) }) { return true }
+        let upper = bytes.filter { (65...90).contains($0) }.count
+        let title = upper == 1 && bytes.first.map { (65...90).contains($0) } == true
+        return (6...10).contains(bytes.count) && upper > 0 && upper < bytes.count && !title
+    }
+
+    /// Review never offers files from a Git work tree: they may be tracked. That includes a work tree whose
+    /// repository lives elsewhere, such as a bare dotfiles repository beside it that tracks home.
     static func insideGitWorkTree(_ url: URL) -> Bool {
         var path = url.path
         while path.count > 1 {
             var info = stat()
-            if lstat(path + "/.git", &info) == 0 { return true }
+            if lstat(path + "/.git", &info) == 0 || holdsBareRepository(path) { return true }
             path = (path as NSString).deletingLastPathComponent
         }
         return false
+    }
+
+    /// A hidden direct child with Git's `HEAD` file and `objects` folder.
+    private static func holdsBareRepository(_ path: String) -> Bool {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: path) else { return false }
+        return names.contains { name in
+            guard name.hasPrefix("."), name != ".git" else { return false }
+            var head = stat()
+            var objects = stat()
+            return lstat(path + "/" + name + "/HEAD", &head) == 0 && head.st_mode & S_IFMT == S_IFREG
+                && lstat(path + "/" + name + "/objects", &objects) == 0 && objects.st_mode & S_IFMT == S_IFDIR
+        }
     }
 }
 
@@ -330,7 +384,8 @@ private final class Part {
     var candidates = Largest<InventoryCandidate>(1_000)
     var candidateCount = 0
     var candidateBytes: Int64 = 0
-    var links: [LinkUse] = []
+    /// The first path of each hard-linked inode met in this part.
+    var links: [DiskKey: LinkUse] = [:]
     var issues: [String] = []
 
     func record(_ issue: String) {
@@ -356,7 +411,7 @@ private final class Part {
         candidates.merge(other.candidates)
         candidateCount += other.candidateCount
         candidateBytes += other.candidateBytes
-        links += other.links
+        for (key, use) in other.links where links[key].map({ use.path < $0.path }) ?? true { links[key] = use }
         other.issues.forEach(record)
     }
 }
@@ -385,7 +440,7 @@ private final class Scan: @unchecked Sendable {
     private var outstanding: [Int]
     private var bytes: [Int64]
     private var entries: [Int]
-    private var linkUses = 0
+    private var linked = Set<DiskKey>()
     /// Read and written only on the calling thread, in root order.
     private var claimed = Set<DiskKey>()
 
@@ -438,18 +493,20 @@ private final class Scan: @unchecked Sendable {
         lock.withLock { (bytes[index], entries[index]) }
     }
 
-    /// False once the scan has deferred too many hard links to keep in memory.
-    func admitLink() -> Bool {
+    /// False for a new inode once the scan has deferred too many distinct hard-linked inodes to keep in memory.
+    func admitLink(_ key: DiskKey) -> Bool {
         lock.withLock {
-            linkUses += 1
-            return linkUses <= 200_000
+            linked.contains(key) || (linked.count < 200_000 && linked.insert(key).inserted)
         }
     }
 
-    /// The merged part of a root whose every unit is done, handed over once.
-    func finished(_ index: Int) -> Part? {
+    /// The merged part of a root whose every unit is done, handed over once. Out of order only without hard links,
+    /// which an earlier root may claim.
+    func finished(_ index: Int, inOrder: Bool) -> Part? {
         lock.withLock {
-            guard outstanding[index] == 0, let part = parts[index] else { return nil }
+            guard outstanding[index] == 0, let part = parts[index], inOrder || part.links.isEmpty else {
+                return nil
+            }
             parts[index] = nil
             return part
         }
@@ -458,7 +515,7 @@ private final class Scan: @unchecked Sendable {
     func summary(_ index: Int, _ part: Part, into initial: InventorySummary) -> InventorySummary {
         var summary = initial
         let root = roots[index]
-        for use in part.links.sorted(by: { $0.path < $1.path }) where claimed.insert(use.key).inserted {
+        for use in part.links.values where claimed.insert(use.key).inserted {
             part.total.add(use.tally)
             part.hours[use.hour, default: 0] += use.tally.bytes
             if let child = use.child { part.slot(\.children, child).tally.add(use.tally) }
@@ -696,15 +753,16 @@ private final class Walker {
         let tally = Tally(bytes: info.st_blocks * 512, count: 1, latest: modifiedDate(info))
         let hour = Int((Double(info.st_mtimespec.tv_sec) / 3600).rounded(.down))
         if info.st_nlink > 1 {
-            guard scan.admitLink() else {
+            let key = DiskKey(info)
+            let path = folder.path + "/" + name
+            if let kept = part.links[key], kept.path <= path { return }
+            guard scan.admitLink(key) else {
                 part.record("Skipped additional hard-linked files after 200,000 distinct inodes.")
                 return
             }
-            part.links.append(
-                LinkUse(
-                    key: DiskKey(info), path: folder.path + "/" + name, tally: tally, hour: hour,
-                    child: folder.child?.0, group: folder.group?.0, item: folder.showChildren,
-                    topLevel: folder.depth == 0))
+            part.links[key] = LinkUse(
+                key: key, path: path, tally: tally, hour: hour, child: folder.child?.0, group: folder.group?.0,
+                item: folder.showChildren, topLevel: folder.depth == 0)
             return
         }
         unreported.bytes += tally.bytes
@@ -734,8 +792,9 @@ private final class Walker {
         return fstatat(fd, ".git", &info, AT_SYMLINK_NOFOLLOW) == 0
     }
 
+    /// An entry removed after its folder was listed is gone, not unmeasured; busy temporary folders do this constantly.
     private func accessIssue(_ name: String, _ code: Int32) {
-        guard part.issues.count < 6 else { return }
+        guard part.issues.count < 6, code != ENOENT else { return }
         part.record("\(name) — \(POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO).localizedDescription)")
     }
 

@@ -6,12 +6,16 @@ package struct CoverageReport: Sendable {
     package struct Area: Sendable, Identifiable, Hashable {
         package let path: String
         package let bytes: Int64
-        /// The rule ids whose territory contains this area; empty means unexplained.
+        /// Bytes of this area inside a rule's territory or a storage location.
+        package let explained: Int64
+        /// Rules whose territory contains this area or lies inside it. A rule listed here may explain none of
+        /// its bytes, and storage locations explain bytes without a rule; `explained` says how much is covered.
         package let rules: [String]
         package var id: String { path }
-        package init(path: String, bytes: Int64, rules: [String]) {
+        package init(path: String, bytes: Int64, explained: Int64 = 0, rules: [String]) {
             self.path = path
             self.bytes = bytes
+            self.explained = explained
             self.rules = rules
         }
     }
@@ -21,16 +25,24 @@ package struct CoverageReport: Sendable {
     package let free: Int64
     /// Bytes measured under home, `$TMPDIR` and `/private/tmp`.
     package let measured: Int64
-    /// Bytes inside some rule's territory.
+    /// Bytes inside some rule's territory or a storage location.
     package let explained: Int64
     /// Largest areas, explained or not, most bytes first.
     package let areas: [Area]
-    /// Paths that could not be read (permissions, TCC), so the report never overstates coverage.
+    /// Folders that could not be read, cut to area depth (four levels below home), shallowest first, so the report never
+    /// overstates coverage. Without Full Disk Access this includes the folders MUTX skips because reading them would
+    /// ask for permission, such as Desktop, Documents and other apps' containers.
     package let unreadable: [String]
+    /// Unreadable folders left out of `unreadable` by its limit of 50.
+    package let unreadableOmitted: Int
+    /// Whether the walk could read folders that need Full Disk Access.
+    package let fullDiskAccess: Bool
+    /// False when folders deeper than 256 levels were skipped.
+    package let complete: Bool
 
     package init(
         date: Date, used: Int64, free: Int64, measured: Int64, explained: Int64, areas: [Area],
-        unreadable: [String]
+        unreadable: [String], unreadableOmitted: Int = 0, fullDiskAccess: Bool = true, complete: Bool = true
     ) {
         self.date = date
         self.used = used
@@ -39,18 +51,41 @@ package struct CoverageReport: Sendable {
         self.explained = explained
         self.areas = areas
         self.unreadable = unreadable
+        self.unreadableOmitted = unreadableOmitted
+        self.fullDiskAccess = fullDiskAccess
+        self.complete = complete
     }
 
     package var ratio: Double { measured > 0 ? Double(explained) / Double(measured) : 0 }
 
     /// Measure home (one filesystem, no symlinks), `$TMPDIR` and `/private/tmp`, then attribute areas to rule territories.
-    /// Bytes inside a territory or a storage location count as explained.
+    /// Bytes inside a territory or a storage location count as explained. Without Full Disk Access, folders whose
+    /// reading would show a privacy prompt are skipped and listed as unreadable, so a scan never prompts.
     package static func measure(_ context: TidyContext, rules: [any TidyRule]) async throws -> CoverageReport {
-        try await measure(context, rules: rules, shared: URL(filePath: "/private/tmp"))
+        try await measure(
+            context, rules: rules, shared: URL(filePath: "/private/tmp"),
+            fullDiskAccess: hasFullDiskAccess(home: context.home))
     }
 
-    static func measure(_ context: TidyContext, rules: [any TidyRule], shared: URL) async throws
-        -> CoverageReport
+    /// The user's privacy database opens only with Full Disk Access. Checking never shows a prompt.
+    package static func hasFullDiskAccess(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Bool {
+        let fd = open(
+            home.appending(path: "Library/Application Support/com.apple.TCC/TCC.db").path,
+            O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        close(fd)
+        return true
+    }
+
+    /// Reading these asks for permission (Files and Folders, iCloud, File Provider, App Data) unless the app has
+    /// Full Disk Access. Mail, Messages, Safari and the like fail with EPERM without asking and stay in the walk.
+    static let promptingFolders = [
+        "Desktop", "Documents", "Downloads", "Library/Mobile Documents", "Library/CloudStorage",
+        "Library/Containers", "Library/Group Containers",
+    ]
+
+    static func measure(_ context: TidyContext, rules: [any TidyRule], shared: URL, fullDiskAccess: Bool)
+        async throws -> CoverageReport
     {
         let territories = rules.flatMap { rule in
             rule.territory(in: context).map { (rule: rule.id, path: StorageLocation.physical($0).path) }
@@ -67,13 +102,15 @@ package struct CoverageReport: Sendable {
             case .shallow(let names): patterns[location.root.url.path, default: []] += names
             }
         }
+        let home = StorageLocation.physical(context.home).path
         // Areas reach four levels under home, down to single checkouts such as ~/Developer/Code/Repos/Y.
         let walk = CoverageWalk(
             roots: [
-                (StorageLocation.physical(context.home).path, 4, false),
+                (home, 4, false),
                 (StorageLocation.physical(context.temporary).path, 1, true),
                 (StorageLocation.physical(shared).path, 1, true),
-            ], known: known, patterns: patterns)
+            ], known: known, patterns: patterns,
+            skipped: fullDiskAccess ? [] : Set(promptingFolders.map { home + "/" + $0 }))
         let found = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 Thread { continuation.resume(with: Result { try walk.run() }) }.start()
@@ -86,22 +123,34 @@ package struct CoverageReport: Sendable {
         let block = Int64(volume.f_bsize)
         let areas = found.areas(limit: 60).map { area in
             Area(
-                path: area.path, bytes: area.bytes,
+                path: area.path, bytes: area.bytes, explained: area.explained,
                 rules: Set(
                     territories.filter { contains($0.path, area.path) || contains(area.path, $0.path) }.map(
                         \.rule)
                 ).sorted())
         }
+        // Shallowest first, so a denied ~/Library/Mail outranks one more container; nested paths fold into a kept ancestor.
+        var kept = Set<String>()
         var unreadable = [String]()
-        for path in found.unreadable.sorted() where unreadable.count < 50 {
-            if let last = unreadable.last, contains(last, path) { continue }
+        let depth = { (path: String) in path.utf8.count { $0 == 47 } }
+        for path in found.unreadable.sorted(by: { (depth($0), $0) < (depth($1), $1) }) {
+            var ancestor = path
+            var covered = false
+            while !covered, ancestor.count > 1 {
+                covered = kept.contains(ancestor)
+                ancestor = (ancestor as NSString).deletingLastPathComponent
+            }
+            guard !covered else { continue }
+            kept.insert(path)
             unreadable.append(path)
         }
         return CoverageReport(
             date: context.now,
             used: measuredVolume ? (Int64(volume.f_blocks) - Int64(volume.f_bfree)) * block : 0,
             free: measuredVolume ? Int64(volume.f_bavail) * block : 0, measured: found.total.bytes,
-            explained: found.total.explained, areas: areas, unreadable: unreadable)
+            explained: found.total.explained, areas: areas, unreadable: Array(unreadable.prefix(50)),
+            unreadableOmitted: max(0, unreadable.count - 50), fullDiskAccess: fullDiskAccess,
+            complete: !found.deep)
     }
 
     /// Component-bounded: `/a/b` contains `/a/b` and `/a/b/c`, not `/a/bc`.
@@ -125,38 +174,51 @@ private final class AreaTally {
 private struct CoverageResult {
     var direct: [String: AreaTally] = [:]
     var roots: [String] = []
+    /// Denied folders, each cut to its root's area depth.
     var unreadable: Set<String> = []
     var total = AreaTally()
+    /// Some folder was deeper than the walk follows.
+    var deep = false
 
     /// Splits every area holding at least 1 % of the bytes into its sub-areas, then keeps the largest `limit`.
-    func areas(limit: Int) -> [(path: String, bytes: Int64)] {
-        var subtree = [String: Int64]()
+    func areas(limit: Int) -> [(path: String, bytes: Int64, explained: Int64)] {
+        var subtree = [String: AreaTally]()
         var children = [String: Set<String>]()
+        func add(_ tally: AreaTally, to path: String) {
+            if let found = subtree[path] {
+                found.add(tally)
+            } else {
+                let created = AreaTally()
+                created.add(tally)
+                subtree[path] = created
+            }
+        }
         for (path, tally) in direct {
-            subtree[path, default: 0] += tally.bytes
+            add(tally, to: path)
             var current = path
             while !roots.contains(current) {
                 let parent = (current as NSString).deletingLastPathComponent
                 guard parent != current else { break }
                 children[parent, default: []].insert(current)
-                subtree[parent, default: 0] += tally.bytes
+                add(tally, to: parent)
                 current = parent
             }
         }
-        // (path, bytes, splittable): a split area keeps its own files as a remainder that can't split again.
-        var areas = roots.map { ($0, subtree[$0] ?? 0, true) }
+        // A split area keeps its own files as a remainder that can't split again.
+        var areas = roots.map { (path: $0, tally: subtree[$0] ?? AreaTally(), splittable: true) }
         while true {
             guard
-                let index = areas.indices.filter({ areas[$0].2 && children[areas[$0].0] != nil })
-                    .max(by: { areas[$0].1 < areas[$1].1 }),
-                areas[index].1 * 100 >= total.bytes
+                let index = areas.indices.filter({ areas[$0].splittable && children[areas[$0].path] != nil })
+                    .max(by: { areas[$0].tally.bytes < areas[$1].tally.bytes }),
+                areas[index].tally.bytes * 100 >= total.bytes
             else { break }
-            let (path, _, _) = areas.remove(at: index)
-            areas += children[path, default: []].map { ($0, subtree[$0] ?? 0, true) }
-            if let own = direct[path]?.bytes, own > 0 { areas.append((path, own, false)) }
+            let path = areas.remove(at: index).path
+            areas += children[path, default: []].map { ($0, subtree[$0] ?? AreaTally(), true) }
+            if let own = direct[path], own.bytes > 0 { areas.append((path, own, false)) }
         }
-        return areas.filter { $0.1 > 0 }.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }.prefix(limit)
-            .map { ($0.0, $0.1) }
+        return areas.filter { $0.tally.bytes > 0 }
+            .sorted { $0.tally.bytes == $1.tally.bytes ? $0.path < $1.path : $0.tally.bytes > $1.tally.bytes }
+            .prefix(limit).map { ($0.path, $0.tally.bytes, $0.tally.explained) }
     }
 }
 
@@ -169,6 +231,8 @@ private struct CoverageUnit {
     let explained: Bool
 }
 
+private struct Stopped: Error {}
+
 /// A metadata walk of whole trees: one device, no symlinks, no mount points, no cloud-only folders, hard links once.
 private final class CoverageWalk: @unchecked Sendable {
     let roots: [(path: String, areaDepth: Int, ownedOnly: Bool)]
@@ -176,16 +240,19 @@ private final class CoverageWalk: @unchecked Sendable {
     let patterns: [String: [String]]
     /// Folders that directly contain an explained path, so other folders skip the lookup.
     let parents: Set<String>
+    /// Folders never opened, reported as unreadable instead.
+    let skipped: Set<String>
     let pool = WorkPool<CoverageUnit>(workers: Inventory.workers)
     private let lock = NSLock()
     private var result = CoverageResult()
     private var links = Set<DiskKey>()
     private var devices: [dev_t] = []
 
-    init(roots: [(String, Int, Bool)], known: Set<String>, patterns: [String: [String]]) {
+    init(roots: [(String, Int, Bool)], known: Set<String>, patterns: [String: [String]], skipped: Set<String>) {
         self.roots = roots.map { (path: $0.0, areaDepth: $0.1, ownedOnly: $0.2) }
         self.known = known
         self.patterns = patterns
+        self.skipped = skipped
         parents = Set(known.map { ($0 as NSString).deletingLastPathComponent })
     }
 
@@ -254,22 +321,29 @@ private final class CoverageWalk: @unchecked Sendable {
         let root = roots[unit.root]
         let device = devices[unit.root]
         let owner = geteuid()
+        let rootDepth = root.path.utf8.count { $0 == 47 }
         var local = CoverageResult()
+        var visited = 0
         func tally(_ area: String) -> AreaTally {
             if let found = local.direct[area] { return found }
             let created = AreaTally()
             local.direct[area] = created
             return created
         }
-        func list(_ folder: Frame) {
+        /// Records a denied folder as its ancestor at area depth, so one checkout or container stands for its insides.
+        func denied(_ path: String) {
+            let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+            local.unreadable.insert(parts.prefix(rootDepth + 1 + root.areaDepth).joined(separator: "/"))
+        }
+        func list(_ folder: Frame) throws {
             let filePatterns = patterns[folder.path] ?? []
             let lookUp = parents.contains(folder.path)
-            let failure = reader.read(folder.fd) { entry in
+            let failure = try reader.read(folder.fd) { entry in
+                visited += 1
+                if visited & 4_095 == 0 && pool.isStopped { throw Stopped() }
                 guard let name = entry.name else { return }
                 guard entry.error == 0 else {
-                    if entry.error == EACCES || entry.error == EPERM {
-                        local.unreadable.insert(folder.path + "/" + name)
-                    }
+                    if entry.error == EACCES || entry.error == EPERM { denied(folder.path + "/" + name) }
                     return
                 }
                 let info = entry.info
@@ -278,7 +352,10 @@ private final class CoverageWalk: @unchecked Sendable {
                 }
                 switch entry.type {
                 case S_IFDIR:
-                    if !entry.isMountPoint && folder.depth < 256 {
+                    guard !entry.isMountPoint else { return }
+                    if folder.depth >= 256 {
+                        local.deep = true
+                    } else {
                         folder.pending.append((name, DiskKey(info)))
                     }
                 case S_IFREG:
@@ -294,43 +371,52 @@ private final class CoverageWalk: @unchecked Sendable {
                     return
                 }
             }
-            if failure == EACCES || failure == EPERM { local.unreadable.insert(folder.path) }
+            if failure == EACCES || failure == EPERM { denied(folder.path) }
         }
         let start = Frame(
             unit.fd, path: unit.path, depth: unit.depth, area: (unit.area, tally(unit.area)),
             explained: unit.explained)
-        list(start)
         var stack = [start]
-        while let folder = stack.last, !pool.isStopped {
-            guard let (name, expected) = folder.pending.popLast() else {
-                stack.removeLast()
-                continue
+        do {
+            try list(start)
+            while let folder = stack.last, !pool.isStopped {
+                guard let (name, expected) = folder.pending.popLast() else {
+                    stack.removeLast()
+                    continue
+                }
+                let path = folder.path + "/" + name
+                if skipped.contains(path) {
+                    local.unreadable.insert(path)
+                    continue
+                }
+                let fd = openat(folder.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else {
+                    if errno == EACCES || errno == EPERM { denied(path) }
+                    continue
+                }
+                var opened = stat()
+                guard fstat(fd, &opened) == 0, DiskKey(opened) == expected else {
+                    close(fd)
+                    continue
+                }
+                let depth = folder.depth + 1
+                let area = depth <= root.areaDepth ? path : folder.area.0
+                let explained = folder.explained || (parents.contains(folder.path) && known.contains(path))
+                if pool.wantsWork {
+                    pool.add(
+                        CoverageUnit(
+                            root: unit.root, fd: fd, path: path, depth: depth, area: area, explained: explained)
+                    )
+                    continue
+                }
+                let child = Frame(
+                    fd, path: path, depth: depth,
+                    area: area == folder.area.0 ? folder.area : (area, tally(area)), explained: explained)
+                stack.append(child)
+                try list(child)
             }
-            let path = folder.path + "/" + name
-            let fd = openat(folder.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            guard fd >= 0 else {
-                if errno == EACCES || errno == EPERM { local.unreadable.insert(path) }
-                continue
-            }
-            var opened = stat()
-            guard fstat(fd, &opened) == 0, DiskKey(opened) == expected else {
-                close(fd)
-                continue
-            }
-            let depth = folder.depth + 1
-            let area = depth <= root.areaDepth ? path : folder.area.0
-            let explained = folder.explained || (parents.contains(folder.path) && known.contains(path))
-            if pool.wantsWork {
-                pool.add(
-                    CoverageUnit(
-                        root: unit.root, fd: fd, path: path, depth: depth, area: area, explained: explained))
-                continue
-            }
-            let child = Frame(
-                fd, path: path, depth: depth, area: area == folder.area.0 ? folder.area : (area, tally(area)),
-                explained: explained)
-            list(child)
-            stack.append(child)
+        } catch {
+            // Stopped: the walk was cancelled and its result is discarded.
         }
         lock.withLock {
             for (path, found) in local.direct {
@@ -342,6 +428,7 @@ private final class CoverageWalk: @unchecked Sendable {
                 result.total.add(found)
             }
             result.unreadable.formUnion(local.unreadable)
+            result.deep = result.deep || local.deep
         }
     }
 }
