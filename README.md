@@ -20,11 +20,12 @@ See the [tap instructions](https://github.com/mutx-dev/homebrew-tap#mutx-for-mac
 
 On first launch MUTX shows what it found, which permissions help, and which rules may run on their own. Then:
 
-- **Rules, not prompts.** About forty rules each know one kind of leftover and its evidence, for example a clean agent worktree whose changes are already in `main`, even after a squash merge. The same disk always gives the same plan.
+- **Rules, not prompts.** About fifty rules each know one kind of leftover and its evidence, for example a clean agent worktree whose changes are already in `main`, even after a squash merge. The same disk always gives the same plan.
 - **Safe by construction.** MUTX skips anything a process has open or uses as its working directory, anything Bollard reports as running, protected paths, iCloud folders and anything changed since it was checked. Work that exists nowhere else, such as uncommitted files, keeps a worktree. Rules that touch history only suggest.
 - **Unattended when you want it.** An hourly background job tidies what the automatic rules allow, even with the app closed. Items stay in Trash for a grace period you choose, and Undo works across restarts.
 - **For agents too.** `mutx --plan`, `--apply`, `--tidy`, `--explain` and `--undo` print text or `--json`. `MUTX --mcp` offers the same through MCP. A session-end hook can run `mutx --tidy --trigger hook --scope "$PWD"`. Agents may act only on automatic findings or on a plan a person approved.
 - **Honest coverage.** **Coverage** shows how much of your disk the rules explain, what they don't and which folders MUTX couldn't read.
+- **An index that keeps up.** MUTX walks the disk once, then follows FSEvents. On a busy M4, a first look at 172 GB took 3.2 s, level with gdu, and every look after takes about 40 ms. See the [benchmarks](docs/benchmarks).
 
 MUTX also shows storage by location and, if you turn it on, token usage and estimated API cost from your local Codex and Claude logs. Read [how tidying works](docs/tidy.md) for every rule's safety class and what each check means.
 

@@ -4,6 +4,8 @@
 
 Agents should ask MUTX what is safe to remove instead of deleting files themselves.
 
+MUTX keeps a disk index that follows FSEvents. A first look at 172 GB took 3.2 s, level with gdu; every look after takes about 40 ms. `mutx --size <path>` answers from it. Benchmarks: https://github.com/mutx-dev/mutx-dev/tree/main/docs/benchmarks
+
 ## Use from an agent
 
 `mutx` is the app's executable (`/Applications/MUTX.app/Contents/MacOS/MUTX`), which users usually symlink onto their PATH.

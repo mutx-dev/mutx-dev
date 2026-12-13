@@ -73,6 +73,56 @@
         <span class="sr" role="status"></span>
       </div>
     </section>
+    <section class="speed wrap" id="speed" aria-labelledby="speed-title">
+      <div class="speed-head">
+        <h2 id="speed-title">Fast the first time. Instant after.</h2>
+        <p>Other disk tools walk every folder each time you ask. MUTX walks once, then follows the file system’s change log, so the next answer comes from its index.</p>
+      </div>
+      <div class="stats">
+        <div><b>3.2 s</b><span>First look at 172 GB in 153,000 folders. Level with gdu, the fastest tool we tested, on 40% less CPU.</span></div>
+        <div><b>36 ms</b><span>Every look after, even right after a change. The fastest rescan took 3.0 s.</span></div>
+        <div><b>LOOKUP_NS</b><span>For a folder’s size from the resident indexer’s shared memory, without a system call.</span></div>
+      </div>
+      <div class="charts">
+        <figure>
+          <figcaption>First look <span>seconds, lower is better</span></figcaption>
+          <ol class="bars">
+          <li><span class="tool">du</span><span class="track"><span class="bar f-du"></span></span><span class="value">25.69 s</span></li>
+          <li><span class="tool">dust</span><span class="track"><span class="bar f-dust"></span></span><span class="value">5.28 s</span></li>
+          <li><span class="tool">pdu</span><span class="track"><span class="bar f-pdu"></span></span><span class="value">4.84 s</span></li>
+          <li><span class="tool">dua</span><span class="track"><span class="bar f-dua"></span></span><span class="value">3.75 s</span></li>
+          <li class="us"><span class="tool">MUTX</span><span class="track"><span class="bar f-mutx"></span></span><span class="value">3.17 s</span></li>
+          <li><span class="tool">gdu</span><span class="track"><span class="bar f-gdu"></span></span><span class="value">3.03 s</span></li>
+          </ol>
+        </figure>
+        <figure>
+          <figcaption>Looking again <span>the others have no index, so they walk the disk again</span></figcaption>
+          <ol class="bars">
+          <li><span class="tool">du</span><span class="track"><span class="bar a-du"></span></span><span class="value">25.69 s</span></li>
+          <li><span class="tool">dust</span><span class="track"><span class="bar a-dust"></span></span><span class="value">5.28 s</span></li>
+          <li><span class="tool">pdu</span><span class="track"><span class="bar a-pdu"></span></span><span class="value">4.84 s</span></li>
+          <li><span class="tool">dua</span><span class="track"><span class="bar a-dua"></span></span><span class="value">3.75 s</span></li>
+          <li><span class="tool">gdu</span><span class="track"><span class="bar a-gdu"></span></span><span class="value">3.03 s</span></li>
+          <li class="us"><span class="tool">MUTX</span><span class="track"><span class="bar a-mutx"></span></span><span class="value">36 ms</span></li>
+          </ol>
+        </figure>
+      </div>
+      <details class="table">
+        <summary>Show as a table</summary>
+        <table>
+          <thead><tr><th scope="col">Tool</th><th scope="col">First look</th><th scope="col">Looking again</th><th scope="col">CPU time</th><th scope="col">Peak memory</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">MUTX</th><td>3.17 s</td><td>36 ms</td><td>13.7 s</td><td>91 MB</td></tr>
+            <tr><th scope="row">gdu 6.0.0</th><td>3.03 s</td><td>3.03 s</td><td>23.0 s</td><td>52 MB</td></tr>
+            <tr><th scope="row">dua 3.1.1</th><td>3.75 s</td><td>3.75 s</td><td>14.8 s</td><td>28 MB</td></tr>
+            <tr><th scope="row">pdu 0.24.1</th><td>4.84 s</td><td>4.84 s</td><td>27.7 s</td><td>18 MB</td></tr>
+            <tr><th scope="row">dust 1.2.8</th><td>5.28 s</td><td>5.28 s</td><td>29.0 s</td><td>535 MB</td></tr>
+            <tr><th scope="row">du</th><td>25.69 s</td><td>25.69 s</td><td>11.0 s</td><td>16 MB</td></tr>
+          </tbody>
+        </table>
+      </details>
+      <p class="method">Medians of five runs with <a href="https://github.com/sharkdp/hyperfine">hyperfine</a> over the same folder, page cache warm, on a 14-inch MacBook Pro (M4, 10 cores, 24 GB) running macOS 27.2 while other work kept the load average near 9. Every tool counted the same bytes to within 0.4%. <a href="https://github.com/mutx-dev/mutx-dev/tree/main/docs/benchmarks">Raw results</a> · <a href="https://github.com/mutx-dev/mutx-dev/blob/main/Tools/bench.sh">run it yourself</a></p>
+    </section>
     <section class="guide wrap" id="guide" aria-labelledby="guide-title">
       <div>
         <h2 id="guide-title">How it works</h2>
@@ -81,7 +131,7 @@
       <div class="answers">
         <details>
           <summary>What does MUTX remove?</summary>
-          <p>About forty rules each know one kind of leftover: agent worktrees whose work already landed, even after a squash merge, abandoned <code>/tmp</code> workspaces, pytest and tool temp folders, old logs, and build, browser and package caches. Each finding says why it qualifies.</p>
+          <p>About fifty rules each know one kind of leftover: agent worktrees whose work already landed, even after a squash merge, abandoned <code>/tmp</code> workspaces, pytest and tool temp folders, old logs, and build, browser and package caches. Each finding says why it qualifies.</p>
           <p>Anything a process has open, anything Bollard reports as running, protected folders, iCloud folders and anything that changed since it was checked are skipped. Uncommitted work keeps a worktree. Rules that touch history only suggest.</p>
         </details>
         <details>
