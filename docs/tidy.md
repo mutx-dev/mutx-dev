@@ -82,6 +82,84 @@ Landed worktrees qualify after 24 idle hours and the rest after a week, or after
 
 **Snapshot:** a survey of every shipped rule is saved to `survey.json`. The app shows it at launch, marked "Updating…" until the new survey finishes, and `mutx --plan --cached` plans from it at once. A plan is as old as its survey, so one from a survey over an hour old can't be applied.
 
+## Rules
+
+Every shipped rule, in the order the engine runs them. **Idle** is the default idle time; policy can change it. Rules that act by `report` list what they find with its size and never act.
+
+| Rule | Class | Default | Idle | Acts by | What qualifies |
+|---|---|---|---|---|---|
+| `pytest-basetemps` | regenerable | automatic | 6 h | trash | Numbered pytest base temps beyond the newest three, except the one pytest-current points to. |
+| `temporary-tool-folders` | regenerable | automatic | 24 h | trash | Scratch folders and files that Foundation, Python, mktemp, Playwright, Puppeteer, uv, Swift, xcrun, Instruments and tsx create directly in the user's temporary folder. |
+| `node-compile-cache` | regenerable | automatic | 7 d | trash | Per-version folders of Node's compile cache in temporary storage. |
+| `automation-captures` | regenerable | automatic | 24 h | trash | Screenshots that Codex and Playwright leave directly in the user's temporary folder. |
+| `agent-scratch-workspaces` | regenerable | automatic | 2 d | trash | The user's own folders and logs in /private/tmp that hold no Git checkout, sockets or system items. |
+| `claude-session-temp` | regenerable | automatic | 7 d | trash | Claude Code's per-session temporary folders, and project folders there that are empty. |
+| `agent-logs` | regenerable | automatic | 14 d | trash | Codex and Claude Code log files, rotated logs and Claude debug logs. |
+| `codex-empty-worktrees` | regenerable | automatic | 24 h | trash | Folders in ~/.codex/worktrees that hold no checkout, at most Codex's name marker. |
+| `npx-cache` | recoverable | review | 14 d | trash | Packages that npx installed into ~/.npm/_npx, such as MCP servers, unused for two weeks. |
+| `codex-runtime-releases` | recoverable | review | 7 d | trash | Codex standalone releases other than the current one and the newest previous one. |
+| `claude-orphan-transcripts` | irreplaceable | review | 7 d | trash | Claude Code project transcripts whose recorded working folder no longer exists. |
+| `codex-archived-sessions` | irreplaceable | review | 30 d | trash | Codex session files someone archived more than 30 days ago. |
+| `codex-old-sessions` | irreplaceable | off | 60 d | trash | Codex session files in ~/.codex/sessions untouched for 60 days. Codex's index and databases stay. |
+| `screenshots` | irreplaceable | review | 30 d | trash | Images in ~/Pictures/Screenshots and its project folders older than 30 days. Never the Desktop. |
+| `diagnostic-reports` | regenerable | automatic | 30 d | trash | The user's crash, hang and diagnostic reports older than 30 days. |
+| `prunable-worktrees` | regenerable | automatic | — | pruneWorktrees | Git entries for linked worktrees whose folders no longer exist. Pruning removes only Git's records. |
+| `landed-agent-worktrees` | recoverable | review | 24 h | removeWorktree | Clean agent worktrees whose changes are already in the default branch, including squash merges. |
+| `abandoned-agent-worktrees` | recoverable | review | 7 d | removeWorktree | Clean agent worktrees that never landed, idle for a week. Their commits stay on their branch in the repository. |
+| `orphan-worktree-folders` | irreplaceable | review | 3 d | trash | Agent worktree folders whose Git link is broken. Review their files before removing them. |
+| `git-temp-objects` | regenerable | automatic | 1 h | trash | Half-written packs and quarantine folders that a stopped fetch, push or gc left in a repository's object store. |
+| `worktree-report` | irreplaceable | review | — | report | Agent worktrees with uncommitted or precious files, unpushed commits in a temporary repository, a paused Git operation, an active T3 thread, a lock or a process using them. Listed for their size only. |
+| `idle-dependencies` | recoverable | review | 14 d | trash | node_modules, virtual environments and build folders that Git ignores, in checkouts nobody touched for two weeks. |
+| `build-caches` | regenerable | automatic | 14 d | trash | Next.js, Turborepo, SwiftPM module and Rust incremental caches that Git ignores and nobody used for two weeks. |
+| `xcode-derived-data` | regenerable | automatic | 14 d | trash | Per-project build products in Xcode's DerivedData that no build touched for two weeks. |
+| `xcode-device-support` | recoverable | review | 30 d | trash | Symbols Xcode copied from older OS versions, keeping the two newest per platform. |
+| `unavailable-simulators` | regenerable | automatic | 24 h | command | Shut-down simulators whose runtime is no longer installed, so they can't boot. |
+| `simulators` | recoverable | review | 30 d | command | Shut-down simulators not booted for a month, including ones never booted. |
+| `playwright-browsers` | recoverable | review | 14 d | trash | Browser revisions no installed Playwright needs, always keeping the newest of each browser. |
+| `puppeteer-browsers` | recoverable | review | 14 d | trash | Browser builds no installed Puppeteer pins, always keeping the newest of each browser. |
+| `package-manager-caches` | recoverable | review | — | command | Runs uv's and npm's own cache maintenance, which keeps what installs still need. |
+| `docker-build-cache` | recoverable | review | 7 d | command | Docker's build cache older than a week. Images, containers and volumes stay. |
+| `homebrew-cache` | regenerable | automatic | 30 d | trash | Bottles and sources Homebrew downloaded more than a month ago. |
+| `homebrew-old-versions` | recoverable | review | 7 d | trash | Formula versions a newer installed version replaced, as brew cleanup would remove. Never the version in use, a linked or pinned one. |
+| `simulator-runtimes` | recoverable | review | 30 d | `simctl runtime delete` | Downloaded simulator runtimes that no simulator uses and nothing ran for a month. Xcode downloads one again when you need it. |
+| `old-xcode-apps` | recoverable | review | 30 d | trash | Copies of Xcode older than another one installed, not selected with xcode-select and unused for a month. |
+| `android-system-images` | recoverable | review | 30 d | trash | Emulator system images in the Android SDK that no virtual device uses, unused for a month. |
+| `docker-dangling-images` | recoverable | review | 7 d | command | Docker images with no tag, created more than a week ago. Docker keeps any a container uses. |
+| `docker-stopped-containers` | irreplaceable | review | 7 d | command | Docker containers that stopped and were created more than a week ago. Volumes stay. |
+| `docker-volumes` | irreplaceable | review | — | report | Docker volumes no container uses. Listed for their size; they often hold databases. |
+| `app-caches` | regenerable | automatic | 7 d | trash | Browser-engine caches of agent and editor apps, and compiler caches, that nothing used for a week while the app was closed. |
+| `download-caches` | recoverable | review | 30 d | trash | Package, header and update downloads that no tool used for a month. Tools download them again when needed. |
+| `agent-app-logs` | regenerable | automatic | 14 d | trash | The Codex app's dated log folders and the Claude app's log files, untouched for two weeks. |
+| `xcode-caches` | regenerable | automatic | 7 d | trash | Simulator caches, test device clones, preview simulators and module caches that nothing used for a week while Xcode was closed. |
+| `ide-caches` | regenerable | automatic | 14 d | trash | Index and cache folders of JetBrains IDEs and Android Studio, unused for two weeks while no IDE runs. |
+| `dev-tool-logs` | regenerable | automatic | 14 d | trash | Session logs of VS Code and editors built on it, JetBrains and Android Studio logs, and Homebrew's build logs, untouched for two weeks. |
+| `electron-app-caches` | regenerable | automatic | 7 d | trash | Browser-engine caches of other Electron apps, such as Slack, Discord or Postman, unused for a week while the app is closed. |
+| `xcode-archives` | irreplaceable | review | 90 d | trash | Archived builds in Xcode's Organizer not touched for 90 days. Keep the ones for builds you still ship. |
+| `ios-backups` | irreplaceable | review | 90 d | trash | Local iPhone and iPad backups not updated for 90 days. Finder can also list and delete them. |
+| `local-models` | irreplaceable | review | — | report | Models that LM Studio, Ollama, Hugging Face, PyTorch and Whisper downloaded. Listed for their size. |
+| `vm-disks` | irreplaceable | review | — | report | Disk images of agent sandboxes and container VMs, with each vendor's own way to shrink them. |
+| `installed-toolchains` | recoverable | review | — | report | Language runtimes, CLI tools, editor extensions and agent runtimes. Listed for their size. |
+| `agent-app-data` | irreplaceable | review | — | report | History, state and plugin data of coding agents and their apps. Listed for their size; the apps manage them. |
+
+`idle-dependencies` also knows `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.tox`, `.nox`, `.dart_tool`, `.angular`, `.terraform`, `.zig-cache`, `zig-cache`, `.stack-work`, `dist-newstyle` and `.pixi`, with the same evidence: a tracked manifest beside the folder, Git ignores the folder, and a lockfile where one pins the restore.
+
+### Compared with other cleaners
+
+Checked on 2026-12-13 against the sources of [kondo](https://github.com/tbillington/kondo/blob/master/kondo-lib/src/lib.rs), [Mole](https://github.com/tw93/Mole/blob/main/lib/clean/dev.sh) and [DevCleaner for Xcode](https://github.com/vashpan/xcode-dev-cleaner/blob/master/DevCleaner/Model/XcodeFiles.swift), and the documented behavior of npkill, `brew cleanup`, `docker system prune` and `xcrun simctl runtime`.
+
+| Others target | MUTX |
+|---|---|
+| Project build and dependency folders (kondo, npkill, Mole `purge`) | `idle-dependencies`, `build-caches`. Not `build`, `bin`, `obj`, `vendor`, `deps` or Unity and Unreal folders: the names are too generic to tell from source. |
+| Xcode DerivedData, DeviceSupport, Archives, documentation cache (DevCleaner, Mole, CleanMyMac) | `xcode-derived-data`, `xcode-device-support`, `xcode-archives` (review only), `xcode-caches` |
+| Simulators and runtimes (`simctl delete unavailable`, `simctl runtime delete`, Mole) | `unavailable-simulators`, `simulators`, `simulator-runtimes` (through `simctl runtime delete`) |
+| `brew cleanup`: old kegs, downloads, logs | `homebrew-old-versions`, `homebrew-cache`, Homebrew logs in `dev-tool-logs`. Old cask versions stay. |
+| `docker system prune`: build cache, dangling images, stopped containers, volumes | `docker-build-cache`, `docker-dangling-images`, `docker-stopped-containers` (review only), `docker-volumes` (report). Networks hold no space. |
+| Package caches: npm, pnpm, Yarn, Bun, pip, uv, Poetry, PDM, conda, Cargo, Go, Gradle, Maven, CocoaPods, Composer, SwiftPM, pre-commit (Mole, CleanMyMac) | `package-manager-caches`, `download-caches`, `app-caches`. Go modules, Maven, pnpm's store, Dart's pub cache, NuGet and Coursier are reported, because builds read them in place. |
+| Android SDK, emulators, Gradle daemons (Mole) | `android-system-images`, Android and Gradle caches in `app-caches` and `download-caches`, virtual devices in `vm-disks` |
+| JetBrains, VS Code and Electron app caches and logs (Mole, CleanMyMac) | `ide-caches`, `dev-tool-logs`, `app-caches`, `electron-app-caches` |
+| iOS device backups, crash reports (CleanMyMac) | `ios-backups` (review only), `diagnostic-reports` |
+| Browser caches, mail downloads, language files, app leftovers (CleanMyMac, Pearcleaner, Mole) | Out of scope: not what developer tools or agents leave. |
+
 ## Surfaces
 
 - **App:** a Tidy section that shows how much space was reclaimed and what is next, plus the rule list with per-rule modes, the worktree census, coverage, and activity with Undo.
@@ -111,7 +189,7 @@ Some folders macOS denies to every app, such as `$TMPDIR/TemporaryItems`. Granti
 
 `mutx --coverage [--json]` prints the same report. It reads metadata only.
 
-Rules that explain without acting (`.report` findings) list what they keep with its size: `local-models` (LM Studio, Ollama, Hugging Face, PyTorch, Whisper), `vm-disks` (Claude's VM bundle, OrbStack, Colima, Lima, Tart), `installed-toolchains` (rustup toolchains other than the default, uv, pipx, pnpm, Go modules, editor extensions, agent runtimes) and `agent-app-data` (agent histories and app profiles). Each names the vendor's own way to shrink it. Reports never count toward pending bytes. `app-caches` (browser-engine and compiler caches of agent and editor apps, a week idle with the app closed), `download-caches` (pip, Bun, Deno, Yarn, CocoaPods, Cargo, Gradle and app update downloads, a month idle) and `agent-app-logs` (the Codex and Claude apps' logs) act.
+Rules that explain without acting (`.report` findings) list what they keep with its size: `local-models` (LM Studio, Ollama, Hugging Face, PyTorch, Whisper), `vm-disks` (Claude's VM bundle, OrbStack, Colima, Lima, Tart), `installed-toolchains` (rustup toolchains other than the default, uv, pipx, pnpm, Go modules, editor extensions, agent runtimes) and `agent-app-data` (agent histories and app profiles). Each names the vendor's own way to shrink it. `docker-volumes` reports the same way. Reports never count toward pending bytes. `app-caches` (browser-engine and compiler caches of agent and editor apps, a week idle with the app closed), `download-caches` (pip, Bun, Deno, Yarn, CocoaPods, Cargo, Gradle, SwiftPM, Poetry, PDM, Composer, conda and app update downloads, a month idle) and `agent-app-logs` (the Codex and Claude apps' logs) act.
 
 ### Temporary folders on macOS
 

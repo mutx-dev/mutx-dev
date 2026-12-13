@@ -214,6 +214,10 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         ("Pods", "Podfile.lock", "", "pod install"),
         (".gradle", "build.gradle", "", "./gradlew build"),
         (".next", "package.json", "", "next build"),
+        (".pytest_cache", "pyproject.toml", "", "pytest"),
+        (".dart_tool", "pubspec.yaml", "pubspec.lock", "dart pub get"),
+        (".terraform", "main.tf", ".terraform.lock.hcl", "terraform init"),
+        ("dist-newstyle", "app.cabal", "", "cabal build"),
     ])
     func otherKinds(folder: String, manifest: String, lock: String, rebuild: String) async throws {
         let f = try ToolchainFixture()

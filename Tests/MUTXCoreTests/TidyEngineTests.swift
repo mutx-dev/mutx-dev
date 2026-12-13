@@ -257,6 +257,7 @@ struct TidyEngineTests {
         for allowed in [
             ["/usr/bin/xcrun", "simctl", "delete", udid],
             ["/usr/bin/xcrun", "simctl", "delete", "unavailable"],
+            ["/usr/bin/xcrun", "simctl", "runtime", "delete", udid],
             ["/opt/homebrew/bin/docker", "builder", "prune", "--force", "--filter", "until=168h"],
             ["/usr/local/bin/docker", "image", "prune", "-a", "-f", "--filter", "until=24h"],
             ["/opt/homebrew/bin/uv", "cache", "prune"], [home + "/.local/bin/uv", "cache", "prune"],
@@ -267,6 +268,8 @@ struct TidyEngineTests {
         for refused in [
             ["/usr/bin/xcrun", "simctl", "erase", udid], ["/usr/bin/xcrun", "simctl", "delete", "all"],
             ["/usr/bin/xcrun", "simctl", "delete", udid, udid], ["xcrun", "simctl", "delete", udid],
+            ["/usr/bin/xcrun", "simctl", "runtime", "delete", "all"],
+            ["/usr/bin/xcrun", "simctl", "runtime", "delete", udid, udid],
             ["/opt/homebrew/bin/docker", "system", "prune", "--force", "--filter", "until=1h"],
             ["/opt/homebrew/bin/docker", "image", "prune", "--force"],
             ["/opt/homebrew/bin/docker", "volume", "prune", "--filter", "until=1h"],

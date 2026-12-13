@@ -524,6 +524,9 @@ struct TidyExecutor: Sendable {
         let rest = Array(arguments.dropFirst())
         switch executable {
         case "/usr/bin/xcrun":
+            if rest.count == 4, rest[0] == "simctl", rest[1] == "runtime", rest[2] == "delete" {
+                return UUID(uuidString: rest[3]) != nil
+            }
             return rest.count == 3 && rest[0] == "simctl" && rest[1] == "delete"
                 && (UUID(uuidString: rest[2]) != nil || rest[2] == "unavailable")
         case "/usr/local/bin/docker", "/opt/homebrew/bin/docker":

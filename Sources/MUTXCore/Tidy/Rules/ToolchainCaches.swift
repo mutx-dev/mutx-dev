@@ -33,7 +33,8 @@ struct CacheTool: Sendable {
     }
 }
 
-struct PackageManagerCachesRule: TidyRule {
+struct PackageManagerCachesRule: TidyRule, TidyActionKinds {
+    let actions: Set<TidyAction.Kind> = [.command]
     let id = "package-manager-caches"
     let title = "Package manager caches"
     let summary = "Runs uv’s and npm’s own cache maintenance, which keeps what installs still need."
@@ -74,7 +75,8 @@ struct PackageManagerCachesRule: TidyRule {
     }
 }
 
-struct DockerBuildCacheRule: TidyRule {
+struct DockerBuildCacheRule: TidyRule, TidyActionKinds {
+    let actions: Set<TidyAction.Kind> = [.command]
     var candidates = Self.executables
 
     static let executables = ["/opt/homebrew/bin/docker", "/usr/local/bin/docker"]
