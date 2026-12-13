@@ -10,7 +10,6 @@ struct Onboarding: View {
     @Environment(Monitor.self) private var monitor
     @Environment(TidyModel.self) private var tidy
     @Environment(Permissions.self) private var permissions
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("tidy.onboarded") private var onboarded = false
     /// Saved, so onboarding resumes at Access when System Settings quits and reopens MUTX for Full Disk Access.
     @AppStorage("onboarding.step") private var step = 0
@@ -115,8 +114,9 @@ struct Onboarding: View {
             Text(title).foregroundStyle(.white.opacity(0.7))
             Spacer()
             if let value {
-                Text(value).monospacedDigit().fontWeight(.medium).contentTransition(.opacity)
-                    .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: value)
+                // Changes several times a second while measuring, faster than any transition can finish, and an
+                // interrupted one draws old and new figures over each other. So the figure simply changes.
+                Text(value).monospacedDigit().fontWeight(.medium).transaction { $0.animation = nil }
             } else if busy {
                 ProgressView().controlSize(.mini).tint(.white)
             } else {

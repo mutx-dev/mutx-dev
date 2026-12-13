@@ -69,6 +69,7 @@ enum Toolchain {
     /// unreadable or reached through a symbolic link.
     static func list(_ url: URL, where include: (String, Int32) -> Bool = { _, _ in true }) -> [ToolchainEntry]
     {
+        guard !AppData.closed(url.path) else { return [] }
         let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard fd >= 0 else { return [] }
         guard let stream = fdopendir(fd) else {
@@ -101,7 +102,7 @@ enum Toolchain {
 
     static func info(_ url: URL) -> stat? {
         var info = stat()
-        return lstat(url.path, &info) == 0 ? info : nil
+        return !AppData.closed(url.path) && lstat(url.path, &info) == 0 ? info : nil
     }
 
     static func isDirectory(_ url: URL) -> Bool { info(url).map { $0.st_mode & S_IFMT == S_IFDIR } ?? false }

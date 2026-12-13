@@ -109,6 +109,23 @@ struct CoverageTests {
         #expect(report.areas.map(\.bytes) == report.areas.map(\.bytes).sorted(by: >))
     }
 
+    @Test func otherAppsApplicationSupportFoldersAreTheirData() {
+        let home = StorageLocation.physical(FileManager.default.homeDirectoryForCurrentUser).path
+        let support = home + "/Library/Application Support"
+        for path in [
+            support + "/Firefox", support + "/Claude/vm_bundles", "/System/Volumes/Data" + support + "/Code",
+        ] {
+            #expect(AppData.belongsToOtherApp(path), "\(path)")
+        }
+        for path in [
+            support, support + "/", support + "/dev.mutx.desktop/Storage.plist",
+            support + "/dev.mutx.desktop.debug",
+            support + "/mutx", home + "/Library/Caches/Firefox", "/tmp/Library/Application Support/Firefox",
+        ] {
+            #expect(!AppData.belongsToOtherApp(path), "\(path)")
+        }
+    }
+
     @Test func skipsPromptingFoldersWithoutFullDiskAccessAndFoldsDeniedPaths() async throws {
         let f = try CoverageFixture()
         let open = try f.file("home/notes.txt", size: 1_000)

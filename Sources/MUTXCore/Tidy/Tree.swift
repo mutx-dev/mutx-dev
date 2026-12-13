@@ -72,7 +72,7 @@ package struct Freeable: Codable, Sendable, Hashable {
     /// Cloud-only folders are skipped and nothing is downloaded.
     package static func measure(_ url: URL, deadline: Date, limit: Int = 2_000_000) -> Freeable? {
         let path = url.path
-        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+        guard path.hasPrefix("/"), !path.utf8.contains(0), !AppData.closed(path) else { return nil }
         let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
         setiopolicy_np(
             IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
@@ -321,7 +321,7 @@ struct TreeWalk: Codable, Sendable {
     static func walk(_ url: URL, limit: Int, deadline: Date?) -> TreeWalk {
         var walk = TreeWalk()
         let path = url.path
-        guard path.hasPrefix("/"), !path.utf8.contains(0) else {
+        guard path.hasPrefix("/"), !path.utf8.contains(0), !AppData.closed(path) else {
             walk.complete = false
             return walk
         }
@@ -397,6 +397,7 @@ struct TreeWalk: Codable, Sendable {
 package enum Fingerprint {
     /// "dev:ino:mtime_ns:ctime_ns" from lstat. Throws for symlinks and missing paths.
     package static func of(_ url: URL) throws -> String {
+        guard !AppData.closed(url.path) else { throw Failure("Reading it needs Full Disk Access.") }
         var st = stat()
         guard lstat(url.path, &st) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .ENOENT) }
         guard (st.st_mode & S_IFMT) != S_IFLNK else { throw Failure("It’s a symbolic link.") }

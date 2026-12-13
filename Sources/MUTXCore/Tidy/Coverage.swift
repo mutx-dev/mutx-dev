@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import MUTXSystem
+import os
 
 /// Whether this process has Full Disk Access, read from files only that permission opens. Opening them fails with
 /// EPERM and never shows a prompt, and the answer changes as soon as the person flips the switch in System Settings.
@@ -33,6 +34,43 @@ package enum DiskAccess: Equatable, Sendable {
 
     package static func current(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> Self {
         check(probes(home: home))
+    }
+}
+
+/// macOS 26 counts another app's folder in `~/Library/Application Support` as that app's data. Reading inside one
+/// without Full Disk Access asks to "access data from other apps", or posts "Data Access Blocked" for a process
+/// that can't ask, on every attempt, and an answer doesn't persist. So without Full Disk Access MUTX never opens
+/// one: walks record it as skipped and rules see nothing there. Its own folders stay open.
+package enum AppData {
+    private static let support: [String] = {
+        let home = StorageLocation.physical(FileManager.default.homeDirectoryForCurrentUser).path
+        return [
+            home + "/Library/Application Support/",
+            "/System/Volumes/Data" + home + "/Library/Application Support/",
+        ]
+    }()
+    private static let access = OSAllocatedUnfairLock<(checked: Date, granted: Bool)?>(initialState: nil)
+
+    /// `path` is another app's folder in this account's Application Support, or inside one.
+    package static func belongsToOtherApp(_ path: String) -> Bool {
+        guard let base = support.first(where: path.hasPrefix) else { return false }
+        let app = path.dropFirst(base.count).prefix { $0 != "/" }
+        return !app.isEmpty && app.lowercased() != "mutx" && !app.hasPrefix("dev.mutx.")
+    }
+
+    /// True when opening `path` would touch another app's data without Full Disk Access.
+    package static func closed(_ path: String) -> Bool {
+        belongsToOtherApp(path) && !fullDiskAccess
+    }
+
+    /// Checked again after a few seconds, so turning the switch on in System Settings counts right away.
+    private static var fullDiskAccess: Bool {
+        access.withLock { state in
+            if let state, state.checked.timeIntervalSinceNow > -5 { return state.granted }
+            let granted = DiskAccess.current() == .granted
+            state = (Date(), granted)
+            return granted
+        }
     }
 }
 
@@ -177,11 +215,11 @@ package struct CoverageReport: Sendable {
     /// Media & Apple Music) unless the app has Full Disk Access. Mail, Messages, Safari and the like fail with EPERM
     /// without asking and stay in the walk. Photos, Music and TV libraries, wherever they are, are skipped by their
     /// extension. A process with no window can't show the request, so its open() waits on it indefinitely: the
-    /// resident indexer sat in the TV folder for minutes.
+    /// resident indexer sat in the TV folder for minutes. The TV app's cache asks for Media & Apple Music too.
     static let promptingFolders = [
         "Desktop", "Documents", "Downloads", "Library/Mobile Documents", "Library/CloudStorage",
         "Library/Containers", "Library/Group Containers", "Library/Application Support/AddressBook",
-        "Library/Calendars", "Library/Reminders", "Movies/TV", "Music/Music",
+        "Library/Calendars", "Library/Reminders", "Library/Caches/com.apple.TV", "Movies/TV", "Music/Music",
     ]
     static let promptingExtensions = [".photoslibrary", ".musiclibrary", ".tvlibrary"]
 

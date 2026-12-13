@@ -193,6 +193,10 @@ public enum Inventory {
         var results = roots.map { InventorySummary(root: $0) }
         for index in roots.indices {
             try Task.checkCancellation()
+            if AppData.closed(roots[index].url.path) {
+                results[index].record("Reading it needs Full Disk Access.")
+                continue
+            }
             do {
                 let (fd, key) = try openRoot(roots[index].url)
                 close(fd)
