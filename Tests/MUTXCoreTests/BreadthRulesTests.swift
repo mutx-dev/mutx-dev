@@ -441,7 +441,8 @@ struct BreadthRulesTests {
     @Test func rulesDeclareTheActionsTheyPropose() {
         let expected: [String: Set<TidyAction.Kind>] = [
             "unavailable-simulators": [.command], "simulators": [.command],
-            "package-manager-caches": [.command],
+            "package-manager-caches": [.command], "tool-download-caches": [.command, .trash],
+            "tool-build-caches": [.command, .trash],
             "docker-build-cache": [.command], "docker-dangling-images": [.command],
             "docker-stopped-containers": [.command], "simulator-runtimes": [.command],
             "prunable-worktrees": [.pruneWorktrees],
@@ -456,6 +457,6 @@ struct BreadthRulesTests {
         }
         let ids = TidyEngine.rules.map(\.id)
         #expect(Set(ids).count == ids.count)
-        #expect(ids.count == 58)
+        #expect(ids.count == 61)
     }
 }

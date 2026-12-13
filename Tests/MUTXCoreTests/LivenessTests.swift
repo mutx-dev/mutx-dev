@@ -68,6 +68,40 @@ struct LivenessTests {
         #expect(census.running(["node", "pytest"]) && !census.running(["pytest"]))
     }
 
+    @Test func scriptToolsAreNamedByTheirScript() {
+        func names(_ name: String, _ arguments: [String]) -> Set<String> {
+            Liveness.programs(name: name) { arguments }
+        }
+        // npm and pnpm run as node with their bin link; Homebrew's Yarn 1 execs node on yarn.js.
+        #expect(names("node", ["/opt/homebrew/bin/npm", "install"]).contains("npm"))
+        #expect(names("node", ["/opt/homebrew/bin/pnpm", "install"]).contains("pnpm"))
+        #expect(
+            names("node", ["/opt/homebrew/Cellar/yarn/1.22.22/libexec/bin/yarn.js", "install"]).contains("yarn")
+        )
+        #expect(
+            names("node", ["--max-old-space-size=4096", "/x/node_modules/pnpm/bin/pnpm.cjs"]).contains("pnpm"))
+        #expect(names("node", ["--inspect"]) == ["node"])
+        // Versioned interpreters and scripts answer to their plain name.
+        #expect(names("python3.12", ["-m", "pip", "install", "x"]).isSuperset(of: ["python", "pip"]))
+        #expect(names("Python", ["/opt/homebrew/bin/pip3.15", "install"]).contains("pip"))
+        #expect(
+            names(
+                "java",
+                [
+                    "--add-opens", "java.base/java.util=ALL-UNNAMED", "-Xmx512m", "-cp",
+                    "/g/gradle-daemon-main.jar",
+                    "org.gradle.launcher.daemon.bootstrap.GradleDaemon", "8.10",
+                ]
+            ).contains("GradleDaemon"))
+        #expect(names("java", ["-jar", "/x/app.jar"]).contains("app.jar"))
+        // Other programs keep their own name and never run the argument reader.
+        #expect(
+            Liveness.programs(name: "Simulator") {
+                Issue.record("read arguments"); return nil
+            } == ["Simulator"])
+        #expect(Liveness.plain("launchd_sim") == "launchd_sim")
+    }
+
     @Test func manyHoldersStayExact() {
         let holders = (0..<20_000).map { Liveness.Holder(pid: Int32($0), name: "p", path: "/w/\($0)/src") }
         let census = Liveness(holders: holders, programs: [], complete: true)

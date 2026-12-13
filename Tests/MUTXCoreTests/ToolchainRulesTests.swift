@@ -117,6 +117,7 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
 
 @Suite struct ToolchainRulesTests {
     let dependencies = IdleDependenciesRule()
+    let outputs = IdleBuildOutputsRule()
 
     @Test func ignoredUntrackedIdleNodeModulesIsFoundOnceAndRevalidates() async throws {
         let f = try ToolchainFixture()
@@ -225,15 +226,76 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         if !lock.isEmpty { files[lock] = "" }
         try await f.checkout(ignore: folder + "/\n", files: files)
         try f.write("projects/app/\(folder)/inner/file")
-        let findings = try await dependencies.findings(in: f.context())
+        let kind = try #require(DependencyKind.named(folder))
+        let (rule, other): (any DependencyFolderRule, any DependencyFolderRule) =
+            kind.builds ? (outputs, dependencies) : (dependencies, outputs)
+        let findings = try await rule.findings(in: f.context())
         #expect(findings.map(\.path) == [f.repo.appending(path: folder).path])
-        #expect(findings.first?.detail.contains("Restore it with \(rebuild).") == true)
+        let restore = kind.builds ? "The next build recreates it (\(rebuild))." : "Restore it with \(rebuild)."
+        #expect(findings.first?.detail.contains(restore) == true)
+        #expect(try await other.findings(in: f.context()).isEmpty)
+        #expect(rule.territory(in: f.context()).map(\.path) == [f.repo.appending(path: folder).path])
+        #expect(other.territory(in: f.context()).isEmpty)
 
         // Build output counts its own newest write; installed packages don't.
         try f.write("projects/app/\(folder)/inner/file", "new")
         try f.touch("projects/app/\(folder)/inner/file")
-        let kind = try #require(DependencyKind.named(folder))
-        #expect(try await dependencies.findings(in: f.context()).isEmpty == kind.builds)
+        #expect(try await rule.findings(in: f.context()).isEmpty == kind.builds)
+    }
+
+    @Test func buildOutputIsRegenerableAndGoesAfterThreeIdleDays() async throws {
+        #expect(
+            outputs.safety == .regenerable && outputs.defaultMode == .automatic && outputs.defaultHours == 72)
+        #expect(dependencies.safety == .recoverable && dependencies.defaultMode == .review)
+        #expect(outputs.graceHours == 0 && dependencies.graceHours == nil)
+        #expect(
+            DependencyKind.all.filter(\.builds).map(\.name).sorted() == [
+                ".angular", ".build", ".dart_tool", ".gradle", ".mypy_cache", ".next", ".nox", ".nuxt",
+                ".parcel-cache", ".pytest_cache", ".ruff_cache", ".stack-work", ".svelte-kit", ".tox", ".turbo",
+                ".zig-cache", "DerivedData", "dist-newstyle", "target", "zig-cache",
+            ])
+        let f = try ToolchainFixture()
+        try await f.checkout(
+            ignore: "node_modules/\n.build/\n",
+            files: ["package.json": "{}", "package-lock.json": "{}", "Package.swift": ""])
+        try f.write("projects/app/node_modules/left-pad/index.js")
+        try f.write("projects/app/.build/debug/app.o")
+        let build = f.repo.appending(path: ".build").path
+
+        // Four idle days: build output qualifies, dependencies wait for two weeks.
+        try f.age(to: f.now.addingTimeInterval(-4 * 86_400))
+        let context = f.context()
+        let found = try await outputs.findings(in: context)
+        #expect(found.map(\.path) == [build])
+        #expect(try await dependencies.findings(in: context).isEmpty)
+        let finding = try #require(found.first)
+        #expect(finding.action == .trash && finding.owner == "SwiftPM" && finding.bytes > 0)
+        #expect(finding.fingerprint == (try Fingerprint.of(URL(filePath: build))))
+        try await outputs.revalidate(finding, in: context)
+
+        // Two idle days are too few, and a process in the checkout keeps it.
+        try f.age(to: f.now.addingTimeInterval(-2 * 86_400))
+        #expect(try await outputs.findings(in: f.context()).isEmpty)
+        try f.age()
+        let held = f.context(holders: [Liveness.Holder(pid: 3, name: "swift-build", path: f.repo.path)])
+        #expect(try await outputs.findings(in: held).isEmpty)
+        await #expect(throws: Failure.self) { try await outputs.revalidate(finding, in: held) }
+
+        // A tree MUTX can't read completely has no trustworthy newest write.
+        let locked = f.url("projects/app/.build/locked")
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try #require(chmod(locked.path, 0) == 0)
+        defer { chmod(locked.path, 0o755) }
+        #expect(try await outputs.findings(in: f.context()).isEmpty)
+        try #require(chmod(locked.path, 0o755) == 0)
+        try f.age()
+        #expect(try await outputs.findings(in: f.context()).map(\.path) == [build])
+
+        // The manifest must be tracked.
+        try await f.git("rm", "-q", "--cached", "--", "Package.swift")
+        try await f.git("commit", "-qm", "Untrack")
+        try f.age()
+        #expect(try await outputs.findings(in: f.context()).isEmpty)
     }
 
     @Test func virtualEnvironmentNeedsALockfile() async throws {
@@ -254,14 +316,17 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         try f.write("tmp/wt/.build/debug/app.o")
         try f.link("tmp/wt/node_modules", to: "projects/app/node_modules")
 
-        let found = try await dependencies.findings(in: f.context()).compactMap(\.path)
         #expect(
-            found.sorted() == [
-                f.repo.appending(path: "node_modules").path, worktree.appending(path: ".build").path,
+            try await dependencies.findings(in: f.context()).map(\.path) == [
+                f.repo.appending(path: "node_modules").path
             ])
+        #expect(
+            try await outputs.findings(in: f.context()).map(\.path) == [worktree.appending(path: ".build").path]
+        )
 
         let held = f.context(holders: [Liveness.Holder(pid: 7, name: "node", path: worktree.path)])
         #expect(try await dependencies.findings(in: held).isEmpty)
+        #expect(try await outputs.findings(in: held).isEmpty)
 
         try f.write("tmp/wt/notes.md")
         try f.touch("tmp/wt/notes.md")
@@ -446,12 +511,12 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         let f = try ToolchainFixture()
         try f.executable("home/.local/bin/uv")
         try f.write("home/.cache/uv/wheels/a.whl")
-        let findings = try await PackageManagerCachesRule().findings(in: f.context())
+        let findings = try await CacheToolRule.packageManagers.findings(in: f.context())
         let uv = try #require(findings.first { $0.owner == "uv" })
         #expect(uv.action.arguments.dropFirst().elementsEqual(["cache", "prune"]))
         #expect(uv.bytes > 0)
         for finding in findings { #expect(allowlisted(finding.action, home: f.home)) }
-        try await PackageManagerCachesRule().revalidate(uv, in: f.context())
+        try await CacheToolRule.packageManagers.revalidate(uv, in: f.context())
 
         #expect(!allowlisted(TidyAction(.command, ["/bin/rm", "-rf", "/"]), home: f.home))
         #expect(!allowlisted(TidyAction(.command, [Toolchain.xcrun, "simctl", "delete", "all"]), home: f.home))
@@ -463,6 +528,90 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
                 TidyAction(.command, ["/opt/homebrew/bin/docker"] + DockerBuildCacheRule.arguments),
                 home: f.home))
         #expect(try await DockerBuildCacheRule(candidates: []).findings(in: f.context()).isEmpty)
+    }
+
+    @Test func everyCacheToolNamesOnlyItsOwnCache() {
+        let home = URL(filePath: "/Users/me", directoryHint: .isDirectory)
+        for tool in CacheTool.all {
+            let cache = CacheTool.expand("~/" + tool.cache, home: home)
+            for argument in tool.arguments + Array(tool.environment.values) where argument.hasPrefix("~/") {
+                #expect(CacheTool.expand(argument, home: home) == cache, "\(tool.owner)")
+            }
+            #expect(tool.candidates.isEmpty == tool.arguments.isEmpty, "\(tool.owner)")
+            #expect(tool.candidates.allSatisfy { $0.hasPrefix("/") || $0.hasPrefix("~/") })
+            for executable in tool.executables(home: home) {
+                let command = [executable] + tool.arguments.map { CacheTool.expand($0, home: home) }
+                #expect(TidyExecutor.allowed(command, home: home.path), "\(command)")
+                #expect(CacheTool.matching(command, home: home)?.owner == tool.owner)
+            }
+            #expect(tool.owner == "uv" || tool.owner == "npm" || !tool.users.isEmpty, "\(tool.owner)")
+        }
+        let owners = CacheTool.all.map(\.owner)
+        #expect(Set(owners).count == owners.count)
+        // The idle area rules no longer claim the folders these tools clear.
+        let areas = (IdleCacheRule.appCaches.areas + IdleCacheRule.downloadCaches.areas).map(\.path)
+        #expect(Set(areas).isDisjoint(with: CacheTool.all.map(\.cache)))
+    }
+
+    @Test func idleToolCachesUseTheirCommandOrTrashAndWaitForTheirUsers() async throws {
+        let f = try ToolchainFixture()
+        try f.executable("home/bin/pip3")
+        let pip = CacheTool(
+            owner: "pip", title: "Purge the pip cache", cache: "Library/Caches/pip", candidates: ["~/bin/pip3"],
+            arguments: ["--cache-dir", "~/Library/Caches/pip", "cache", "purge"], detail: "", users: ["pip"])
+        let rule = CacheToolRule(
+            id: "test-caches", title: "", summary: "", safety: .recoverable, defaultHours: 720,
+            tools: [pip] + CacheTool.downloads.filter { $0.candidates.isEmpty })
+        try f.write("home/Library/Caches/pip/http-v2/a/b")
+        try f.write("home/.bun/install/cache/left-pad@1.0.0/index.js")
+        try f.write("home/.gradle/caches/modules-2/files-2.1/a.jar")
+        let context = f.context()
+        let found = try await rule.findings(in: context)
+        #expect(found.compactMap(\.owner).sorted() == ["Bun", "Gradle", "pip"])
+        let purge = try #require(found.first { $0.owner == "pip" })
+        #expect(
+            purge.action.arguments == [
+                f.url("home/bin/pip3").path, "--cache-dir", f.url("home/Library/Caches/pip").path, "cache",
+                "purge",
+            ])
+        #expect(found.filter { $0.owner != "pip" }.allSatisfy { $0.action == .trash && $0.bytes > 0 })
+        for finding in found { try await rule.revalidate(finding, in: context) }
+
+        // A Gradle daemon runs as java; the census names it by its main class.
+        let daemon = Liveness.programs(name: "java") {
+            [
+                "-Xmx512m", "-cp", "/x/gradle-daemon-main-8.10.jar",
+                "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+            ]
+        }
+        let pip3 = Liveness.programs(name: "Python") { ["/opt/homebrew/bin/pip3", "install", "x"] }
+        let busy = f.context(programs: daemon.union(pip3))
+        #expect(try await rule.findings(in: busy).compactMap(\.owner) == ["Bun"])
+        let gradle = try #require(found.first { $0.owner == "Gradle" })
+        await #expect(throws: Failure.self) { try await rule.revalidate(gradle, in: busy) }
+
+        // Used within the month: kept.
+        try f.touch("home/.bun/install/cache/left-pad@1.0.0/index.js")
+        #expect(try await rule.findings(in: f.context()).compactMap(\.owner).sorted() == ["Gradle", "pip"])
+    }
+
+    @Test func sharedBuildCachesAreRegenerableAndWaitForTheSimulator() async throws {
+        let rule = CacheToolRule.builds
+        #expect(rule.safety == .regenerable && rule.defaultMode == .automatic && rule.defaultHours == 168)
+        #expect(
+            CacheToolRule.downloads.safety == .recoverable && CacheToolRule.downloads.defaultMode == .review)
+        let f = try ToolchainFixture()
+        try f.write("home/Library/Developer/CoreSimulator/Caches/dyld/24A1/dyld_sim_shared_cache_arm64e")
+        let simulator = try #require(try await rule.findings(in: f.context()).first { $0.owner == "Simulator" })
+        #expect(simulator.action == .trash)
+        for program in ["launchd_sim", "Simulator"] {
+            #expect(
+                try await rule.findings(in: f.context(programs: [program])).allSatisfy {
+                    $0.owner != "Simulator"
+                })
+        }
+        let go = try #require(CacheTool.builds.first { $0.owner == "Go" })
+        #expect(go.environment == ["GOCACHE": "~/Library/Caches/go-build", "GOTOOLCHAIN": "local"])
     }
 
     @Test func dockerReportsItsImageWhenTheDaemonIsDown() async throws {

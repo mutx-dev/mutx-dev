@@ -391,9 +391,6 @@ extension IdleCacheRule {
                 path: "Library/Caches/typescript", owner: "TypeScript",
                 detail: "Type definitions the TypeScript server fetched for editors. It fetches them again."),
             CacheArea(
-                path: "Library/Caches/go-build", owner: "Go",
-                detail: "Go’s build cache. The next build rebuilds it."),
-            CacheArea(
                 path: "Library/Caches/ms-playwright-mcp", owner: "Playwright MCP",
                 detail: "Browser profiles of the Playwright MCP server. It creates new ones."),
             CacheArea(
@@ -418,9 +415,6 @@ extension IdleCacheRule {
         safety: .recoverable, defaultHours: 720,
         areas: [
             CacheArea(
-                path: "Library/Caches/pip", owner: "pip",
-                detail: "pip downloads packages again when it needs them."),
-            CacheArea(
                 path: "Library/Caches/pipx", owner: "pipx",
                 detail: "pipx downloads packages again when it needs them."),
             CacheArea(
@@ -436,14 +430,8 @@ extension IdleCacheRule {
                 path: "Library/Caches/bun", owner: "Bun",
                 detail: "Bun downloads packages again when it needs them."),
             CacheArea(
-                path: ".bun/install/cache", owner: "Bun",
-                detail: "Bun downloads packages again when it needs them."),
-            CacheArea(
                 path: "Library/Caches/deno", owner: "Deno",
                 detail: "Deno downloads modules again when it needs them."),
-            CacheArea(
-                path: "Library/Caches/Yarn", owner: "Yarn",
-                detail: "Yarn downloads packages again when it needs them."),
             CacheArea(
                 path: ".yarn/berry/cache", owner: "Yarn",
                 detail: "Yarn downloads packages again when it needs them."),
@@ -463,14 +451,8 @@ extension IdleCacheRule {
                 path: ".cargo/git/db", owner: "Cargo",
                 detail: "Git dependencies Cargo cloned. Builds clone them again."),
             CacheArea(
-                path: ".gradle/caches", owner: "Gradle",
-                detail: "Gradle downloads dependencies again on the next build."),
-            CacheArea(
                 path: ".gradle/wrapper/dists", owner: "Gradle",
                 detail: "Gradle versions the wrapper downloaded. The wrapper downloads them again."),
-            CacheArea(
-                path: "Library/Caches/org.swift.swiftpm", owner: "SwiftPM",
-                detail: "Package repositories and manifests SwiftPM cached. It fetches them again."),
             CacheArea(
                 path: "Library/Caches/pypoetry/cache", owner: "Poetry",
                 detail: "Package metadata Poetry cached. Its virtual environments stay."),

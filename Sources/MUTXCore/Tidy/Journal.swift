@@ -234,23 +234,25 @@ package actor TidyJournal {
 
     /// Permanently remove MUTX's own trashed items older than the grace period. Only items MUTX moved during
     /// unattended runs, verified by identity. Items a person trashed after review stay until they empty Trash.
-    /// A worktree's Git folder goes with it, which is what `git worktree prune` would have done. Returns how many
+    /// A worktree's Git folder goes with it, which is what `git worktree prune` would have done. `shorter` maps rule
+    /// ids to a shorter grace period of their own; a policy grace of 0 still leaves Trash alone. Returns how many
     /// items went and what they promised to free when they were trashed.
     ///
     /// Held system items are purged after the grace period whoever approved them: there is no Trash to empty by
     /// hand. With `heldOnly`, Trash is left alone.
-    package func purge(graceHours: Int, now: Date, heldOnly: Bool = false) async -> (
-        items: Int, promised: Int64
-    ) {
+    package func purge(graceHours: Int, now: Date, heldOnly: Bool = false, shorter: [String: Int] = [:]) async
+        -> (
+            items: Int, promised: Int64
+        )
+    {
         guard graceHours > 0 else { return (0, 0) }
         refresh()
-        let cutoff = now.addingTimeInterval(-Double(graceHours) * 3600)
         var purged = 0
         var bytes: Int64 = 0
         for id in itemIDs {
-            guard let item = items[id], item.entry.state == .trashed, item.entry.date <= cutoff else {
-                continue
-            }
+            guard let item = items[id], item.entry.state == .trashed else { continue }
+            let grace = min(graceHours, shorter[item.entry.rule] ?? graceHours)
+            guard item.entry.date <= now.addingTimeInterval(-Double(grace) * 3600) else { continue }
             if item.held {
                 guard (try? await helper.purge(id, graceHours: graceHours)) != nil,
                     (try? append(Line(change: Change(id: id, state: .purged, date: now)))) != nil

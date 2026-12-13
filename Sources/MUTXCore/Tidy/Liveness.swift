@@ -159,8 +159,61 @@ struct Census: Sendable {
 }
 
 extension Liveness {
-    /// Interpreters whose script name says more than the executable, such as `node …/playwright` or `python -m pytest`.
-    private static let interpreters: Set<String> = ["node", "python", "python3", "ruby", "perl", "bun", "deno"]
+    /// Interpreters whose script name says more than the executable, such as `node …/playwright`, `python -m pytest`
+    /// or `java … org.gradle.launcher.daemon.bootstrap.GradleDaemon`.
+    private static let interpreters: Set<String> = ["node", "python", "ruby", "perl", "bun", "deno", "java"]
+
+    /// Names a process answers to in `running(_:)`: its executable and, for an interpreter, the script it runs.
+    /// Package managers run as `node`, `python` or `java`, so `yarn`, `pnpm`, `pip` and a Gradle daemon are found by
+    /// script. Each name also counts without a script extension or version suffix (`yarn.js`, `pnpm.cjs`, `pip3.12`,
+    /// `python3.12`), so callers list one plain name per tool.
+    static func programs(name: String, arguments: () -> [String]?) -> Set<String> {
+        var names: Set<String> = [name, plain(name)]
+        if interpreters.contains(plain(name).lowercased()), let arguments = arguments(),
+            let script = script(arguments, java: plain(name).lowercased() == "java")
+        {
+            names.formUnion([script, plain(script)])
+        }
+        return names
+    }
+
+    /// `yarn.js` → `yarn`, `python3.12` → `python`, `pip3` → `pip`.
+    static func plain(_ name: String) -> String {
+        var name = Substring(name)
+        for suffix in [".js", ".cjs", ".mjs", ".py"] where name.hasSuffix(suffix) {
+            name = name.dropLast(suffix.count)
+            break
+        }
+        let stem = name.reversed().drop { $0.isNumber || $0 == "." }.reversed()
+        return stem.isEmpty ? String(name) : String(stem)
+    }
+
+    /// Java options whose value is the next argument, so it isn't mistaken for the main class.
+    private static let javaValues: Set<String> = [
+        "-cp", "-classpath", "--class-path", "-p", "--module-path", "--upgrade-module-path", "--add-modules",
+        "--add-opens", "--add-exports", "--add-reads", "--patch-module", "--limit-modules",
+        "--enable-native-access",
+    ]
+
+    /// The script or module in an interpreter's argv (without the executable): the first argument that isn't an
+    /// option. For Java, the main class's simple name or the `-jar` file.
+    static func script(_ arguments: [String], java: Bool = false) -> String? {
+        var arguments = arguments[...]
+        while let argument = arguments.popFirst() {
+            if argument == "-m" || (java && (argument == "-jar" || argument == "--module")) {
+                return arguments.first.map { java ? URL(filePath: $0).lastPathComponent : $0 }
+            }
+            if java && javaValues.contains(argument) {
+                _ = arguments.popFirst()
+                continue
+            }
+            if !argument.hasPrefix("-") {
+                guard java else { return URL(filePath: argument).lastPathComponent }
+                return argument.split(separator: "/").last?.split(separator: ".").last.map(String.init)
+            }
+        }
+        return nil
+    }
 
     static func census() -> Census {
         var result = Census()
@@ -188,9 +241,8 @@ extension Liveness {
             switch inspect(pid, uid: uid) {
             case .gone: continue
             case .failed: result.complete = false
-            case .inspected(let name, let paths, let hidden, let script):
-                result.programs.insert(name)
-                if let script { result.programs.insert(script) }
+            case .inspected(let name, let paths, let hidden, let programs):
+                result.programs.formUnion(programs)
                 result.hidden += hidden
                 result.holders += Set(paths).map { Liveness.Holder(pid: pid, name: name, path: $0) }
             }
@@ -200,7 +252,7 @@ extension Liveness {
 
     private enum Inspection {
         case gone, failed
-        case inspected(name: String, paths: [String], hidden: Int, script: String?)
+        case inspected(name: String, paths: [String], hidden: Int, programs: Set<String>)
     }
 
     private static func inspect(_ pid: pid_t, uid: uid_t) -> Inspection {
@@ -250,8 +302,8 @@ extension Liveness {
         }
         guard let mapped = Self.mapped(pid) else { return lost() }
         paths += mapped
-        let script = interpreters.contains(name.lowercased()) ? Self.script(pid) : nil
-        return .inspected(name: name, paths: paths, hidden: hidden, script: script)
+        let programs = Self.programs(name: name) { Self.arguments(pid) }
+        return .inspected(name: name, paths: paths, hidden: hidden, programs: programs)
     }
 
     /// Executables here come from the sealed, read-only system volume.
@@ -295,8 +347,8 @@ extension Liveness {
         }
     }
 
-    /// The script or module an interpreter runs, from KERN_PROCARGS2: `argc`, the executable path, then argv.
-    private static func script(_ pid: pid_t) -> String? {
+    /// The arguments after the executable, from KERN_PROCARGS2: `argc`, the executable path, then argv.
+    private static func arguments(_ pid: pid_t) -> [String]? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return nil }
@@ -308,12 +360,7 @@ extension Liveness {
         ).map { String(decoding: $0, as: UTF8.self) }
         guard !fields.isEmpty else { return nil }
         fields.removeFirst()  // the executable path
-        var arguments = fields.prefix(Int(max(0, argc))).dropFirst()
-        while let argument = arguments.popFirst() {
-            if argument == "-m" { return arguments.first }
-            if !argument.hasPrefix("-") { return URL(filePath: argument).lastPathComponent }
-        }
-        return nil
+        return Array(fields.prefix(Int(max(0, argc))).dropFirst())
     }
 
     private static func string<T>(_ tuple: T) -> String {

@@ -88,6 +88,7 @@ struct StubRule: TidyRule, TidyActionKinds {
     var ignoresCancellation = false
     var actions: Set<TidyAction.Kind> = [.trash, .command]
     var territory: [String]?
+    var graceHours: Int?
 
     var defaultMode: TidyMode { safety == .regenerable ? .automatic : .review }
 
@@ -262,6 +263,13 @@ struct TidyEngineTests {
             ["/usr/local/bin/docker", "image", "prune", "-a", "-f", "--filter", "until=24h"],
             ["/opt/homebrew/bin/uv", "cache", "prune"], [home + "/.local/bin/uv", "cache", "prune"],
             ["/opt/homebrew/bin/npm", "cache", "verify"],
+            ["/opt/homebrew/bin/pip3", "--cache-dir", home + "/Library/Caches/pip", "cache", "purge"],
+            ["/opt/homebrew/bin/yarn", "cache", "clean", "--cache-folder", home + "/Library/Caches/Yarn"],
+            [
+                "/usr/bin/swift", "package", "--cache-path", home + "/Library/Caches/org.swift.swiftpm",
+                "purge-cache",
+            ],
+            ["/opt/homebrew/bin/go", "clean", "-cache"], ["/usr/local/go/bin/go", "clean", "-cache"],
         ] {
             #expect(TidyExecutor.allowed(allowed, home: home), "\(allowed)")
         }
@@ -276,6 +284,10 @@ struct TidyEngineTests {
             ["/opt/homebrew/bin/docker", "image", "prune", "--filter", "until=1h", "--volumes"],
             ["/opt/homebrew/bin/uv", "cache", "clean"], ["/tmp/uv", "cache", "prune"],
             ["/opt/homebrew/bin/npm", "cache", "clean", "--force"], [],
+            ["/opt/homebrew/bin/pip3", "cache", "purge"],
+            ["/opt/homebrew/bin/pip3", "--cache-dir", "/", "cache", "purge"],
+            ["/usr/bin/swift", "package", "purge-cache"], ["/opt/homebrew/bin/go", "clean", "-modcache"],
+            ["/opt/homebrew/bin/yarn", "cache", "clean"], ["/tmp/go", "clean", "-cache"],
             ["/opt/homebrew/bin/docker", "builder", "prune", "--filter", "until=0s"],
             ["/opt/homebrew/bin/docker", "builder", "prune", "--filter", "until=23h"],
             ["/opt/homebrew/bin/docker", "builder", "prune", "--filter", "until=2024-01-01"],
@@ -362,7 +374,12 @@ struct TidyEngineTests {
         let journal = TidyJournal(directory: fixture.support)
         #expect(await journal.purge(graceHours: 1, now: Date()) == (0, 0))
         #expect(await journal.purge(graceHours: 0, now: Date().addingTimeInterval(86_400)) == (0, 0))
-        #expect(await journal.purge(graceHours: 1, now: Date().addingTimeInterval(7200)) == (1, 4096))
+        // A rule's shorter grace applies to its own items only, and a policy grace of 0 still leaves Trash alone.
+        #expect(await journal.purge(graceHours: 72, now: Date(), shorter: ["other": 0]) == (0, 0))
+        #expect(await journal.purge(graceHours: 0, now: Date(), shorter: ["scratch": 0]) == (0, 0))
+        #expect(
+            await journal.purge(graceHours: 72, now: Date().addingTimeInterval(7200), shorter: ["scratch": 1])
+                == (1, 4096))
         #expect(!FileManager.default.fileExists(atPath: try #require(byOriginal[automatic.path]?.trashed)))
         #expect(FileManager.default.fileExists(atPath: swappedTrash))
         #expect(FileManager.default.fileExists(atPath: try #require(byOriginal[reviewed.path]?.trashed)))
@@ -904,5 +921,32 @@ struct TidyEngineTests {
         policy.automatic = true
         _ = await executor.tidy(trigger: .scheduled, context: fixture.context(policy: policy))
         #expect(!FileManager.default.fileExists(atPath: trashed))
+    }
+
+    @Test func aRuleWithNoGraceIsEmptiedAtTheNextUnattendedRun() async throws {
+        let fixture = try TidyFixture()
+        var policy = fixture.policy
+        policy.automatic = true
+        policy.consented = ["build", "scratch"]
+        let build = try fixture.file("home/build.o")
+        let scratch = try fixture.file("home/scratch.tmp")
+        var quick = StubRule(id: "build")
+        quick.graceHours = 0
+        quick.found = [try fixture.finding(build, rule: "build")]
+        var kept = StubRule(id: "scratch")
+        kept.found = [try fixture.finding(scratch, rule: "scratch")]
+        let (_, run) = await fixture.executor([quick, kept]).tidy(
+            trigger: .scheduled, context: fixture.context(policy: policy))
+        let trashed = Dictionary(uniqueKeysWithValues: run.entries.map { ($0.rule, $0.trashed) })
+        let (buildTrash, scratchTrash) = (
+            try #require(trashed["build"] ?? nil), try #require(trashed["scratch"] ?? nil)
+        )
+        #expect(FileManager.default.fileExists(atPath: buildTrash))
+        quick.found = []
+        kept.found = []
+        _ = await fixture.executor([quick, kept]).tidy(
+            trigger: .scheduled, context: fixture.context(policy: policy))
+        #expect(!FileManager.default.fileExists(atPath: buildTrash))
+        #expect(FileManager.default.fileExists(atPath: scratchTrash))
     }
 }
