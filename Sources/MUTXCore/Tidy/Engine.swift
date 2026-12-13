@@ -235,12 +235,49 @@ package enum TidyEngine {
     /// `policy.automatic` is on. Plans older than four hours are refused. Returns a run with a single skip when
     /// another tidy holds the lock.
     package static func apply(_ plan: TidyPlan, trigger: TidyTrigger, context: TidyContext) async -> TidyRun {
-        await acting { await TidyExecutor().apply(plan, trigger: trigger, context: context) }
+        await TidyExecutor().apply(plan, trigger: trigger, context: context)
     }
 
-    /// Runs `body` with no survey cache or disk index bound, so every check while acting reads the disk itself.
-    static func acting<T>(_ body: () async -> T) async -> T {
-        await SurveyCache.$current.withValue(nil) { await DiskIndex.$current.withValue(nil) { await body() } }
+    /// Time to measure what one finding frees, and for a whole plan.
+    static let freeableSeconds: Double = 3
+    static let freeableBudget: Double = 30
+
+    /// `findings` with what each frees attached, for those that act on a path and don't carry it yet. Each gets at
+    /// most `seconds` and all of them together `budget`, a few at a time; one that runs out keeps its apparent size,
+    /// marked unmeasured. Reads metadata only, from the disk itself.
+    package static func freeable(
+        _ findings: [TidyFinding], seconds: Double = freeableSeconds, budget: Double = freeableBudget
+    ) async -> [TidyFinding] {
+        let wanted = findings.indices.filter { index in
+            let finding = findings[index]
+            return finding.freeable == nil && finding.path != nil
+                && [.trash, .removeWorktree].contains(finding.action.kind)
+        }
+        guard !wanted.isEmpty else { return findings }
+        let end = Date().addingTimeInterval(budget)
+        var result = findings
+        await withTaskGroup(of: (Int, Freeable).self) { group in
+            var next = 0
+            func start() {
+                guard next < wanted.count else { return }
+                let index = wanted[next]
+                let finding = findings[index]
+                next += 1
+                group.addTask {
+                    let deadline = min(end, Date().addingTimeInterval(seconds))
+                    let measured =
+                        Date() < deadline
+                        ? finding.url.flatMap { Freeable.measure($0, deadline: deadline) } : nil
+                    return (index, measured ?? .unmeasured(finding.bytes))
+                }
+            }
+            for _ in 0..<4 { start() }
+            while let (index, freeable) = await group.next() {
+                result[index].freeable = freeable
+                start()
+            }
+        }
+        return result
     }
 
     /// Record that a person reviewed and approved exactly `plan` in the app, so `mutx --apply` or MCP may apply it,
@@ -256,7 +293,7 @@ package enum TidyEngine {
 
     /// Move put-back entries to Trash again, for Redo. Each must still be the exact item that was put back.
     package static func redo(_ entries: [TidyEntry], context: TidyContext) async -> TidyRun {
-        await acting { await TidyExecutor().redo(entries, context: context) }
+        await TidyExecutor().redo(entries, context: context)
     }
 
     /// Resolve actions a crash interrupted between acting and recording. Skipped while another tidy runs.
@@ -273,7 +310,7 @@ package enum TidyEngine {
     }
 
     package static func tidy(trigger: TidyTrigger, context: TidyContext) async -> (TidySurvey, TidyRun) {
-        await acting { await TidyExecutor().tidy(trigger: trigger, context: context) }
+        await TidyExecutor().tidy(trigger: trigger, context: context)
     }
 
 }

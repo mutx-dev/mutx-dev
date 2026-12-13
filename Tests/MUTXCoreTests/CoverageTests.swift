@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import MUTXSystem
 import Testing
 
 @testable import MUTXCore
@@ -269,6 +270,89 @@ struct CoverageTests {
         #expect(report.unexplained.first?.path == f.home.appending(path: "Notes").path)
         #expect(report.unexplained.first?.unexplained == notes)
         #expect(!report.unexplained.contains { $0.path.hasPrefix(f.home.appending(path: "Code").path) })
+    }
+
+    @Test func everyMeasuredByteFallsInOneCategory() async throws {
+        let f = try CoverageFixture()
+        let music = try f.file("home/Music/Music/Media/song.m4a", size: 40_000)
+        let archive = try f.file("home/Archives-Offline/2019/box.tar", size: 30_000)
+        let library = try f.file("home/Old/Trip.photoslibrary/originals/a.heic", size: 20_000)
+        let documentsRepo = try f.file("home/Documents/site/.git/HEAD", size: 100)
+        let appData = try f.file("home/Library/Application Support/Some App/state.db", size: 25_000)
+        let iCloud = try f.file("home/Library/Mobile Documents/com~apple~CloudDocs/notes.txt", size: 6_000)
+        let cache = try f.file("home/Library/Caches/Tool/blob", size: 15_000)
+        let loose = try f.file("home/Monero/chain.lmdb", size: 50_000)
+        let app = try f.file("volume/Applications/Tool.app/Contents/MacOS/tool", size: 35_000)
+        let shared = try f.file("volume/Users/Shared/Edit.fcpbundle/media", size: 12_000)
+        let rule = TerritoryRule(id: "caches", paths: [f.home.appending(path: "Library/Caches/Tool")])
+
+        let report = try await CoverageReport.measure(
+            f.context, rules: [rule], shared: f.shared, fullDiskAccess: true,
+            system: [f.base.appending(path: "volume").path])
+        #expect(report.explained == cache)
+        #expect(report.project == documentsRepo)
+        #expect(report.personal == music + archive + library + iCloud + shared)
+        #expect(report.system == appData + app)
+        #expect(report.unexplainedBytes == loose)
+        #expect(report.measured == report.explained + report.project + report.personal + report.system + loose)
+        #expect(abs(report.coverage - Double(report.measured - loose) / Double(report.measured)) < 1e-9)
+        #expect(report.unexplained.first?.path == f.home.appending(path: "Monero").path)
+        #expect(report.unexplained.allSatisfy { $0.unexplained > 0 })
+        #expect(report.areas.map(\.personal).reduce(0, +) == report.personal)
+        #expect(report.areas.map(\.system).reduce(0, +) == report.system)
+        #expect(report.areas.map(\.bytes).reduce(0, +) == report.measured)
+    }
+
+    @Test func theSystemHelperAddsOnlyWhatTheWalkCouldNotRead() async throws {
+        struct Helper: SystemHelping {
+            let measurements: [SystemMeasurement]
+            var available: Bool { true }
+            func measure() async throws -> [SystemMeasurement] { measurements }
+            func candidates() async throws -> [SystemCandidate] { [] }
+            func hold(_ request: SystemHoldRequest) async throws -> SystemHeldItem { throw SystemRefusal("no") }
+            func restore(_ id: String) async throws {}
+            func purge(_ id: String, graceHours: Int) async throws {}
+            func held() async throws -> [SystemHeldItem] { [] }
+            func purgePageCache() async throws {}
+        }
+        let f = try CoverageFixture()
+        let open = try f.file("volume/db/open/file", size: 10_000)
+        try f.file("volume/db/locked/secret", size: 10_000)
+        try #require(chmod(f.base.appending(path: "volume/db/locked").path, 0) == 0)
+        let db = f.base.appending(path: "volume/db").path
+        // The helper sees the whole area, the part the walk read included, and a nested area inside it.
+        let helper = Helper(measurements: [
+            SystemMeasurement(
+                area: "db", title: "Databases", path: db, bytes: open + 1_000_000, complete: true),
+            SystemMeasurement(
+                area: "locked", title: "Locked", path: db + "/locked", bytes: 1_000_000, complete: true,
+                parent: "db"),
+            SystemMeasurement(
+                area: "other-accounts-temporary", title: "Others", path: "/private/var/folders", bytes: 500,
+                complete: true, count: 1),
+        ])
+        let usage = APFSUsage(
+            container: "disk9", capacity: 1_000_000_000, free: 400_000_000,
+            volumes: [
+                .init(name: "Data", roles: ["Data"], device: "disk9s5", used: 500_000_000),
+                .init(name: "Macintosh HD", roles: ["System"], device: "disk9s1", used: 90_000_000),
+            ], data: "disk9s5", others: [.init(name: "iOS Simulator", roles: [], device: "disk12s1", used: 5)])
+        let report = try await CoverageReport.measure(
+            f.context, rules: [], shared: f.shared, fullDiskAccess: true,
+            system: [f.base.appending(path: "volume").path], helper: helper, volumes: { _ in usage })
+        let locked = f.base.appending(path: "volume/db/locked").path
+        #expect(report.rootOnly == [locked])
+        #expect(report.privileged?.map(\.area) == ["db", "other-accounts-temporary"])
+        #expect(report.privilegedBytes == 1_000_500)
+        #expect(report.measured == open)
+        let reconciliation = try #require(report.reconciliation)
+        let lines = Dictionary(uniqueKeysWithValues: reconciliation.lines.map { ($0.id, $0) })
+        #expect(lines["privileged"]?.bytes == 1_000_500 && lines["privileged"]?.source == .helper)
+        #expect(lines["unattributed"]?.bytes == 500_000_000 - report.measured - 1_000_500)
+        #expect(lines["volume.disk9s1"]?.bytes == 90_000_000 && lines["volume.disk9s1"]?.source == .macOS)
+        #expect(lines["container"]?.bytes == 10_000_000)
+        #expect(reconciliation.total == usage.used)
+        #expect(reconciliation.others.map(\.name) == ["iOS Simulator"])
     }
 
     /// Timing only, read-only: `MUTX_BENCH=real swift test --filter realHome` measures this Mac's home and temporary folders.

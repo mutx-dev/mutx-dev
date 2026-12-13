@@ -84,6 +84,13 @@ enum MCPServer {
                 ]),
             ],
             [
+                "name": "disk_coverage",
+                "description":
+                    "Measure the whole data volume and account for every byte: what rules explain, known project work, the user's own files (by place and folder type, contents never read), apps and system data, and the largest unexplained folders, then how it adds up to the container's used space macOS reports, with the other volumes, unreadable folders and the remainder named. Reads metadata only; can take minutes when the disk index is cold.",
+                "annotations": reading,
+                "inputSchema": schema([:]),
+            ],
+            [
                 "name": "worktrees",
                 "description":
                     "Worktree findings: linked worktrees and their admin data that rules found removable.",
@@ -224,6 +231,8 @@ enum MCPServer {
                 return text("range must be 24h, 7d, 30d or 90d.", error: true)
             }
             return result(await tidier.usage(range: parsed))
+        case "disk_coverage":
+            return result(await tidier.coverage())
         default:
             return result(await tidier.worktrees())
         }

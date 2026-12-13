@@ -110,9 +110,9 @@ struct TidyOverview {
 
     func group(_ group: TidyGroup) -> [RuleStatus] { rules.filter { $0.rule.group == group } }
 
-    /// Bytes still reclaimed by each run: restored entries no longer count.
+    /// Bytes each run promised to free, measured at plan time: restored entries no longer count.
     static func reclaimed(_ run: TidyRun) -> Int64 {
-        run.entries.filter { $0.state != .restored }.reduce(0) { $0 &+ $1.bytes }
+        run.entries.filter { $0.state != .restored }.reduce(0) { $0 &+ $1.promised }
     }
 
     /// Bytes reclaimed per bin, split into unattended runs and runs a person started.

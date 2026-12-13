@@ -226,6 +226,57 @@ struct HeadlessTests {
         #expect(report.text.contains("Known project work\t50%"))
     }
 
+    @Test func coverageShowsHowEveryByteAddsUpToWhatMacOSReports() async throws {
+        let fixture = try Fixture()
+        var environment = fixture.environment
+        environment.coverage = { context, _ in
+            let usage = APFSUsage(
+                container: "disk3", capacity: 10_000, free: 3_000,
+                volumes: [
+                    .init(name: "Data", roles: ["Data"], device: "disk3s5", used: 6_000),
+                    .init(name: "VM", roles: ["VM"], device: "disk3s6", used: 900),
+                ], data: "disk3s5", others: [])
+            let reconciliation = Reconciliation(
+                usage: usage, used: 7_000, purgeable: 40, drift: 0,
+                measured: .init(
+                    explained: 1_000, project: 1_000, personal: 2_000, system: 1_000, unexplained: 500),
+                privileged: nil, unreadable: 2)
+            return CoverageReport(
+                date: context.now, used: 7_000, free: 3_000, measured: 5_500, explained: 1_000, project: 1_000,
+                personal: 2_000, system: 1_000, areas: [], unreadable: ["/private/var/db"],
+                rootOnly: ["/private/var/db"], reconciliation: reconciliation)
+        }
+        let report = await Tidier(environment: environment).coverage()
+        let object = try object(report)
+        #expect(object["unexplainedBytes"] as? Int == 500)
+        let reconciliation = try #require(object["reconciliation"] as? [String: Any])
+        #expect(reconciliation["total"] as? Int == 7_000 && reconciliation["balanced"] as? Bool == true)
+        let lines = try #require(reconciliation["lines"] as? [[String: Any]])
+        #expect(lines.first { $0["id"] as? String == "unattributed" }?["bytes"] as? Int == 500)
+        #expect(object["rootOnly"] as? [String] == ["/private/var/db"])
+        #expect(report.text.contains("Your files\t36%"))
+        #expect(report.text.contains("Not measured"))
+        #expect(report.text.contains("VM (VM) (reported by macOS)"))
+        #expect(report.text.contains("within"))
+    }
+
+    @Test func plansShowWhatTheyFreeBesideTheirSize() async throws {
+        let fixture = try Fixture()
+        var environment = fixture.environment
+        environment.freeable = { findings in
+            findings.map { finding in
+                var measured = finding
+                measured.freeable = .unmeasured(finding.bytes)
+                return measured
+            }
+        }
+        let report = await Tidier(environment: environment).plan(
+            rules: ["scratch"], scope: fixture.scratch.appending(path: "project").path, creator: .cli)
+        #expect(report.text.contains("4 KB, frees 4 KB: MUTX couldn’t measure what it frees in time"))
+        #expect(try object(report)["freeable"] as? Int == 4096)
+        #expect(report.text.contains("when Trash is emptied"))
+    }
+
     @Test func scopesAreBoundedByWholePathComponents() throws {
         #expect(Tidier.within("/a/project/.build", "/a/project"))
         #expect(Tidier.within("/a/project", "/a/project"))
@@ -310,8 +361,8 @@ struct HeadlessTests {
         #expect(scoped.code == HeadlessReport.done)
         let json = try object(scoped)
         let keys: Set<String> = [
-            "plan", "created", "expires", "creator", "bytes", "census", "rules", "problems", "surveyed",
-            "cached",
+            "plan", "created", "expires", "creator", "bytes", "freeable", "census", "rules", "problems",
+            "surveyed", "cached",
         ]
         #expect(Set(json.keys) == keys)
         let groups = try #require(json["rules"] as? [[String: Any]])
@@ -322,7 +373,7 @@ struct HeadlessTests {
         #expect(
             Set(items[0].keys) == [
                 "rule", "path", "title", "detail", "bytes", "lastActivity", "owner", "action", "arguments",
-                "asksFirst",
+                "asksFirst", "freeable", "freeableNote",
             ])
         #expect(items[0]["asksFirst"] is NSNull)
         // A filtered survey says nothing about the whole disk, so it must not overwrite status.
@@ -405,7 +456,12 @@ struct HeadlessTests {
         #expect(trigger == .hook)
         #expect(plan.findings.map(\.path) == [fixture.scratch.appending(path: "project/.build").path])
         let json = try object(report)
-        #expect(Set(json.keys) == ["run", "trigger", "started", "finished", "bytes", "entries", "skipped"])
+        #expect(
+            Set(json.keys) == [
+                "run", "trigger", "started", "finished", "bytes", "promised", "inTrash", "space", "purge",
+                "entries",
+                "skipped",
+            ])
     }
 
     @Test func runsNeverOverlap() async throws {
@@ -671,7 +727,7 @@ struct HeadlessTests {
         #expect(
             Set(tools.compactMap { $0["name"] as? String }) == [
                 "tidy_status", "tidy_plan", "tidy_apply", "explain_path", "protect_path", "list_rules",
-                "worktrees", "usage_summary",
+                "worktrees", "usage_summary", "disk_coverage",
             ])
         for tool in tools {
             #expect((tool["inputSchema"] as? [String: Any])?["additionalProperties"] as? Bool == false)

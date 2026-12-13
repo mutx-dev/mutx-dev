@@ -495,6 +495,14 @@ struct FindingRow: View {
             Spacer(minLength: 10)
             VStack(alignment: .trailing, spacing: 3) {
                 Text(Readout.size(finding.bytes)).monospacedDigit().fontWeight(.medium)
+                if finding.sharesSpace, let freeable = finding.freeable {
+                    Text("frees \(Readout.size(freeable.bytes))").font(.system(size: 11)).foregroundStyle(
+                        Ink.warning
+                    )
+                    .help(
+                        freeable.reason.map { "Removing it frees \(Readout.size(freeable.bytes)): \($0)." }
+                            ?? "")
+                }
                 if let date = finding.lastActivity {
                     Text(TidyFormat.relative(date)).font(.system(size: 11)).foregroundStyle(Ink.muted)
                 }
@@ -567,6 +575,8 @@ struct TidyReview: View {
     @State private var chosen = Set<String>()
     @State private var confirming = false
     @State private var result: String?
+    /// The findings with what each frees, once measured; until then their apparent sizes.
+    @State private var measured: [TidyFinding]?
 
     var body: some View {
         if let id = result, let report = tidy.report, report.id == id {
@@ -581,13 +591,15 @@ struct TidyReview: View {
     }
 
     private var review: some View {
-        let selected = request.findings.filter { chosen.contains($0.id) }
+        let findings = measured ?? request.findings
+        let selected = findings.filter { chosen.contains($0.id) }
         let bytes = selected.reduce(Int64.zero) { $0 &+ $1.bytes }
+        let frees = selected.reduce(Int64.zero) { $0 &+ $1.promised }
         return VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .firstTextBaseline) {
                 Text(request.title).font(.system(size: 21, weight: .semibold)).lineLimit(1)
                 Spacer()
-                Text(Readout.size(request.findings.reduce(Int64.zero) { $0 &+ $1.bytes }))
+                Text(Readout.size(findings.reduce(Int64.zero) { $0 &+ $1.bytes }))
                     .font(.system(size: 19, weight: .medium)).monospacedDigit()
             }
             ReportMessage(
@@ -595,14 +607,14 @@ struct TidyReview: View {
                     "Nothing is selected. Choose what to tidy. MUTX re-checks each item right before acting, and you can put trashed items back from Activity."
             )
             HStack {
-                Button("Select All") { chosen = Set(request.findings.map(\.id)) }
+                Button("Select All") { chosen = Set(findings.map(\.id)) }
                 Button("Clear") { chosen = [] }.disabled(chosen.isEmpty)
                 Spacer()
             }.controlSize(.small)
             Line()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(request.findings) { finding in
+                    ForEach(findings) { finding in
                         FindingRow(
                             finding: finding,
                             selected: Binding(
@@ -616,7 +628,9 @@ struct TidyReview: View {
             HStack {
                 Text(
                     selected.isEmpty
-                        ? "Nothing selected" : "\(selected.count) selected · \(Readout.size(bytes))"
+                        ? "Nothing selected"
+                        : "\(selected.count) selected · \(Readout.size(bytes))"
+                            + (frees < bytes ? ", frees \(Readout.size(frees)) once Trash is emptied" : "")
                 )
                 .foregroundStyle(Ink.muted).monospacedDigit()
                 Spacer()
@@ -626,6 +640,7 @@ struct TidyReview: View {
             }
         }
         .padding(25).frame(width: 760, height: 580).background(Ink.dashboard)
+        .task { measured = await TidyEngine.freeable(request.findings) }
         .alert("Tidy \(selected.count) \(selected.count == 1 ? "item" : "items")?", isPresented: $confirming) {
             Button("Cancel", role: .cancel) {}
             Button("Tidy") {
@@ -729,12 +744,12 @@ private struct CoveragePanel: View {
                 VStack(spacing: 14) {
                     if tidy.measuringCoverage {
                         ProgressView()
-                        Text("Measuring your home folder and temporary folders…").foregroundStyle(Ink.muted)
+                        Text("Measuring every folder on your Mac…").foregroundStyle(Ink.muted)
                     } else {
                         Empty(
                             icon: "chart.pie", title: "How much can MUTX explain?",
                             hint:
-                                "Coverage measures your home folder and temporary folders, then shows which rules account for each large area and what nothing explains yet."
+                                "Coverage measures every folder on your Mac’s data volume, sorts each byte into what rules explain, your projects, your own files, apps and system data, and shows how it adds up to the space macOS reports as used."
                         )
                         Button("Measure Coverage") { tidy.measureCoverage() }.buttonStyle(
                             PrimaryAction(emphasized: true))
@@ -746,11 +761,21 @@ private struct CoveragePanel: View {
         .task { if tidy.coverage == nil && permissions.fullDisk == .granted { tidy.measureCoverage() } }
     }
 
+    /// The categories in display order, with their colors. Unexplained comes last.
+    private func categories(_ report: CoverageReport) -> [(String, Int64, Color)] {
+        [
+            ("Explained by rules", report.explained, Ink.positive), ("Projects", report.project, Ink.orange),
+            ("Your files", report.personal, Ink.muted),
+            ("Apps and system", report.system, Ink.faint.opacity(0.45)),
+            ("Unexplained", report.unexplainedBytes, Ink.warning),
+        ]
+    }
+
     @ViewBuilder private func content(_ report: CoverageReport) -> some View {
         HStack(alignment: .bottom, spacing: 40) {
             ReadoutTitle(
-                value: report.ratio.formatted(.percent.precision(.fractionLength(0))),
-                subtitle: "of \(Readout.size(report.measured)) measured is covered by a rule")
+                value: report.coverage.formatted(.percent.precision(.fractionLength(0))),
+                subtitle: "of \(Readout.size(report.measured)) measured is accounted for")
             Spacer()
             Button {
                 tidy.measureCoverage()
@@ -760,17 +785,23 @@ private struct CoveragePanel: View {
         }
         GeometryReader { geo in
             HStack(spacing: 2) {
-                Capsule().fill(Ink.positive).frame(width: max(4, geo.size.width * report.ratio))
-                Capsule().fill(Ink.line)
+                ForEach(categories(report), id: \.0) { _, bytes, color in
+                    Capsule().fill(color).frame(
+                        width: max(
+                            bytes > 0 ? 4 : 0, geo.size.width * Double(bytes) / Double(max(1, report.measured)))
+                    )
+                }
             }
         }.frame(height: 8)
         HStack(spacing: 22) {
-            Metric("Explained", Readout.size(report.explained))
-            Metric("Unexplained", Readout.size(report.measured - report.explained))
-            Metric("Used on disk", Readout.size(report.used))
-            Metric("Free", Readout.size(report.free))
-            Metric("Unreadable", report.unreadable.count.formatted())
+            ForEach(categories(report), id: \.0) { name, bytes, color in
+                HStack(alignment: .top, spacing: 7) {
+                    Swatch(color: color).padding(.top, 5)
+                    Metric(name, Readout.size(bytes))
+                }
+            }
         }
+        if let reconciliation = report.reconciliation { reconciled(reconciliation) }
         if !report.unreadable.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -803,6 +834,43 @@ private struct CoveragePanel: View {
         }
     }
 
+    /// Every line that makes up the container's used space, with what it is, and whether it matches macOS.
+    private func reconciled(_ reconciliation: Reconciliation) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("How \(Readout.size(reconciliation.used)) used adds up").font(
+                    .system(size: 16, weight: .medium))
+                Spacer()
+                Text(
+                    reconciliation.balanced
+                        ? "Matches macOS within \(Readout.size(reconciliation.tolerance))"
+                        : "\(Readout.size(abs(reconciliation.difference))) off what macOS reports"
+                ).font(.system(size: 12)).foregroundStyle(reconciliation.balanced ? Ink.muted : Ink.warning)
+            }.padding(.bottom, 10)
+            ForEach(reconciliation.lines) { line in
+                Line()
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(line.title).fontWeight(.medium)
+                        Text(line.detail).font(.system(size: 11)).foregroundStyle(Ink.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer()
+                    if line.source != .measured {
+                        Text(line.source.label).font(.system(size: 11)).foregroundStyle(Ink.faint)
+                    }
+                    Text(Readout.size(line.bytes)).monospacedDigit().frame(width: 90, alignment: .trailing)
+                }.font(.system(size: 13)).padding(.vertical, 7)
+            }
+            if let purgeable = reconciliation.purgeable, purgeable > 0 {
+                Text(
+                    "macOS can purge \(Readout.size(purgeable)) of this on demand. It’s already counted above."
+                )
+                .font(.system(size: 11)).foregroundStyle(Ink.muted).padding(.top, 8)
+            }
+        }
+    }
+
     private func areaRow(_ area: CoverageReport.Area, total: Int64) -> some View {
         let url = URL(filePath: area.path)
         let titles = area.rules.map { TidyEngine.rule($0)?.title ?? $0 }
@@ -810,18 +878,18 @@ private struct CoveragePanel: View {
         return HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    Swatch(color: area.rules.isEmpty ? Ink.warning : Ink.positive)
+                    Swatch(color: area.unexplained * 2 > area.bytes ? Ink.warning : Ink.positive)
                     Text(url.shortPath).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(area.path)
                     if protected {
                         Image(systemName: "lock.fill").font(.system(size: 11)).foregroundStyle(Ink.muted)
                             .help("Protected")
                     }
                 }
-                Text(titles.isEmpty ? "Not explained by any rule" : titles.joined(separator: " · "))
+                Text(titles.isEmpty ? Self.category(area) : titles.joined(separator: " · "))
                     .font(.system(size: 12)).foregroundStyle(Ink.muted).lineLimit(1)
                 ShareBar(
                     fraction: Double(area.bytes) / Double(max(1, total)),
-                    tint: area.rules.isEmpty ? Ink.warning : Ink.positive)
+                    tint: area.unexplained * 2 > area.bytes ? Ink.warning : Ink.positive)
             }
             Text(Readout.size(area.bytes)).monospacedDigit().fontWeight(.medium).frame(
                 width: 100, alignment: .trailing)
@@ -843,6 +911,18 @@ private struct CoveragePanel: View {
             }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         }
         .font(.system(size: 14)).frame(height: 58)
+    }
+}
+
+extension CoveragePanel {
+    /// What accounts for most of an area no rule names.
+    fileprivate static func category(_ area: CoverageReport.Area) -> String {
+        let parts = [
+            (area.project, "Project work"), (area.personal, "Your files"),
+            (area.system, "Apps and system data"),
+            (area.unexplained, "Not explained by any rule"),
+        ]
+        return parts.max { $0.0 < $1.0 }?.1 ?? "Not explained by any rule"
     }
 }
 
@@ -900,6 +980,9 @@ private struct ActivityPanel: View {
                                     run.finished == nil ? "Didn’t finish" : nil
                                 ).compactMap(\.self).joined(separator: " · ")
                             ).font(.system(size: 12)).foregroundStyle(Ink.muted)
+                            if let space = Tidier.space(run) {
+                                Text(space).font(.system(size: 11)).foregroundStyle(Ink.faint).lineLimit(2)
+                            }
                         }
                         Spacer()
                         Text(Readout.size(TidyOverview.reclaimed(run))).monospacedDigit().fontWeight(.medium)
@@ -976,6 +1059,7 @@ struct CleanupReportView: View {
         VStack(alignment: .leading) {
             Text("Cleanup Report").font(.title2)
             Text(summary).foregroundStyle(.secondary)
+            if let space = Tidier.space(report.run) { Text(space).font(.callout).foregroundStyle(.secondary) }
             List {
                 if !report.failures.isEmpty {
                     Section("Failed") {
