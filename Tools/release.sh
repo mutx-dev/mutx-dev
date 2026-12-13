@@ -24,8 +24,8 @@ notarize() {
 
 Tools/build.sh release
 mkdir -p "$output" "$state"
-codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$app"
-codesign --verify --deep --strict --verbose=2 "$app"
+# The helper, and with ES_PROFILE the Endpoint Security extension, are signed before the app that contains them.
+Tools/sign.sh "$app" "$SIGNING_IDENTITY" --options runtime --timestamp
 ditto -c -k --sequesterRsrc --keepParent "$app" "$state/submission.zip"
 notarize "$state/submission.zip" "$app" app
 spctl --assess --type execute --verbose=2 "$app"

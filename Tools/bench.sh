@@ -2,7 +2,8 @@
 # Times MUTX against other disk-usage tools over the same folder and records each tool's total.
 # Usage: Tools/bench.sh [root] [runs]. Needs hyperfine, dua, pdu, gdu-go and dust (Homebrew).
 # Each run records the load average, so runs on a busy Mac and a quiet one sit side by side.
-# The page cache stays warm for every tool; purging it needs root.
+# The page cache stays warm for every tool. With COLD=1, MUTX's system helper (Settings → Access → Measure and
+# tidy system areas) purges it before each first-scan run, so every tool starts from disk.
 set -euo pipefail
 cd "${0:A:h}/.."
 root="${1:-$HOME}"
@@ -36,7 +37,13 @@ for name cmd in ${(kv)tools}; do
 done
 
 # First scan: every tool walks the whole tree, MUTX included (it rebuilds its index).
-hyperfine -N -i --warmup 1 --runs "$runs" --export-json "$out/first-scan.json" \
+cold=()
+if [[ -n ${COLD:-} ]]; then
+  "$mutx" --purge-page-cache
+  cold=(--prepare "'$mutx' --purge-page-cache")
+  print -- "cold page cache" >> "$out/machine.txt"
+fi
+hyperfine -N -i --warmup 1 --runs "$runs" "${cold[@]}" --export-json "$out/first-scan.json" \
   ${(v)tools}
 
 # Second look: the other tools have to walk again; MUTX answers from its index.

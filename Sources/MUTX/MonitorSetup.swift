@@ -253,6 +253,7 @@ struct AccessPreferences: View {
                 Text(permissions.problem ?? "MUTX never asks for Desktop, Documents or Downloads.")
                     .font(.callout).foregroundStyle(.secondary)
             }
+            Section { SystemAccessRows() }
         }
         .formStyle(.grouped)
         .task { await permissions.watch() }

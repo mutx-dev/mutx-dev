@@ -1,6 +1,6 @@
 # MUTX for Mac
 
-MUTX keeps Macs that run coding agents tidy with deterministic rules, measures storage and usage, and lets people test Git changes together. Keep the product local and small. No account, hosted service, network call or model call. The only background process is the optional hourly LaunchAgent that runs the same rules headless.
+MUTX keeps Macs that run coding agents tidy with deterministic rules, measures storage and usage, and lets people test Git changes together. Keep the product local and small. No account, hosted service, network call or model call. The background processes are all optional: the hourly LaunchAgent that runs the same rules headless, the on-demand root helper for system areas, and the Endpoint Security extension in builds that have one (see docs/tidy.md).
 
 - Follow the safety model in [docs/tidy.md](docs/tidy.md). Rules only find and revalidate; the engine acts. A rule's safety class caps its mode, irreplaceable data is never automatic, and unattended runs need the user's master switch. Never preselect review items. Revalidate identity and liveness immediately before every action. Fail closed when the process census is incomplete.
 - Storage checks read metadata. Only read session logs for usage when explicitly enabled. Never store transcripts, file contents or commands from repositories, and never send analytics.

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import MUTXSystem
 
 /// The user's standing decisions. Stored as JSON so agents and people can read it. Only values that differ from the
 /// defaults are written, so a hand-edited file stays short and later defaults reach everyone who never chose.
@@ -115,7 +116,11 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     /// A listed or built-in location also protects every folder that contains it, so trashing `~/Library` can never
     /// take `~/Library/Keychains` with it. A `.mutx-keep` file protects the folder it is in and everything below.
     /// Research holdouts are folders whose name starts with `UNREAD`, in capitals.
-    package func protects(_ url: URL) -> Bool {
+    package func protects(_ url: URL) -> Bool { protects(url, checkingMarkers: true) }
+
+    /// Without `checkingMarkers`, only the listed and built-in locations count. For root-owned folders the user can't
+    /// look into, where the system helper checks markers as root instead.
+    package func protects(_ url: URL, checkingMarkers: Bool) -> Bool {
         guard let path = Self.normalized(url.path) else { return true }
         let folded = path.lowercased()
         let home = (Self.normalized(home) ?? "/").lowercased()
@@ -123,17 +128,12 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
         let locations = protected.map { $0.lowercased() } + Self.builtIn.map { home + "/" + $0 } + Self.system
         if locations.contains(where: { Self.overlaps(folded, $0) }) { return true }
         if path.split(separator: "/").contains(where: { Self.keeps(String($0)) }) { return true }
-        return markers.kept(path)
+        return checkingMarkers && markers.kept(path)
     }
 
     /// True for a file or folder name that protects whatever contains it: a `.mutx-keep` marker, a research holdout
     /// (`UNREAD…`, in capitals), an offline archive or a Time Machine store. `TreeStats` reports these below a target.
-    package static func keeps(_ name: String) -> Bool {
-        if name == ".mutx-keep" || name.hasPrefix("UNREAD") { return true }
-        let folded = name.lowercased()
-        return folded == "archives-offline" || folded == "backups.backupdb" || folded.hasSuffix(".backupbundle")
-            || folded == ".timemachine"
-    }
+    package static func keeps(_ name: String) -> Bool { SystemKeep.keeps(name) }
 
     /// Relative to home. Synced, secret or personal places that no rule should ever reach.
     private static let builtIn = [
