@@ -292,15 +292,20 @@ struct Tidier: Sendable {
     /// Brings the disk index up to date, walking from scratch if it must, and reports its size, age and how long
     /// loading, replaying and saving took. With `verify`, also walks the disk from scratch right after and lists the
     /// folders whose numbers differ, which only changes made in between should explain. Reads metadata only.
-    func index(verify: Bool = false, bench: Bool = false) async -> HeadlessReport {
+    /// `scope` indexes one folder under its own file instead of the whole volume, for timing against other tools.
+    func index(verify: Bool = false, bench: Bool = false, scope root: String? = nil) async -> HeadlessReport {
         if bench { return await benchmark() }
-        if !verify, let shared = environment.sharedIndex() { return resident(shared) }
+        if !verify, root == nil, let shared = environment.sharedIndex() { return resident(shared) }
         let context = await environment.context()
         let folder = environment.indexFolder
         let access = CoverageReport.hasFullDiskAccess(home: context.home)
-        let scope = DiskIndexScope(
-            home: context.home, temporary: context.temporary, shared: URL(filePath: "/private/tmp"),
-            fullDiskAccess: access)
+        let scope =
+            root.map {
+                DiskIndexScope(root: URL(filePath: $0, directoryHint: .isDirectory), fullDiskAccess: access)
+            }
+            ?? DiskIndexScope(
+                home: context.home, temporary: context.temporary, shared: URL(filePath: "/private/tmp"),
+                fullDiskAccess: access)
         let opened: (DiskIndex, DiskIndexStatus)
         do {
             guard let result = try await DiskIndex.open(scope, in: folder) else {

@@ -38,6 +38,16 @@ package struct DiskIndexScope: Sendable, Equatable {
         skippedExtensions = fullDiskAccess ? [] : CoverageReport.promptingExtensions
     }
 
+    /// One folder and everything in it, under its own index file: `mutx --index --scope` times the index against
+    /// other tools on the same tree.
+    package init(root: URL, fullDiskAccess: Bool) {
+        roots = [Root(path: StorageLocation.physical(root).path, ownedOnly: false)]
+        self.fullDiskAccess = fullDiskAccess
+        let home = StorageLocation.physical(FileManager.default.homeDirectoryForCurrentUser).path
+        skipped = fullDiskAccess ? [] : Set(CoverageReport.promptingFolders.map { home + "/" + $0 })
+        skippedExtensions = fullDiskAccess ? [] : CoverageReport.promptingExtensions
+    }
+
     /// Roots strictly inside `path`, also through the Data volume's own path. Each is walked on its own, so what
     /// the index records under `path` leaves them out.
     package static func nested(in path: String, roots: some Sequence<String>) -> [String] {

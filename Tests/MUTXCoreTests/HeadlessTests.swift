@@ -187,6 +187,9 @@ struct HeadlessTests {
         #expect(try Headless.parse(["--coverage", "--json"]) == .coverage(json: true))
         #expect(try Headless.parse(["--index"]) == .index(json: false, verify: false))
         #expect(try Headless.parse(["--index", "--verify", "--json"]) == .index(json: true, verify: true))
+        #expect(
+            try Headless.parse(["--index", "--scope", "/tmp/x"])
+                == .index(json: false, verify: false, scope: "/tmp/x"))
         #expect(try Headless.parse(["--index", "--bench"]) == .index(json: false, verify: false, bench: true))
         #expect(try Headless.parse(["--size", "/p"]) == .size("/p", since: nil, json: false))
         #expect(
