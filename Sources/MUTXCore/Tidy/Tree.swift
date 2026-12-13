@@ -558,31 +558,13 @@ final class DirectoryReader {
 }
 
 /// A bounded set of threads sharing a job stack. Jobs may add more jobs; `run` returns once none are left.
-/// The worker a pool thread runs as, so `WorkPool.open` can tell when the pool wrote it off. Its fields are only
-/// touched under the pool's condition lock.
-private final class PoolWorker: @unchecked Sendable {
-    var abandoned = false
-    var blockedPath: String?
-    var blockedSince: UInt64 = 0
-}
-
-private let poolWorkerKey = "dev.mutx.workpool.worker"
-
 final class WorkPool<Job>: @unchecked Sendable {
     let workers: Int
-    /// How long one open may wait before its worker is written off and replaced. macOS holds open() while it
-    /// asks for a permission (Media & Apple Music, Photos, other apps' data), and a process with no window, such
-    /// as the resident indexer, waits on that request indefinitely.
-    var stallLimit: TimeInterval = 1
     private let condition = NSCondition()
     private var jobs: [Job] = []
     private var busy = 0
     private var waiting = 0
     private var stopped = false
-    /// Workers that will still take jobs: neither finished nor written off.
-    private var running = 0
-    private var active: [PoolWorker] = []
-    private var written: [String] = []
 
     init(workers: Int) { self.workers = max(1, workers) }
 
@@ -606,64 +588,26 @@ final class WorkPool<Job>: @unchecked Sendable {
         return stopped
     }
 
-    /// Folders whose open was still waiting when its worker was written off. They aren't walked.
-    var stalled: [String] {
-        condition.lock()
-        defer { condition.unlock() }
-        return written
-    }
-
-    /// Opens `path` through `call`, which returns a descriptor or -1. Returns the descriptor and errno, or nil
-    /// when the pool wrote this worker off while it waited; the caller then stops, and a late descriptor is closed.
-    func open(_ path: String, _ call: () -> Int32) -> (fd: Int32, error: Int32)? {
-        guard let worker = Thread.current.threadDictionary[poolWorkerKey] as? PoolWorker else {
-            let fd = call()
-            return (fd, errno)
-        }
-        condition.lock()
-        worker.blockedPath = path
-        worker.blockedSince = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        condition.unlock()
-        let fd = call()
-        let code = errno
-        condition.lock()
-        worker.blockedPath = nil
-        let gone = worker.abandoned
-        condition.unlock()
-        if gone {
-            if fd >= 0 { close(fd) }
-            return nil
-        }
-        return (fd, code)
-    }
-
     /// Runs `process` on `workers` threads at the caller's quality of service. `tick` runs on the calling
     /// thread about ten times a second; if it throws, the pool stops and the error is rethrown once every worker returns.
     /// Dedicated threads, because the caller blocks: queued blocks could starve behind blocked pool threads.
-    /// A worker stuck in `open` past `stallLimit` is written off and replaced, so one permission request can't
-    /// hold the walk.
     func run(_ process: @escaping @Sendable (Job) -> Void, tick: () throws -> Void) throws {
+        let group = DispatchGroup()
         let priority = Thread.current.qualityOfService
-        condition.lock()
-        for _ in 0..<workers { spawn(process, priority) }
-        condition.unlock()
-        do {
-            while true {
-                condition.lock()
-                if running > 0 {
-                    writeOffStalled(process, priority)
-                    _ = condition.wait(until: Date(timeIntervalSinceNow: 0.1))
-                }
-                let done = running == 0
-                condition.unlock()
-                if done { break }
-                try tick()
+        for _ in 0..<workers {
+            group.enter()
+            let thread = Thread {
+                self.work(process)
+                group.leave()
             }
+            thread.qualityOfService = priority
+            thread.start()
+        }
+        do {
+            while group.wait(timeout: .now() + 0.1) == .timedOut { try tick() }
         } catch {
             stop()
-            condition.lock()
-            while running > 0 { condition.wait() }
-            condition.unlock()
+            group.wait()
             throw error
         }
     }
@@ -683,36 +627,7 @@ final class WorkPool<Job>: @unchecked Sendable {
         condition.unlock()
     }
 
-    /// Called with the lock held.
-    private func spawn(_ process: @escaping @Sendable (Job) -> Void, _ priority: QualityOfService) {
-        let worker = PoolWorker()
-        running += 1
-        active.append(worker)
-        let thread = Thread {
-            Thread.current.threadDictionary[poolWorkerKey] = worker
-            self.work(process, worker)
-        }
-        thread.qualityOfService = priority
-        thread.start()
-    }
-
-    /// Called with the lock held. The written-off worker's job counts as finished; its folder stays unwalked.
-    private func writeOffStalled(_ process: @escaping @Sendable (Job) -> Void, _ priority: QualityOfService) {
-        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
-        let limit = UInt64(stallLimit * 1_000_000_000)
-        for worker in active {
-            guard let path = worker.blockedPath, now - worker.blockedSince > limit else { continue }
-            worker.abandoned = true
-            written.append(path)
-            active.removeAll { $0 === worker }
-            running -= 1
-            busy -= 1
-            if !stopped { spawn(process, priority) }
-        }
-        condition.broadcast()
-    }
-
-    private func work(_ process: (Job) -> Void, _ worker: PoolWorker) {
+    private func work(_ process: (Job) -> Void) {
         // Listing must never download cloud-only files or folders.
         setiopolicy_np(
             IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
@@ -723,8 +638,6 @@ final class WorkPool<Job>: @unchecked Sendable {
                 condition.unlock()
                 process(job)
                 condition.lock()
-                // Written off while it ran: the pool already counted the job and replaced this thread.
-                if worker.abandoned { break }
                 busy -= 1
             } else if busy == 0 {
                 break
@@ -733,10 +646,6 @@ final class WorkPool<Job>: @unchecked Sendable {
                 condition.wait()
                 waiting -= 1
             }
-        }
-        if !worker.abandoned {
-            running -= 1
-            active.removeAll { $0 === worker }
         }
         condition.broadcast()
         condition.unlock()

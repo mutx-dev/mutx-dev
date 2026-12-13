@@ -175,6 +175,57 @@ final class IndexLister {
 /// The parallel walk that builds the index and re-reads what changed: one device per root, no symbolic links,
 /// mount points or cloud-only folders. Each directory is listed with getattrlistbulk on the caller's quality of
 /// service, which `DiskIndex.open` sets to utility.
+/// Opens a folder that macOS may hold for a permission request. Media & Apple Music, Photos and other apps' data
+/// are guarded by the system, which keeps open() waiting until the person answers, and a process with no window,
+/// such as the resident indexer, never gets an answer. The open runs on another thread with a deadline, so a held
+/// folder is recorded as needing permission and the walk carries on. Only the first levels of a root are guarded:
+/// that is where those folders live, and an extra thread per open costs microseconds.
+enum GuardedOpen {
+    static let depth = 3
+    static let limit: DispatchTimeInterval = .seconds(2)
+
+    private final class Outcome: @unchecked Sendable {
+        let lock = NSLock()
+        var result: (fd: Int32, error: Int32)?
+        var abandoned = false
+    }
+
+    /// The descriptor and errno, or nil when the open was still waiting at the deadline. A descriptor that
+    /// arrives after the deadline is closed. The deadline counts from when the open starts, so a busy Mac that is
+    /// slow to schedule the thread doesn't read as a held folder. Its own thread rather than a shared queue,
+    /// because a queue's threads can all be busy.
+    static func open(_ path: String, flags: Int32, limit: DispatchTimeInterval = limit) -> (
+        fd: Int32, error: Int32
+    )? {
+        let outcome = Outcome()
+        let started = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        let thread = Thread {
+            setiopolicy_np(
+                IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD,
+                IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+            started.signal()
+            let fd = Darwin.open(path, flags)
+            let code = errno
+            let late = outcome.lock.withLock {
+                outcome.result = (fd, code)
+                return outcome.abandoned
+            }
+            if late && fd >= 0 { close(fd) }
+            done.signal()
+        }
+        thread.qualityOfService = Thread.current.qualityOfService
+        thread.stackSize = 64 * 1024
+        thread.start()
+        started.wait()
+        _ = done.wait(timeout: .now() + limit)
+        return outcome.lock.withLock {
+            if outcome.result == nil { outcome.abandoned = true }
+            return outcome.result
+        }
+    }
+}
+
 final class IndexWalk: @unchecked Sendable {
     struct Unit {
         let root: Int
@@ -218,6 +269,16 @@ final class IndexWalk: @unchecked Sendable {
         try pool.run({ unit in self.walk(unit) }, tick: { if self.stopped() { throw CancellationError() } })
         if pool.isStopped || stopped() { throw CancellationError() }
         return lock.withLock { parts.compactMap { $0 } }
+    }
+
+    /// Opens a folder, through `GuardedOpen` in a root's first levels. A held open reads as EAGAIN: the folder is
+    /// recorded as unreadable and the walk goes on.
+    private static func open(_ path: String, depth: Int, flags: Int32) -> (fd: Int32, error: Int32) {
+        guard depth <= GuardedOpen.depth else {
+            let fd = Darwin.open(path, flags)
+            return (fd, errno)
+        }
+        return GuardedOpen.open(path, flags: flags) ?? (-1, EAGAIN)
     }
 
     private func register() -> Int32 {
@@ -270,11 +331,8 @@ final class IndexWalk: @unchecked Sendable {
                     return
                 }
             } else {
-                // Written off while macOS held the open for a permission request: the pool moved on.
-                guard
-                    let (descriptor, code) = pool.open(
-                        unit.path, { open(unit.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) })
-                else { return }
+                let (descriptor, code) = Self.open(
+                    unit.path, depth: unit.depth, flags: O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
                 opened = descriptor
                 guard opened >= 0 else {
                     if code != ENOENT && code != ENOTDIR {
@@ -316,10 +374,11 @@ final class IndexWalk: @unchecked Sendable {
                 }
                 let path = folder.path + "/" + name
                 let parent = IndexRef(part: id, index: folder.record)
-                guard
-                    let (child, code) = pool.open(
-                        path, { openat(folder.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) })
-                else { return }
+                let depth = folder.depth + 1
+                let (child, code) =
+                    depth <= GuardedOpen.depth
+                    ? Self.open(path, depth: depth, flags: O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+                    : (openat(folder.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), errno)
                 guard child >= 0 else {
                     if code != ENOENT {
                         _ = part.add(
@@ -334,7 +393,6 @@ final class IndexWalk: @unchecked Sendable {
                     close(child)
                     continue
                 }
-                let depth = folder.depth + 1
                 if pool.wantsWork {
                     pool.add(
                         Unit(
