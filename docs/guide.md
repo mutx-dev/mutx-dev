@@ -2,11 +2,20 @@
 
 [Install MUTX](../README.md#install) · [Release notes](https://github.com/mutx-dev/mutx-dev/releases/latest)
 
+## Keep your Mac tidy
+
+1. On first launch MUTX lists what it found: agent folders, worktrees, temporary workspaces and caches. It suggests the permissions that help and shows which rules would run on their own. **Tidy automatically** and **Also remove finished agent worktrees** are both on by default and can be turned off there.
+2. The **Tidy** section shows what's ready, why each item qualifies and what each rule does. **Tidy Now** acts on automatic findings. Review findings move to Trash only when you confirm them. **Activity** lists every run, with Undo per item or per run, also from **Edit → Undo** and the notification.
+3. To keep something forever, Control-click it and choose **Protect — Never Tidy This**, run `mutx --protect <path>`, or put a `.mutx-keep` file in the folder.
+4. **Coverage** measures your whole disk and sorts it into what the rules explain, project work, your own files, apps and system data, and what's unexplained. It adds those up to the space macOS reports as used, including what MUTX couldn't read. Cleanups show what they'll actually free beside each item's size, and Activity shows what each run promised and what free space did.
+
+Agents can call the same engine: run `mutx --plan` then `mutx --apply <id>`, or `mutx --tidy` for automatic rules only. `MUTX --mcp` serves `tidy_status`, `tidy_plan`, `tidy_apply`, `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary` and `disk_coverage`. `mutx --hook-snippet claude` or `codex` prints a session-end hook. See [how tidying works](tidy.md) for the safety model and every rule.
+
 ## Build your workspace
 
 1. Choose **Find my projects…** on first launch or press **⌘L**. Select the folders where you keep code. MUTX groups each repository with its linked worktrees, including detached Codex checkouts and worktrees outside those folders.
 2. Optionally install [GitHub CLI](https://cli.github.com/) and run `gh auth login --hostname github.com`. Enable **Include GitHub repositories** to browse the repositories your account can access. Filter by owner, select one or many and pick a destination. Each clone goes in `owner/repository`. Existing folders stay untouched. You can switch to a local project while the batch runs. If a clone fails, it stays selected for a retry.
-3. Search by project, path or branch. Pin frequently used projects. Select worktrees in order and choose **Rehearse**. With live refresh on, new repositories and linked worktrees appear automatically. An empty project shows **Waiting for the first commit** until it has something to rehearse.
+3. Search by project, path or branch. Pin frequently used projects. Select worktrees in order and choose **Rehearse**. With live refresh on, new repositories and linked worktrees appear automatically. While MUTX is in the background it reads nothing; what changed meanwhile appears when you come back. An empty project shows **Waiting for the first commit** until it has something to rehearse.
 
 MUTX skips hidden directories, common build and dependency folders and symbolic links during discovery. You can explicitly add an individual project or a hidden worktree root. Use **File → Manage Workspace** to change folders or disconnect GitHub. Clearing the workspace leaves all files on your Mac.
 
@@ -36,6 +45,6 @@ A pass belongs to a particular command, set of inputs and Git tree. A failure at
 
 ## Local by design
 
-Local projects work offline without a MUTX account. There is no analytics service or background daemon. MUTX stores preferences, selected folders, pins and up to ten recent folder paths on your Mac. Clear recents from **File → Open Recent** or **Settings**. Check commands, output, selections and review history stay in the current repository session. Temporary Git data is cleaned up on close and normal quit. Large repositories and copies across volumes may require additional disk space.
+Local projects work offline without a MUTX account. There is no analytics service. If you allow it, a background item runs `MUTX --tidy --trigger scheduled` once an hour; it shows no UI and makes no network calls. If you turn on **Measure and tidy system areas**, a helper approved in Login Items runs as root on demand: it measures system folders by size only and moves only the system items you approve into a holding folder, where Undo can put them back until the grace period ends. Builds with Endpoint Security can also record, on your Mac only, how much each program wrote and to which folders, never file names or contents. MUTX stores preferences, selected folders, pins and up to ten recent folder paths on your Mac. The tidy journal, policy and survey cache in `~/Library/Application Support/dev.mutx.desktop` hold paths, sizes, dates and identities, never file contents. Token usage, if you turn it on, reads your local Codex and Claude logs and keeps only hourly totals by provider, model and source. Clear recents from **File → Open Recent** or **Settings**. Check commands, output, selections and review history stay in the current repository session. Temporary Git data is cleaned up on close and normal quit. Large repositories and copies across volumes may require additional disk space.
 
 Optional GitHub access uses the signed-in GitHub CLI. While enabled, MUTX requests the [repository list](https://docs.github.com/en/rest/repos/repos#list-repositories-for-the-authenticated-user) when you connect, at launch, on refresh and every 15 minutes while open. It keeps names, visibility and archive status in memory. MUTX contacts GitHub to clone only repositories you select. It doesn’t upload your projects, store a GitHub token or receive your agent conversations.

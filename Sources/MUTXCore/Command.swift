@@ -18,15 +18,22 @@ enum Command {
         let fd = kqueue()
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         let queue = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        // A survey's Git calls run at the survey's priority, so they stay off the performance cores; a person's
+        // request keeps its urgency.
+        let priority = Task.currentPriority
+        let (qos, child): (DispatchQoS.QoSClass, qos_class_t?) =
+            priority >= .userInitiated
+            ? (.userInitiated, nil)
+            : priority <= .background ? (.background, QOS_CLASS_BACKGROUND) : (.utility, QOS_CLASS_UTILITY)
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             let result: CommandResult = try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
+                DispatchQueue.global(qos: qos).async {
                     continuation.resume(
                         with: Result {
                             try execute(
                                 executable, arguments, directory, environment, input ?? Data(),
-                                timeout, max(0, limit), onOutput, queue.fileDescriptor)
+                                timeout, max(0, limit), onOutput, queue.fileDescriptor, child)
                         })
                 }
             }
@@ -48,7 +55,7 @@ enum Command {
 
     private static func spawn(
         _ executable: String, _ arguments: [String], _ directory: URL,
-        _ environment: [String: String], _ handles: [FileHandle]
+        _ environment: [String: String], _ handles: [FileHandle], _ qos: qos_class_t?
     ) throws -> pid_t {
         func check(_ code: Int32) throws {
             if code != 0 { throw Failure("Could not run \(executable). \(String(cString: strerror(code)))") }
@@ -80,6 +87,8 @@ enum Command {
             | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF
         try check(posix_spawnattr_setflags(&attributes, Int16(flags)))
         try check(posix_spawnattr_setpgroup(&attributes, 0))
+        // Without a class the child would run at the default, above the survey that started it.
+        if let qos { try check(posix_spawnattr_set_qos_class_np(&attributes, qos)) }
         var signals: sigset_t = 0
         try check(posix_spawnattr_setsigmask(&attributes, &signals))
         sigfillset(&signals)
@@ -111,14 +120,14 @@ enum Command {
     private static func execute(
         _ executable: String, _ arguments: [String], _ directory: URL, _ environment: [String: String],
         _ input: Data, _ timeout: TimeInterval, _ limit: Int, _ onOutput: (@Sendable (Data) -> Void)?,
-        _ queue: Int32
+        _ queue: Int32, _ qos: qos_class_t?
     ) throws -> CommandResult {
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         let (stdin, writer) = try channel()
         let (out, stdout) = try channel()
         let (err, stderr) = try channel()
         let child = [stdin, stdout, stderr]
-        let pid = try spawn(executable, arguments, directory, environment, child)
+        let pid = try spawn(executable, arguments, directory, environment, child, qos)
         func reap() throws -> Int32 {
             // The shell can exit with helpers still in its process group. Stop them
             // while the unreaped group leader still reserves this PID.
@@ -175,15 +184,17 @@ enum Command {
                 case EVFILT_USER: throw CancellationError()
                 case EVFILT_PROC: exited = true
                 case EVFILT_WRITE:
-                    let written = input.withUnsafeBytes { bytes in
-                        Darwin.write(fd, bytes.baseAddress! + offset, input.count - offset)
+                    // Read errno inside the closure: releasing the buffer afterwards may overwrite it.
+                    let (written, code) = input.withUnsafeBytes { bytes in
+                        let written = Darwin.write(fd, bytes.baseAddress! + offset, input.count - offset)
+                        return (written, written < 0 ? errno : 0)
                     }
                     if written > 0 {
                         offset += written
-                    } else if written < 0 && errno != EPIPE && errno != EAGAIN && errno != EINTR {
-                        throw POSIXError(.init(rawValue: errno) ?? .EIO)
+                    } else if written < 0 && code != EPIPE && code != EAGAIN && code != EINTR {
+                        throw POSIXError(.init(rawValue: code) ?? .EIO)
                     }
-                    if offset == input.count || (written < 0 && errno == EPIPE) { try writer.close() }
+                    if offset == input.count || code == EPIPE { try writer.close() }
                 default:
                     if event.data == 0 {
                         try readers.removeValue(forKey: fd)?.close()

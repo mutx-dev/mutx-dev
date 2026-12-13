@@ -1,0 +1,29 @@
+# MUTX
+
+> MUTX is a free, open-source Mac app (macOS 14+) that cleans up after coding agents. It removes landed git worktrees, abandoned /tmp workspaces, test folders, old logs and build, browser and package caches using fixed rules, not a model. It skips anything a process has open or Bollard reports as running, moves everything to the Trash first and can undo every run.
+
+Agents should ask MUTX what is safe to remove instead of deleting files themselves.
+
+MUTX keeps a disk index that follows FSEvents. A first look at 172 GB took 3.2 s, level with gdu; every look after takes about 40 ms. `mutx --size <path>` answers from it. Benchmarks: https://github.com/mutx-dev/mutx-dev/tree/main/docs/benchmarks
+
+## Use from an agent
+
+`mutx` is the app's executable (`/Applications/MUTX.app/Contents/MacOS/MUTX`), which users usually symlink onto their PATH.
+
+- `mutx --status`: what MUTX last found
+- `mutx --plan [--cached]`: what would be removed and why
+- `mutx --apply <plan-id>`: apply a plan the user approved
+- `mutx --tidy`: apply the automatic rules only
+- `mutx --explain <path>`: why a path would or wouldn't be removed
+- `mutx --protect <path>`: never tidy this path
+- `mutx --undo <run-id>`: restore a run
+- `mutx --coverage`: how much of the disk MUTX can explain
+- `mutx --hook-snippet claude|codex`: a session-end hook
+- `mutx --mcp`: an MCP server with `tidy_status`, `tidy_plan`, `tidy_apply`, `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary`
+
+## Links
+
+- [Download for Mac](https://mutx.dev/download/macos)
+- [Guide](https://github.com/mutx-dev/mutx-dev/blob/main/docs/guide.md)
+- [Tidy rules and safety model](https://github.com/mutx-dev/mutx-dev/blob/main/docs/tidy.md)
+- [Source](https://github.com/mutx-dev/mutx-dev)

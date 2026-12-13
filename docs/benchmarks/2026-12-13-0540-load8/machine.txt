@@ -1,0 +1,12 @@
+date 2026-12-13T04:40:04Z
+macos 27.2.1 (26B131)
+cpu Apple M4, 10 cores, 24 GB
+dua dua 3.1.1
+pdu pdu 0.24.1
+gdu-go Version:	 v6.0.0
+dust Dust 1.2.8
+hyperfine hyperfine 2.0.0
+mutx 8081efa8
+root ~/Developer
+load-start { 8.26 10.12 10.19 }
+load-end { 10.75 9.51 9.77 }

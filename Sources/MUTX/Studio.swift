@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import MUTXCore
 import Observation
 import UniformTypeIdentifiers
@@ -8,11 +9,16 @@ enum Sheet: String, Identifiable {
     var id: String { rawValue }
 }
 
+enum AppSection: String, CaseIterable {
+    case tidy = "Tidy", storage = "Storage", usage = "Usage", projects = "Projects"
+}
+
 enum Tab { case changes, checks }
 
 @Observable @MainActor
 final class Studio {
     let catalog: WorkspaceCatalog
+    var section: AppSection = .tidy
     var showingWorkspace = false
 
     init(catalog: WorkspaceCatalog = WorkspaceCatalog()) {
@@ -23,6 +29,7 @@ final class Studio {
 
     func showWorkspace() {
         guard !running, !opening else { return }
+        section = .projects
         if catalog.configured {
             showingWorkspace = true
         } else {
@@ -70,6 +77,8 @@ final class Studio {
     }
 
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var awake = true
+    @ObservationIgnored private var resume: FSEventStreamEventId?
     @ObservationIgnored private var checkTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var watch: Watch?
@@ -119,6 +128,7 @@ final class Studio {
 
     func open(_ url: URL? = nil, selecting checkouts: [LocalCheckout] = []) {
         guard !running else { return }
+        section = .projects
         loadTask?.cancel()
         watch = nil
         watching = false
@@ -306,12 +316,32 @@ final class Studio {
         build(reload: true)
     }
 
-    private func observe() {
+    /// In the background the open repository isn't watched. Coming back replays what changed meanwhile, so the
+    /// preview rebuilds once if it needs to, not on every save an agent makes while nobody is looking.
+    func setAwake(_ awake: Bool) {
+        guard awake != self.awake else { return }
+        self.awake = awake
+        catalog.setAwake(awake)
+        if awake {
+            if let resume { observe(since: resume) }
+        } else if watch != nil {
+            resume = Watch.mark
+            watch = nil
+        }
+    }
+
+    private func observe(since: FSEventStreamEventId = Watch.now) {
         watch = nil
         watching = false
+        resume = nil
         guard monitorEnabled, let repository else { return }
+        guard awake else {
+            resume = Watch.mark
+            watching = true
+            return
+        }
         let files = WatchedFiles(repository: repository, inputs: inputs)
-        watch = Watch(files: files) { [weak self] in
+        watch = Watch(files: files, since: since) { [weak self] in
             Task { @MainActor in self?.noticedChange() }
         }
         watching = watch != nil

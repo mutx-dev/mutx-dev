@@ -38,7 +38,9 @@ struct Welcome: View {
                         launchOption("Open repository…", "folder", "⌘O", primary: false) {
                             studio.chooseFolder()
                         }
-                        launchOption("Try a sample", "waveform", "", primary: false) { studio.open() }
+                        launchOption("Tidy and storage", "sparkles", "", primary: false) {
+                            studio.section = .tidy
+                        }
                     }
                     if !studio.recent.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
@@ -103,7 +105,7 @@ struct Welcome: View {
     }
 }
 
-private struct WelcomeArt: View {
+struct WelcomeArt: View {
     var body: some View {
         Canvas { context, size in
             let w = size.width, h = size.height

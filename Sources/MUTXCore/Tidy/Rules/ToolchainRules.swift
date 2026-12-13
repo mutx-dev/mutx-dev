@@ -1,0 +1,172 @@
+import Darwin
+import Foundation
+import os
+
+extension TidyEngine {
+    static var toolchainRules: [any TidyRule] {
+        [
+            IdleDependenciesRule(), BuildCachesRule(), XcodeDerivedDataRule(), XcodeDeviceSupportRule(),
+            SimulatorRule(unavailable: true), SimulatorRule(unavailable: false), PlaywrightBrowsersRule(),
+            PuppeteerBrowsersRule(), PackageManagerCachesRule(), DockerBuildCacheRule(), HomebrewCacheRule(),
+            HomebrewOldVersionsRule(), SimulatorRuntimesRule(), OldXcodeAppsRule(), AndroidSystemImagesRule(),
+            DockerPruneRule(kind: .images), DockerPruneRule(kind: .containers), DockerVolumesRule(),
+        ]
+    }
+}
+
+/// One directory entry, read without following links or crossing devices.
+struct ToolchainEntry: Sendable {
+    let url: URL
+    let info: stat
+    var name: String { url.lastPathComponent }
+    var isDirectory: Bool { info.st_mode & S_IFMT == S_IFDIR }
+    var isFile: Bool { info.st_mode & S_IFMT == S_IFREG }
+    var isLink: Bool { info.st_mode & S_IFMT == S_IFLNK }
+}
+
+/// Shares one expensive result between the rules of one survey, identified by its `context.now`.
+/// Acting builds a fresh context, so revalidation never reuses a survey's result. Entries expire after two minutes.
+final class SurveyMemo<Value: Sendable>: Sendable {
+    private struct Entry: Sendable {
+        let key: String
+        let made: ContinuousClock.Instant
+        let task: Task<Value, any Error>
+        var value: Value?
+    }
+    private let entry = OSAllocatedUnfairLock<Entry?>(initialState: nil)
+
+    func value(_ key: String, _ make: @escaping @Sendable () async throws -> Value) async throws -> Value {
+        let task = entry.withLock { entry in
+            if let current = entry, current.key == key, current.made.duration(to: .now) < .seconds(120) {
+                return current.task
+            }
+            let cache = SurveyCache.current
+            let task = Task.detached { try await SurveyCache.$current.withValue(cache) { try await make() } }
+            entry = Entry(key: key, made: .now, task: task)
+            return task
+        }
+        let value = try await task.value
+        entry.withLock { if $0?.key == key { $0?.value = value } }
+        return value
+    }
+
+    /// The value for `key` if it already finished.
+    func finished(_ key: String) -> Value? {
+        entry.withLock {
+            $0?.key == key && $0.map({ $0.made.duration(to: .now) < .seconds(120) }) == true ? $0?.value : nil
+        }
+    }
+}
+
+enum Toolchain {
+    static let environment = [
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C", "HOME": NSHomeDirectory(),
+    ]
+    static let xcrun = "/usr/bin/xcrun"
+
+    /// Entries sorted by name, filtered by name and `d_type` before any stat. Empty when `url` is missing,
+    /// unreadable or reached through a symbolic link.
+    static func list(_ url: URL, where include: (String, Int32) -> Bool = { _, _ in true }) -> [ToolchainEntry]
+    {
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { return [] }
+        guard let stream = fdopendir(fd) else {
+            close(fd)
+            return []
+        }
+        defer { closedir(stream) }
+        var root = stat()
+        guard fstat(fd, &root) == 0 else { return [] }
+        var entries = [ToolchainEntry]()
+        while let entry = readdir(stream) {
+            let length = Int(entry.pointee.d_namlen)
+            let decoded = withUnsafeBytes(of: &entry.pointee.d_name) {
+                String(bytes: $0.prefix(length), encoding: .utf8)
+            }
+            guard let name = decoded, name != ".", name != "..", include(name, Int32(entry.pointee.d_type))
+            else {
+                continue
+            }
+            var info = stat()
+            guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_dev == root.st_dev else {
+                continue
+            }
+            let folder = info.st_mode & S_IFMT == S_IFDIR
+            entries.append(
+                ToolchainEntry(url: url.appendingPathComponent(name, isDirectory: folder), info: info))
+        }
+        return entries.sorted { $0.name < $1.name }
+    }
+
+    static func info(_ url: URL) -> stat? {
+        var info = stat()
+        return lstat(url.path, &info) == 0 ? info : nil
+    }
+
+    static func isDirectory(_ url: URL) -> Bool { info(url).map { $0.st_mode & S_IFMT == S_IFDIR } ?? false }
+
+    static func modified(_ url: URL) -> Date? { info(url).map(modifiedDate) }
+
+    /// The path without symbolic links, so later `O_NOFOLLOW_ANY` checks only reject links below it.
+    static func physical(_ url: URL) -> URL? {
+        guard let resolved = realpath(url.path, nil) else { return nil }
+        defer { free(resolved) }
+        return URL(filePath: String(cString: resolved), directoryHint: .isDirectory)
+    }
+
+    /// Identifies one survey's view of `roots`.
+    static func key(_ roots: [URL], _ context: TidyContext) -> String {
+        ([String(context.now.timeIntervalSince1970), context.home.path] + roots.map(\.path)).joined(
+            separator: "\u{0}")
+    }
+
+    static func cutoff(_ rule: some TidyRule, _ context: TidyContext) -> Date {
+        context.now.addingTimeInterval(-Double(context.hours(for: rule)) * 3600)
+    }
+
+    static func days(since date: Date, _ context: TidyContext) -> Int {
+        max(0, Int(context.now.timeIntervalSince(date) / 86_400))
+    }
+
+    static func check(_ url: URL, _ context: TidyContext) throws {
+        if let reason = context.blocker(for: url) { throw Failure(reason) }
+    }
+
+    /// Numeric parts of a revision or build id, compared left to right.
+    static func version(_ text: String) -> [Int] {
+        text.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+    }
+
+    static func newer(_ a: String, _ b: String) -> Bool {
+        let (x, y) = (version(a), version(b))
+        return x == y ? a > b : y.lexicographicallyPrecedes(x)
+    }
+
+    /// A whole folder that nothing holds and nothing inside changed since the rule's cutoff.
+    static func idleFolder(
+        _ url: URL, rule: some TidyRule, context: TidyContext, title: String, detail: String, owner: String,
+        action: TidyAction = .trash
+    ) throws -> TidyFinding {
+        try check(url, context)
+        guard isDirectory(url) else { throw Failure("It’s no longer a folder.") }
+        let fingerprint = try Fingerprint.of(url)
+        let stats = TreeStats.measure(url, deadline: Date().addingTimeInterval(20))
+        guard stats.complete, let newest = stats.newest else {
+            throw Failure("MUTX couldn’t read everything inside it.")
+        }
+        guard newest <= cutoff(rule, context) else {
+            throw Failure("Something inside it changed in the last \(context.hours(for: rule)) hours.")
+        }
+        return TidyFinding(
+            rule: rule.id, path: url.path, title: title, detail: detail, bytes: stats.bytes,
+            lastActivity: newest,
+            owner: owner, action: action, fingerprint: fingerprint)
+    }
+
+    /// The approved finding must still describe exactly what a fresh look finds.
+    static func confirm(_ fresh: TidyFinding?, matches finding: TidyFinding) throws {
+        guard let fresh, fresh.fingerprint == finding.fingerprint, fresh.action == finding.action,
+            fresh.path == finding.path
+        else { throw Failure("It changed after MUTX found it.") }
+    }
+}

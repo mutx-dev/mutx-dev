@@ -111,3 +111,51 @@ footer nav { font-weight: 470; flex-wrap: wrap }
   .download { transition: none }
   .download:hover { transform: none }
 }
+
+/* Benchmarks */
+.speed { padding-block: clamp(60px, 6.5vw, 96px); border-top: 1px solid var(--rule) }
+.speed-head { display: grid; grid-template-columns: 2fr 3fr; gap: 48px; align-items: end }
+.speed-head p { color: #50514c; font-size: 18px; line-height: 1.5; text-wrap: pretty; padding-bottom: 20px }
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 32px; margin-block: 40px 56px }
+.stats div { border-top: 2px solid var(--ink); padding-top: 16px }
+.stats b { display: block; font-size: clamp(40px, 4.4vw, 64px); font-weight: 560; letter-spacing: -.055em; line-height: 1; font-variant-numeric: tabular-nums }
+.stats span { display: block; margin-top: 12px; color: #50514c; font-size: 15px; line-height: 1.5; text-wrap: pretty }
+.charts { display: grid; grid-template-columns: 1fr 1fr; gap: 48px }
+figcaption { font-size: 17px; font-weight: 560; margin-bottom: 14px }
+figcaption span { display: block; color: var(--secondary); font-size: 13px; font-weight: 450 }
+.bars { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px }
+.bars li { display: grid; grid-template-columns: 52px 1fr 64px; align-items: center; gap: 10px; height: 30px; font-size: 14px }
+.tool { color: var(--secondary) }
+.track { height: 14px; display: flex }
+.bar { display: block; height: 100%; min-width: 3px; background: #8c8577; border-radius: 0 4px 4px 0 }
+.us .bar { background: #e84600 }
+.us .tool, .us .value { color: var(--ink); font-weight: 600 }
+.value { text-align: right; font-variant-numeric: tabular-nums }
+.f-du { width: 98.82% }
+.f-dust { width: 20.32% }
+.f-pdu { width: 18.62% }
+.f-dua { width: 14.42% }
+.f-mutx { width: 12.21% }
+.f-gdu { width: 11.66% }
+.a-du { width: 98.82% }
+.a-dust { width: 20.32% }
+.a-pdu { width: 18.62% }
+.a-dua { width: 14.42% }
+.a-gdu { width: 11.66% }
+.a-mutx { width: 0.14% }
+.table { margin-top: 32px; border-block: 1px solid var(--rule) }
+.table summary { font-size: 15px; padding: 14px 0 }
+.table summary::after { font-size: 20px }
+table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; margin-bottom: 16px }
+th, td { text-align: right; padding: 8px 0 8px 12px; border-top: 1px solid var(--rule); font-weight: 450 }
+th:first-child { text-align: left; padding-left: 0 }
+thead th { color: var(--secondary); border-top: 0 }
+.method { margin-top: 20px; color: var(--secondary); font-size: 13px; line-height: 1.55; max-width: 760px; text-wrap: pretty }
+.method a { color: var(--ink); text-decoration: underline; text-underline-offset: 3px }
+.method a:hover { color: #b73906 }
+@media (max-width: 760px) {
+  .speed-head, .charts { grid-template-columns: 1fr; gap: 16px }
+  .charts { gap: 40px }
+  .stats { grid-template-columns: 1fr; gap: 24px; margin-block: 28px 44px }
+  th, td { padding-left: 8px }
+}

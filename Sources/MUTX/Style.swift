@@ -5,6 +5,7 @@ enum Ink {
     static let accent = Color(rgb: 0xFF5818)
     static let orange = adaptive(0xBE3D06, 0xFF7843)
     static let paper = adaptive(0xFCFCFB, 0x191A1C)
+    static let dashboard = adaptive(0xFFFFFF, 0x0F1011)
     static let panel = adaptive(0xF5F5F3, 0x212225)
     static let well = adaptive(0xEFEEEB, 0x121315)
     static let line = adaptive(0xDDDCDA, 0x353639)

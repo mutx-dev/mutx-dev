@@ -8,13 +8,7 @@ struct Sidebar: View {
     var body: some View {
         @Bindable var studio = studio
         VStack(spacing: 0) {
-            HStack(spacing: 5) {
-                Spacer()
-                Brand(size: 18)
-                Text("MUTX").font(.system(size: 13, weight: .bold)).tracking(1)
-            }
-            .padding(.horizontal, 18)
-            .frame(height: 48)
+            DashboardReturn().frame(height: 48).padding(.horizontal, 18)
             projectMenu
                 .padding(.horizontal, 14)
                 .padding(.top, 4)

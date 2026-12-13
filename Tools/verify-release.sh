@@ -40,6 +40,17 @@ verify_app() {
   grep -q 'flags=.*runtime' "$work/signature"
   xcrun stapler validate "$app"
   spctl --assess --type execute --verbose=2 "$app"
+  # The root helper ships in every release, signed like the app; its plist is where SMAppService looks.
+  plutil -lint "$app/Contents/Library/LaunchDaemons/dev.mutx.desktop.helper.plist"
+  codesign --display --verbose=4 "$app/Contents/MacOS/MUTXHelper" 2>&1 | tee "$work/helper"
+  grep -q '^Identifier=dev.mutx.desktop.helper$' "$work/helper"
+  grep -q 'flags=.*runtime' "$work/helper"
+  # Without an embedded extension, the app must carry no restricted entitlement or it won't launch.
+  if [[ ! -d "$app/Contents/Library/SystemExtensions" ]] &&
+    codesign --display --entitlements - "$app" 2>/dev/null | grep -q 'endpoint-security\|system-extension'; then
+    echo "The app has Endpoint Security entitlements but no extension." >&2
+    exit 1
+  fi
 }
 
 (cd "$dest" && shasum -a 256 "$name.dmg" "$name.zip") | diff -u "$dest/SHA256SUMS" -

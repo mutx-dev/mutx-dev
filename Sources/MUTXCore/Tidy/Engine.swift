@@ -1,0 +1,355 @@
+import Foundation
+
+/// Runs rules and applies plans. Surveys only read; acting goes through `TidyExecutor`.
+package enum TidyEngine {
+    /// Every rule MUTX ships, in display order.
+    package static var rules: [any TidyRule] {
+        agentRules + worktreeRules + toolchainRules + areaRules + systemRules
+    }
+
+    package static func rule(_ id: String) -> (any TidyRule)? { rules.first { $0.id == id } }
+
+    /// How long one rule may search before it is stopped and reported.
+    static let ruleSeconds: Double = 120
+    /// Rules searching at the same time. Worktree rules share one census and mostly wait on it, and with the survey
+    /// cache most rules finish in milliseconds, so more slots than cores' worth of walks keep the census from queueing.
+    static let concurrentRules = 8
+
+    /// Run every rule whose mode is not `.off`, concurrently, each bounded and cancellable. A rule that throws or runs
+    /// out of time contributes a problem and no findings. Overlapping findings are kept once, outermost first.
+    /// Changes nothing on disk except `status.json`, which a survey of every shipped rule updates.
+    package static func survey(_ context: TidyContext, rules: [any TidyRule] = rules) async -> TidySurvey {
+        let result = await survey(context, rules: rules, seconds: ruleSeconds)
+        if rules.map(\.id) == Self.rules.map(\.id) {
+            await TidyExecutor(rules: rules).publish(survey: result, context: context)
+        }
+        return result
+    }
+
+    /// With `context.caches`, what earlier surveys measured is reused where FSEvents shows nothing changed.
+    static func survey(_ context: TidyContext, rules: [any TidyRule], seconds: Double) async -> TidySurvey {
+        var cache: SurveyCache?
+        var index: DiskIndex?
+        var shared: SharedIndex?
+        if let folder = context.caches {
+            // Reading the FSEvents history blocks, so it stays off the cooperative pool.
+            cache = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(returning: SurveyCache.begin(in: folder, home: context.home))
+                }
+            }
+            // Rules look only in home and the temporary folders, so the survey's index leaves out the rest of the
+            // volume and replays none of its churn: system folders change all the time.
+            let scope = DiskIndexScope(
+                home: context.home, temporary: context.temporary, shared: URL(filePath: "/private/tmp"),
+                fullDiskAccess: CoverageReport.hasFullDiskAccess(home: context.home), system: [])
+            // A resident indexer's snapshot is already current, so nothing is loaded or replayed. It isn't used
+            // while it is uncertain, after FSEvents lost events and before the resident walked the disk again.
+            if let found = SharedIndex.open(in: DiskIndex.directory(default: folder)), found.covers(scope),
+                !found.stats.uncertain
+            {
+                shared = found
+            } else {
+                // Only an index that is already there: a cold walk of home would cost more than it saves one survey.
+                index = try? await DiskIndex.open(scope, in: folder, rebuild: false)?.0
+            }
+        }
+        let result = await SurveyCache.$current.withValue(cache) {
+            await SharedIndex.$current.withValue(shared) {
+                await DiskIndex.$current.withValue(index) {
+                    await search(context, rules: rules, seconds: seconds)
+                }
+            }
+        }
+        cache?.end()
+        // The snapshot the app and `--plan --cached` show first: only a survey of every rule that's on.
+        if let folder = context.caches, !Task.isCancelled,
+            Set(rules.filter { context.policy.mode(for: $0) != .off }.map(\.id))
+                == Set(Self.rules.filter { context.policy.mode(for: $0) != .off }.map(\.id))
+        {
+            result.save(in: folder)
+        }
+        return result
+    }
+
+    private static func search(_ context: TidyContext, rules: [any TidyRule], seconds: Double) async
+        -> TidySurvey
+    {
+        let active = rules.filter { context.policy.mode(for: $0) != .off }
+        var outcomes = [TidySurvey.Outcome?](repeating: nil, count: active.count)
+        await withTaskGroup(of: (Int, TidySurvey.Outcome).self) { group in
+            var next = 0
+            while next < active.count || !group.isEmpty {
+                while next < active.count && next - outcomes.lazy.compactMap({ $0 }).count < concurrentRules {
+                    let index = next
+                    group.addTask { (index, await outcome(active[index], context, seconds: seconds)) }
+                    next += 1
+                }
+                guard let (index, outcome) = await group.next() else { break }
+                outcomes[index] = outcome
+            }
+        }
+        return TidySurvey(
+            date: context.now,
+            outcomes: await planned(distinct(outcomes.compactMap { $0 }), context, rules: active),
+            liveness: context.liveness.summary)
+    }
+
+    /// Drops worktree folders created within the last hour, which may still be being set up, and attaches each
+    /// worktree removal's Git state so acting can refuse anything that changed since.
+    private static func planned(_ outcomes: [TidySurvey.Outcome], _ context: TidyContext, rules: [any TidyRule])
+        async -> [TidySurvey.Outcome]
+    {
+        let worktreeRules = Set(rules.filter { $0.group == .worktrees }.map(\.id))
+        var result = outcomes
+        for (index, outcome) in outcomes.enumerated() {
+            let kept = outcome.findings.filter { finding in
+                guard let url = finding.url,
+                    finding.action.kind == .removeWorktree
+                        || (finding.action.kind == .trash && worktreeRules.contains(finding.rule))
+                else { return true }
+                return !TidyExecutor.young(url, now: context.now)
+            }
+            guard
+                kept.contains(where: { $0.action.kind == .removeWorktree })
+                    || kept.count != outcome.findings.count
+            else { continue }
+            var findings = kept
+            await withTaskGroup(of: (Int, TidyFinding).self) { group in
+                var next = 0
+                var running = 0
+                func start() {
+                    while next < findings.count && running < concurrentRules {
+                        let position = next
+                        let finding = findings[position]
+                        next += 1
+                        guard finding.action.kind == .removeWorktree else { continue }
+                        running += 1
+                        group.addTask { (position, await WorktreeState.attached(finding)) }
+                    }
+                }
+                start()
+                while let (position, finding) = await group.next() {
+                    findings[position] = finding
+                    running -= 1
+                    start()
+                }
+            }
+            result[index] = .init(
+                rule: outcome.rule, findings: findings, problem: outcome.problem, seconds: outcome.seconds)
+        }
+        return result
+    }
+
+    /// Returns at the deadline even if the rule ignores cancellation; the abandoned rule is cancelled and its result
+    /// discarded, so it can hold a thread but never a survey slot.
+    private static func outcome(_ rule: any TidyRule, _ context: TidyContext, seconds: Double) async
+        -> TidySurvey.Outcome
+    {
+        let start = ContinuousClock.now
+        let work = Task { try await rule.findings(in: context) }
+        let race = Race<Result<[TidyFinding], any Error>>()
+        let timer = Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            race.finish(nil)
+        }
+        let result = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                race.start(continuation)
+                Task { race.finish(await work.result) }
+            }
+        } onCancel: {
+            race.finish(nil)
+        }
+        timer.cancel()
+        work.cancel()
+        let elapsed = start.duration(to: .now)
+        let time = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
+        guard let result else {
+            let problem = Task.isCancelled ? "Stopped." : "Stopped after \(Int(seconds)) seconds."
+            return .init(rule: rule.id, findings: [], problem: problem, seconds: time)
+        }
+        switch result {
+        case .success(let findings):
+            return .init(
+                rule: rule.id, findings: findings.filter { $0.rule == rule.id }, problem: nil, seconds: time)
+        case .failure(let error):
+            return .init(rule: rule.id, findings: [], problem: error.localizedDescription, seconds: time)
+        }
+    }
+
+    /// Keep each target once: a finding at or inside another finding's path is dropped, so nothing is acted on
+    /// twice. The outer finding wins; at equal paths the earlier rule wins. Path-less findings are kept once by id.
+    /// Reports never act, so they neither shadow nor get shadowed.
+    static func distinct(_ outcomes: [TidySurvey.Outcome]) -> [TidySurvey.Outcome] {
+        let kept = keep(outcomes.map(\.findings))
+        return outcomes.enumerated().map { index, outcome in
+            .init(
+                rule: outcome.rule,
+                findings: outcome.findings.indices.filter { kept.contains([index, $0]) }.map {
+                    outcome.findings[$0]
+                },
+                problem: outcome.problem, seconds: outcome.seconds)
+        }
+    }
+
+    static func distinct(_ findings: [TidyFinding]) -> [TidyFinding] {
+        let kept = keep(findings.map { [$0] })
+        return findings.indices.filter { kept.contains([$0, 0]) }.map { findings[$0] }
+    }
+
+    private static func keep(_ groups: [[TidyFinding]]) -> Set<[Int]> {
+        let items = groups.enumerated().flatMap { group, findings in
+            findings.enumerated().map { (position: [group, $0], finding: $1, key: $1.path.map(key)) }
+        }
+        let ordered = items.sorted {
+            ($0.key?.count ?? 0, $0.position[0], $0.position[1]) < (
+                $1.key?.count ?? 0, $1.position[0], $1.position[1]
+            )
+        }
+        var paths = Set<[Substring]>()
+        var ids = Set<String>()
+        var kept = Set<[Int]>()
+        for item in ordered {
+            if item.finding.action.kind == .report {
+                kept.insert(item.position)
+            } else if let key = item.key {
+                guard !(0...key.count).contains(where: { paths.contains(Array(key.prefix($0))) }) else {
+                    continue
+                }
+                paths.insert(key)
+            } else {
+                guard ids.insert(item.finding.id).inserted else { continue }
+            }
+            kept.insert(item.position)
+        }
+        return kept
+    }
+
+    private static func key(_ path: String) -> [Substring] {
+        StorageLocation.physical(URL(filePath: path)).path.precomposedStringWithCanonicalMapping.lowercased()
+            .split(separator: "/")
+    }
+
+    /// Build a context with a fresh liveness census and the saved policy.
+    package static func context(bollard: Bool, projectFolders: [URL], now: Date = .now) async -> TidyContext {
+        let home = URL(filePath: NSHomeDirectory(), directoryHint: .isDirectory)
+        var context = TidyContext(
+            home: home, temporary: StorageLocation.physical(FileManager.default.temporaryDirectory), now: now,
+            liveness: await Liveness.capture(bollard: bollard), policy: TidyPolicy.load(),
+            projectFolders: projectFolders)
+        context.caches = TidyJournal.directory
+        return context
+    }
+
+    /// Re-check and act on each finding of a plan, recording every outcome in the journal.
+    /// `.manual` means a person confirmed this exact plan in the app, so review findings may act. `.cli` and `.mcp`
+    /// count as attended only for a plan the app recorded with `approve(_:for:)`, once and before it expires.
+    /// Everything else is unattended: it acts only on findings whose rule mode is `.automatic`, and only when
+    /// `policy.automatic` is on. Plans older than four hours are refused. Returns a run with a single skip when
+    /// another tidy holds the lock.
+    package static func apply(_ plan: TidyPlan, trigger: TidyTrigger, context: TidyContext) async -> TidyRun {
+        await TidyExecutor().apply(plan, trigger: trigger, context: context)
+    }
+
+    /// Time to measure what one finding frees, and for a whole plan.
+    static let freeableSeconds: Double = 3
+    static let freeableBudget: Double = 30
+
+    /// `findings` with what each frees attached, for those that act on a path and don't carry it yet. Each gets at
+    /// most `seconds` and all of them together `budget`, a few at a time; one that runs out keeps its apparent size,
+    /// marked unmeasured. Reads metadata only, from the disk itself.
+    package static func freeable(
+        _ findings: [TidyFinding], seconds: Double = freeableSeconds, budget: Double = freeableBudget
+    ) async -> [TidyFinding] {
+        let wanted = findings.indices.filter { index in
+            let finding = findings[index]
+            return finding.freeable == nil && finding.path != nil
+                && [.trash, .removeWorktree].contains(finding.action.kind)
+        }
+        guard !wanted.isEmpty else { return findings }
+        let end = Date().addingTimeInterval(budget)
+        var result = findings
+        await withTaskGroup(of: (Int, Freeable).self) { group in
+            var next = 0
+            func start() {
+                guard next < wanted.count else { return }
+                let index = wanted[next]
+                let finding = findings[index]
+                next += 1
+                group.addTask {
+                    let deadline = min(end, Date().addingTimeInterval(seconds))
+                    let measured =
+                        Date() < deadline
+                        ? finding.url.flatMap { Freeable.measure($0, deadline: deadline) } : nil
+                    return (index, measured ?? .unmeasured(finding.bytes))
+                }
+            }
+            for _ in 0..<4 { start() }
+            while let (index, freeable) = await group.next() {
+                result[index].freeable = freeable
+                start()
+            }
+        }
+        return result
+    }
+
+    /// Record that a person reviewed and approved exactly `plan` in the app, so `mutx --apply` or MCP may apply it,
+    /// review findings included, once within `seconds`. Only the app's confirmation UI may call this.
+    package static func approve(_ plan: TidyPlan, for seconds: TimeInterval = 3600) throws {
+        try TidyExecutor().approve(plan, until: Date().addingTimeInterval(seconds))
+    }
+
+    /// Put trashed entries back under the tidy lock. Returns why each failure happened, by entry id.
+    package static func restore(_ entries: [TidyEntry]) async -> [String: String] {
+        await TidyExecutor().restore(entries)
+    }
+
+    /// Move put-back entries to Trash again, for Redo. Each must still be the exact item that was put back.
+    package static func redo(_ entries: [TidyEntry], context: TidyContext) async -> TidyRun {
+        await TidyExecutor().redo(entries, context: context)
+    }
+
+    /// Resolve actions a crash interrupted between acting and recording. Skipped while another tidy runs.
+    package static func reconcile() async {
+        await TidyExecutor().reconcile()
+    }
+
+    /// Survey, purge expired grace items, then apply every automatic finding unattended.
+    /// Used by the schedule, CLI `--tidy`, MCP `tidy` without a plan, and hooks.
+    /// Rewrite `status.json` from a survey of every active rule, for Bollard and the menu bar. A filtered survey says
+    /// nothing about the whole disk, so callers publish only unfiltered ones.
+    package static func publish(_ survey: TidySurvey, context: TidyContext) async {
+        await TidyExecutor().publish(survey: survey, context: context)
+    }
+
+    package static func tidy(trigger: TidyTrigger, context: TidyContext) async -> (TidySurvey, TidyRun) {
+        await TidyExecutor().tidy(trigger: trigger, context: context)
+    }
+
+}
+
+/// Resumes a continuation with whichever result arrives first.
+private final class Race<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value?, Never>?
+    private var done = false
+
+    func start(_ continuation: CheckedContinuation<Value?, Never>) {
+        let finished = lock.withLock {
+            if !done { self.continuation = continuation }
+            return done
+        }
+        if finished { continuation.resume(returning: nil) }
+    }
+
+    func finish(_ value: Value?) {
+        let waiting = lock.withLock { () -> CheckedContinuation<Value?, Never>? in
+            guard !done else { return nil }
+            done = true
+            defer { continuation = nil }
+            return continuation
+        }
+        waiting?.resume(returning: value)
+    }
+}

@@ -1,0 +1,6 @@
+date 2026-12-13T05:04:42Z
+macos 27.2.1 (26B131)
+cpu Apple M4, 10 cores, 24 GB
+mutx e159bc9b
+resident: mutx --resident in the foreground, whole data volume; mutx --index --bench --json
+load { 4.25 4.01 5.61 }
