@@ -3,7 +3,7 @@ import SwiftUI
 
 struct ProjectLibrary: View {
     @Environment(Studio.self) private var studio
-    @State private var query = ""
+    @Remembered("projects.query") private var query = ""
     private var catalog: WorkspaceCatalog { studio.catalog }
 
     private var results: [LocalProject] {
@@ -64,7 +64,7 @@ struct ProjectLibrary: View {
                             Text(!query.isEmpty ? "No matching projects" : "No local projects yet")
                                 .font(.callout).foregroundStyle(Ink.muted).padding(10)
                         }
-                    }.padding(.horizontal, 9).padding(.bottom, 12)
+                    }.padding(.horizontal, 9).padding(.bottom, 12).remembersScroll("projects")
                 }
                 Divider()
                 HStack(spacing: 8) {

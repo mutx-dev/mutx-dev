@@ -192,8 +192,17 @@ package final class SurveyCache: @unchecked Sendable {
             return
         }
         let index = DiskChanges.Index(changes)
-        store.walks = store.walks.filter { !index.changed(below: $0.key) }
-        store.folders = store.folders.filter { !index.changed(in: $0.key) }
+        // FSEvents may report a removed folder only as a change in its parent, so an entry under a changed
+        // folder that no longer exists goes too. Keys are folded; a miss on a case-sensitive volume only costs
+        // a fresh walk.
+        func removed(_ key: String) -> Bool {
+            guard let slash = key.lastIndex(of: "/"), key.count > 1 else { return false }
+            let parent = slash == key.startIndex ? "/" : String(key[..<slash])
+            var info = stat()
+            return index.changed(in: parent) && lstat(key, &info) != 0
+        }
+        store.walks = store.walks.filter { !index.changed(below: $0.key) && !removed($0.key) }
+        store.folders = store.folders.filter { !index.changed(in: $0.key) && !removed($0.key) }
         store.values = store.values.filter { _, value in
             !value.subtrees.contains(where: index.changed(below:))
                 && !value.folders.contains(where: index.changed(in:))

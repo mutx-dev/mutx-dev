@@ -35,12 +35,12 @@ struct UsagePanel: View {
     let live: UsageSnapshot?
     @AppStorage("usage.metric") private var metric = UsageMetric.cost
     @AppStorage("usage.source") private var source = ""
-    @State private var cached: UsageSnapshot?
+    @Remembered("usage.cached") private var cached: UsageSnapshot? = nil
     @State private var skeleton = UsageSnapshot.placeholder(now: Date())
-    @State private var report: UsageReport?
+    @Remembered("usage.report") private var report: UsageReport? = nil
     /// Whether `report` was computed from the skeleton, kept with the report so a swap never shows fake figures.
-    @State private var showingSkeleton = true
-    @State private var breakdown = Breakdown.model
+    @Remembered("usage.skeleton") private var showingSkeleton = true
+    @Remembered("usage.breakdown") private var breakdown = Breakdown.model
     @State private var rate: UsageModel?
     @State private var explaining = false
 

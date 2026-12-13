@@ -82,9 +82,9 @@ struct StoragePanel: View {
     @Environment(Monitor.self) private var monitor
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let snapshot: StorageSnapshot
-    @State private var plot = StoragePlot.modified
-    @State private var order = StorageOrder.size
-    @State private var detail: (row: StorageRow, list: StorageDetailList)?
+    @Remembered("storage.plot") private var plot = StoragePlot.modified
+    @Remembered("storage.order") private var order = StorageOrder.size
+    @Remembered("storage.detail") private var detail: (row: StorageRow, list: StorageDetailList)? = nil
     @State private var reviewing = false
     @State private var issues = false
 

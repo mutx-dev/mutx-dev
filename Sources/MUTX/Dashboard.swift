@@ -107,6 +107,8 @@ struct Dashboard: View {
                 .padding(.horizontal, 44).padding(.top, 29).padding(.bottom, 36)
                 .frame(maxWidth: 1220, alignment: .leading)
                 .frame(maxWidth: .infinity)
+                .remembersScroll(
+                    "dashboard." + (studio.section == .tidy ? tidy.tab.rawValue : studio.section.rawValue))
             }
             .id(studio.section == .tidy ? tidy.tab.rawValue : studio.section.rawValue)
             Line()
