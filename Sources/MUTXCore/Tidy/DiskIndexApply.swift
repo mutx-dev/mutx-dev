@@ -208,10 +208,14 @@ extension DiskIndex {
             }
             fd = opened
         } else {
-            fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            // Guarded like the walk: a folder macOS holds behind a permission request would stop the replay.
+            let (descriptor, code) = IndexWalk.open(
+                path, depth: depth, flags: O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            fd = descriptor
             guard fd >= 0 else {
-                // Still unreadable for the same reason: nothing to change.
-                return record.has(Flag.unreadable) && Int32(record.error) == errno ? .unchanged : .gone
+                // Held, or still unreadable for the same reason: nothing to change.
+                return code == EAGAIN || (record.has(Flag.unreadable) && Int32(record.error) == code)
+                    ? .unchanged : .gone
             }
         }
         defer { close(fd) }

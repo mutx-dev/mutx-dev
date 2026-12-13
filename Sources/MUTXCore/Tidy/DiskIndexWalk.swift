@@ -273,7 +273,7 @@ final class IndexWalk: @unchecked Sendable {
 
     /// Opens a folder, through `GuardedOpen` in a root's first levels. A held open reads as EAGAIN: the folder is
     /// recorded as unreadable and the walk goes on.
-    private static func open(_ path: String, depth: Int, flags: Int32) -> (fd: Int32, error: Int32) {
+    static func open(_ path: String, depth: Int, flags: Int32) -> (fd: Int32, error: Int32) {
         guard depth <= GuardedOpen.depth else {
             let fd = Darwin.open(path, flags)
             return (fd, errno)
