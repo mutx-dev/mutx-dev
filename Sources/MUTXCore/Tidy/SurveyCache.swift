@@ -130,7 +130,7 @@ package final class SurveyCache: @unchecked Sendable {
     /// from a physical folder and a subfolder's name.
     func place(_ path: String, physical: Bool = false) -> (key: String, identity: PathIdentity)? {
         var info = stat()
-        guard path.hasPrefix("/"), lstat(path, &info) == 0, info.st_dev == device,
+        guard path.hasPrefix("/"), !AppData.closed(path), lstat(path, &info) == 0, info.st_dev == device,
             (info.st_mode & S_IFMT) == S_IFDIR
         else { return nil }
         if !physical {

@@ -141,9 +141,10 @@ struct AgentRule: TidyRule {
 }
 
 extension AgentRule {
+    /// Nil for another app's data without Full Disk Access (`AppData`), as if it weren't there.
     static func info(_ url: URL) -> stat? {
         var info = stat()
-        return lstat(url.path, &info) == 0 ? info : nil
+        return !AppData.closed(url.path) && lstat(url.path, &info) == 0 ? info : nil
     }
 
     static func isDirectory(_ info: stat) -> Bool { info.st_mode & S_IFMT == S_IFDIR }

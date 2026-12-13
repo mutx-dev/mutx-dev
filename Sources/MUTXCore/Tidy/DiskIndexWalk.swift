@@ -115,6 +115,7 @@ final class IndexLister {
                     return
                 } else if scope.skipped.contains(path + "/" + name)
                     || scope.skippedExtensions.contains(where: name.hasSuffix)
+                    || (!scope.fullDiskAccess && AppData.belongsToOtherApp(path + "/" + name))
                 {
                     specials.append((name, info.st_ino, flags | Flag.skipped, 0))
                 } else {
