@@ -26,32 +26,32 @@
     },
     {
       "source": "/download",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.0/MUTX-2.1.0-macOS-universal.dmg",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.1/MUTX-2.1.1-macOS-universal.dmg",
       "permanent": false
     },
     {
       "source": "/download/macos",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.0/MUTX-2.1.0-macOS-universal.dmg",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.1/MUTX-2.1.1-macOS-universal.dmg",
       "permanent": false
     },
     {
       "source": "/download/macos/arm64",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.0/MUTX-2.1.0-macOS-universal.dmg",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.1/MUTX-2.1.1-macOS-universal.dmg",
       "permanent": false
     },
     {
       "source": "/download/macos/intel",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.0/MUTX-2.1.0-macOS-universal.dmg",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.1/MUTX-2.1.1-macOS-universal.dmg",
       "permanent": false
     },
     {
       "source": "/download/macos/zip",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.0/MUTX-2.1.0-macOS-universal.zip",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.1/MUTX-2.1.1-macOS-universal.zip",
       "permanent": false
     },
     {
       "source": "/download/macos/release-notes",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/tag/v2.1.0",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/tag/v2.1.1",
       "permanent": false
     },
     {
@@ -78,6 +78,41 @@
       "source": "/privacy-policy",
       "destination": "https://mutx.dev/#privacy",
       "permanent": false
+    },
+    {
+      "source": "/pricing",
+      "destination": "/",
+      "permanent": true
+    },
+    {
+      "source": "/login",
+      "destination": "/",
+      "permanent": true
+    },
+    {
+      "source": "/signup",
+      "destination": "/",
+      "permanent": true
+    },
+    {
+      "source": "/dashboard",
+      "destination": "/",
+      "permanent": true
+    },
+    {
+      "source": "/dashboard/:path*",
+      "destination": "/",
+      "permanent": true
+    },
+    {
+      "source": "/app",
+      "destination": "/",
+      "permanent": true
+    },
+    {
+      "source": "/app/:path*",
+      "destination": "/",
+      "permanent": true
     }
   ],
   "headers": [

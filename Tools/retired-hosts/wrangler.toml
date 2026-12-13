@@ -1,0 +1,8 @@
+name = "mutx-retired-hosts"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+routes = [
+  { pattern = "app.mutx.dev/*", zone_name = "mutx.dev" },
+  { pattern = "api.mutx.dev/*", zone_name = "mutx.dev" },
+]
