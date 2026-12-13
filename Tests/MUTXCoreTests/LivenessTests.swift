@@ -32,13 +32,16 @@ struct LivenessTests {
         let directory = try #require(realpath(FileManager.default.currentDirectoryPath, nil))
         defer { free(directory) }
         #expect(census.holders.contains { $0.pid == getpid() && $0.path == String(cString: directory) })
-        // The running executable and the test bundle mapped into this process count too.
+        // The running executable and the test bundle mapped into this process count too. `swift test` runs a
+        // second process that maps the same bundle, so this process need not be the first holder.
         let loaded = [Bundle.main.executablePath] + Bundle.allBundles.map(\.executablePath)
         for path in loaded.compactMap({ $0 }).filter({ !$0.hasPrefix("/System/") && !$0.hasPrefix("/usr/lib/") }
         ) {
             let real = try #require(realpath(path, nil))
             defer { free(real) }
-            #expect(census.holder(of: URL(filePath: String(cString: real)))?.pid == getpid(), "\(path)")
+            let mapped = String(cString: real)
+            #expect(census.holder(of: URL(filePath: mapped)) != nil, "\(path)")
+            #expect(census.holders.contains { $0.pid == getpid() && $0.path == mapped }, "\(path)")
         }
     }
 
