@@ -7,9 +7,9 @@
 1. On first launch MUTX lists what it found: agent folders, worktrees, temporary workspaces and caches. It suggests the permissions that help and shows which rules would run on their own. **Tidy automatically** and **Also remove finished agent worktrees** are both on by default and can be turned off there.
 2. The **Tidy** section shows what's ready, why each item qualifies and what each rule does. **Tidy Now** acts on automatic findings. Review findings move to Trash only when you confirm them. **Activity** lists every run, with Undo per item or per run, also from **Edit → Undo** and the notification.
 3. To keep something forever, Control-click it and choose **Protect — Never Tidy This**, run `mutx --protect <path>`, or put a `.mutx-keep` file in the folder.
-4. **Coverage** shows how much of your disk the rules explain, what is project work, what's unexplained and what MUTX couldn't read.
+4. **Coverage** measures your whole disk and sorts it into what the rules explain, project work, your own files, apps and system data, and what's unexplained. It adds those up to the space macOS reports as used, including what MUTX couldn't read. Cleanups show what they'll actually free beside each item's size, and Activity shows what each run promised and what free space did.
 
-Agents can call the same engine: run `mutx --plan` then `mutx --apply <id>`, or `mutx --tidy` for automatic rules only. `MUTX --mcp` serves `tidy_status`, `tidy_plan`, `tidy_apply`, `explain_path`, `protect_path`, `list_rules`, `worktrees` and `usage_summary`. `mutx --hook-snippet claude` or `codex` prints a session-end hook. See [how tidying works](tidy.md) for the safety model and every rule.
+Agents can call the same engine: run `mutx --plan` then `mutx --apply <id>`, or `mutx --tidy` for automatic rules only. `MUTX --mcp` serves `tidy_status`, `tidy_plan`, `tidy_apply`, `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary` and `disk_coverage`. `mutx --hook-snippet claude` or `codex` prints a session-end hook. See [how tidying works](tidy.md) for the safety model and every rule.
 
 ## Build your workspace
 

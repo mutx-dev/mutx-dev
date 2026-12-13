@@ -34,6 +34,8 @@ struct HeadlessEnvironment: Sendable {
     }
     /// The last full survey, saved by the engine, for `--plan --cached`.
     var saved: @Sendable () -> TidySurvey? = { TidySurvey.saved() }
+    /// `findings` with what each frees attached, for plans. Reads metadata only.
+    var freeable: @Sendable ([TidyFinding]) async -> [TidyFinding] = { await TidyEngine.freeable($0) }
     /// Local usage totals, or nil while usage reading is off.
     var usage: @Sendable () async throws -> HeadlessUsage? = { try await HeadlessEnvironment.readUsage() }
 
@@ -145,6 +147,7 @@ struct Tidier: Sendable {
                 "Last run\t\(Self.stamp(last.started)) · \(last.trigger.rawValue) · \(last.entries.count) items · "
                     + "\(Self.size(last.bytes))"
                     + (last.skipped.isEmpty ? "" : " · \(last.skipped.count) skipped"))
+            if let space = Self.space(last) { lines.append("Space\t" + space) }
         } else {
             lines.append("Last run\tnone")
         }
@@ -322,8 +325,9 @@ struct Tidier: Sendable {
         return HeadlessReport(code: HeadlessReport.done, object: object, text: lines.joined(separator: "\n"))
     }
 
-    /// Measures home and temporary storage: what rules explain, what is known project work, and the largest areas
-    /// neither accounts for. Changes nothing on disk.
+    /// Measures the data volume: what rules explain, known project work, the person's files, apps and system data and
+    /// the largest areas nothing accounts for, then how it all adds up to what macOS reports as used. Changes
+    /// nothing on disk.
     func coverage() async -> HeadlessReport {
         let context = await environment.context()
         let report: CoverageReport
@@ -335,25 +339,71 @@ struct Tidier: Sendable {
         let describe = { (area: CoverageReport.Area) -> [String: Any] in
             [
                 "path": area.path, "bytes": area.bytes, "explained": area.explained, "project": area.project,
-                "unexplained": area.unexplained, "rules": area.rules,
+                "personal": area.personal, "system": area.system, "unexplained": area.unexplained,
+                "rules": area.rules,
             ]
         }
-        let object: [String: Any] = [
+        var object: [String: Any] = [
             "date": Self.stamp(report.date), "used": report.used, "free": report.free,
             "measured": report.measured, "explained": report.explained, "ratio": report.ratio,
-            "project": report.project, "projectRatio": report.projectRatio,
+            "project": report.project, "projectRatio": report.projectRatio, "personal": report.personal,
+            "personalRatio": report.personalRatio, "system": report.system, "systemRatio": report.systemRatio,
+            "unexplainedBytes": report.unexplainedBytes, "coverage": report.coverage,
             "fullDiskAccess": report.fullDiskAccess, "complete": report.complete,
             "areas": report.areas.map(describe), "unexplained": report.unexplained.map(describe),
             "unreadable": report.unreadable, "unreadableOmitted": report.unreadableOmitted,
-            "systemProtected": report.systemProtected,
+            "systemProtected": report.systemProtected, "rootOnly": report.rootOnly,
+            "sharedLinks": report.sharedLinks,
+            "privileged": report.privileged.map { sizes -> Any in
+                [
+                    "date": Self.stamp(sizes.date), "snapshots": sizes.snapshots.map { $0 as Any } ?? NSNull(),
+                    "areas": sizes.areas.map { ["path": $0.path, "bytes": $0.bytes] },
+                ]
+            } ?? NSNull(),
         ]
         let percent = { (ratio: Double) in "\(Int((ratio * 1000).rounded()) / 10)%" }
         var lines = [
-            "Explained by rules\t\(percent(report.ratio)) · \(Self.size(report.explained))",
-            "Known project work\t\(percent(report.projectRatio)) · \(Self.size(report.project))",
-            "Measured\t\(Self.size(report.measured)) · volume \(Self.size(report.used)) used, "
-                + "\(Self.size(report.free)) free",
+            "Coverage\t\(percent(report.coverage)) of \(Self.size(report.measured)) measured",
+            "  Explained by rules\t\(percent(report.ratio)) · \(Self.size(report.explained))",
+            "  Known project work\t\(percent(report.projectRatio)) · \(Self.size(report.project))",
+            "  Your files\t\(percent(report.personalRatio)) · \(Self.size(report.personal))",
+            "  Apps and system data\t\(percent(report.systemRatio)) · \(Self.size(report.system))",
+            "  Unexplained\t\(percent(1 - report.coverage)) · \(Self.size(report.unexplainedBytes))",
+            "Volume\t\(Self.size(report.used)) used, \(Self.size(report.free)) free",
         ]
+        if let reconciliation = report.reconciliation {
+            object["reconciliation"] = Self.describe(reconciliation)
+            lines.append(
+                "How \(Self.size(reconciliation.used)) used adds up (container \(reconciliation.container))")
+            lines += reconciliation.lines.map { line in
+                "  \(Self.size(line.bytes))\t\(line.title)\(line.source == .measured ? "" : " (\(line.source.label))")"
+            }
+            lines.append(
+                "  \(Self.size(reconciliation.total))\tTotal, "
+                    + (reconciliation.balanced
+                        ? "within \(Self.size(reconciliation.tolerance)) of what macOS reports"
+                        : "\(Self.size(abs(reconciliation.difference))) off what macOS reports, more than the "
+                            + "\(Self.size(reconciliation.tolerance)) the disk changed while measuring"))
+            if let purgeable = reconciliation.purgeable, purgeable > 0 {
+                lines.append(
+                    "  macOS can purge \(Self.size(purgeable)) of this on demand; it is already counted above.")
+            }
+            if report.sharedLinks > 0 {
+                lines.append(
+                    "  \(Self.size(report.sharedLinks)) more is reached through other hard links, counted once."
+                )
+            }
+            if !reconciliation.others.isEmpty {
+                lines.append(
+                    "  Not in this total: "
+                        + reconciliation.others.map { "\($0.name) \(Self.size($0.used))" }.joined(
+                            separator: ", ")
+                        + ". Their images are files on the data volume, counted there.")
+            }
+        } else {
+            object["reconciliation"] = NSNull()
+            lines.append("macOS’s volume figures couldn’t be read, so the totals aren’t reconciled.")
+        }
         if !report.fullDiskAccess { lines.append("Without Full Disk Access some folders were skipped.") }
         if !report.complete { lines.append("Some folders were too deep to measure.") }
         lines.append("Largest unexplained areas")
@@ -364,6 +414,26 @@ struct Tidier: Sendable {
             if report.unreadableOmitted > 0 { lines.append("  and \(report.unreadableOmitted) more") }
         }
         return HeadlessReport(code: HeadlessReport.done, object: object, text: lines.joined(separator: "\n"))
+    }
+
+    static func describe(_ reconciliation: Reconciliation) -> [String: Any] {
+        [
+            "used": reconciliation.used, "total": reconciliation.total, "difference": reconciliation.difference,
+            "tolerance": reconciliation.tolerance, "balanced": reconciliation.balanced,
+            "drift": reconciliation.drift, "container": reconciliation.container,
+            "dataVolume": reconciliation.dataVolume,
+            "purgeable": reconciliation.purgeable.map { $0 as Any } ?? NSNull(),
+            "snapshots": reconciliation.snapshots,
+            "lines": reconciliation.lines.map {
+                [
+                    "id": $0.id, "title": $0.title, "bytes": $0.bytes, "source": $0.source.rawValue,
+                    "detail": $0.detail,
+                ]
+            },
+            "others": reconciliation.others.map {
+                ["name": $0.name, "device": $0.device, "roles": $0.roles, "bytes": $0.used] as [String: Any]
+            },
+        ]
     }
 
     // MARK: Planning and acting
@@ -404,7 +474,9 @@ struct Tidier: Sendable {
             if ids.isEmpty && bound == nil { await environment.publish(survey, context) }
             created = environment.now()
         }
-        let findings = survey.findings.filter { Self.inside($0, bound) }
+        var findings = survey.findings.filter { Self.inside($0, bound) }
+        // What each item frees, apart from its apparent size. A cached plan stays instant and shows apparent sizes.
+        if !cached { findings = await environment.freeable(findings) }
         let plan = TidyPlan(findings: findings, created: created)
         var report = listing(survey, policy: policy, empty: "Nothing to tidy.", only: plan.findings)
         // One shape whether or not there is a plan, so scripts can always read `.plan`.
@@ -414,6 +486,7 @@ struct Tidier: Sendable {
             "expires": findings.isEmpty
                 ? NSNull() : Self.stamp(plan.created.addingTimeInterval(PlanStore.lifetime)),
             "creator": creator.rawValue, "bytes": plan.findings.reduce(Int64(0)) { $0 &+ $1.bytes },
+            "freeable": plan.findings.reduce(Int64(0)) { $0 &+ $1.promised },
             "census": survey.liveness.complete, "rules": report.object,
             "surveyed": Self.stamp(survey.date), "cached": cached,
             "problems": survey.outcomes.compactMap { outcome in
@@ -427,9 +500,16 @@ struct Tidier: Sendable {
         } catch {
             return .failure("Couldn’t save the plan. \(error.localizedDescription)")
         }
+        let apparent = plan.findings.reduce(Int64(0)) { $0 &+ $1.bytes }
+        let promised = plan.findings.reduce(Int64(0)) { $0 &+ $1.promised }
+        let trashed = plan.findings.contains { [.trash, .removeWorktree].contains($0.action.kind) }
         report.text =
-            "Plan \(plan.id) · \(plan.findings.count) items · \(Self.size(plan.findings.reduce(0) { $0 &+ $1.bytes }))"
-            + "\n" + report.text
+            "Plan \(plan.id) · \(plan.findings.count) items · \(Self.size(apparent))"
+            + (promised < apparent ? ", frees \(Self.size(promised))" : "") + "\n" + report.text
+            + (trashed
+                ? "\nTrashed items give their space back when Trash is emptied: MUTX empties what automatic runs "
+                    + "moved after the grace period; what you approve stays until you empty Trash."
+                : "")
             + (environment.now().timeIntervalSince(created) < PlanStore.lifetime
                 ? "\nApply within an hour with: mutx --apply \(plan.id)"
                 : "\nThat survey is over an hour old, so this plan can’t be applied. Run mutx --plan for a new one.")
@@ -694,7 +774,7 @@ struct Tidier: Sendable {
                 "\(rule.id)\t\(rule.title)\t\(rule.safety.rawValue)\t\(policy.mode(for: rule).rawValue)\t"
                     + "\(items.count) items\t\(Self.size(bytes))")
             lines += items.map {
-                "  \(Self.size($0.bytes))\t\($0.path ?? $0.action.arguments.joined(separator: " "))"
+                "  \(Self.sizes($0))\t\($0.path ?? $0.action.arguments.joined(separator: " "))"
                     + (policy.held($0).map { "\tasks first: \($0)" } ?? "")
             }
         }
@@ -719,7 +799,35 @@ struct Tidier: Sendable {
         lines.append(
             "Run \(run.id) · \(run.entries.count) items · \(Self.size(run.bytes))"
                 + (run.entries.contains { $0.state == .trashed } ? " · undo with mutx --undo \(run.id)" : ""))
+        if let space = Self.space(run) { lines.append(space) }
         return HeadlessReport(code: code, object: Self.describe(run), text: lines.joined(separator: "\n"))
+    }
+
+    /// "Promised 1.1 GB · free space +12 MB during the run · 1.1 GB returns when Trash is emptied", and what an
+    /// emptied Trash freed. Nil when the run recorded neither.
+    static func space(_ run: TidyRun) -> String? {
+        var parts = [String]()
+        if !run.entries.isEmpty {
+            parts.append("Promised \(size(run.promised))")
+            if let freed = run.space?.freed {
+                parts.append("free space \(freed >= 0 ? "+" : "−")\(size(abs(freed))) during the run")
+            }
+            if run.inTrash > 0 { parts.append("\(size(run.inTrash)) returns when Trash is emptied") }
+        }
+        if let purge = run.purge {
+            parts.append(
+                "emptied \(purge.items) \(purge.items == 1 ? "item" : "items") from Trash: promised "
+                    + "\(size(purge.promised)), free space \(purge.freed >= 0 ? "+" : "−")\(size(abs(purge.freed)))"
+            )
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// "8.2 GB" or "8.2 GB, frees 1.1 GB: the rest is shared with clones".
+    static func sizes(_ finding: TidyFinding) -> String {
+        guard finding.sharesSpace, let freeable = finding.freeable else { return size(finding.bytes) }
+        return "\(size(finding.bytes)), frees \(size(freeable.bytes))"
+            + (freeable.reason.map { ": " + $0 } ?? "")
     }
 
     static func describe(_ finding: TidyFinding) -> [String: Any] {
@@ -727,6 +835,9 @@ struct Tidier: Sendable {
             "rule": finding.rule, "path": finding.path ?? NSNull(), "title": finding.title,
             "detail": finding.detail,
             "bytes": finding.bytes, "lastActivity": finding.lastActivity.map(stamp) ?? NSNull(),
+            "freeable": finding.freeable.map { $0.bytes as Any } ?? NSNull(),
+            "freeableNote": (finding.sharesSpace ? finding.freeable?.reason : nil).map { $0 as Any }
+                ?? NSNull(),
             "owner": finding.owner ?? NSNull(), "action": finding.action.kind.rawValue,
             "arguments": finding.action.arguments,
         ]
@@ -742,10 +853,23 @@ struct Tidier: Sendable {
     static func describe(_ run: TidyRun) -> [String: Any] {
         [
             "run": run.id, "trigger": run.trigger.rawValue, "started": stamp(run.started),
-            "finished": run.finished.map(stamp) ?? NSNull(), "bytes": run.bytes,
+            "finished": run.finished.map(stamp) ?? NSNull(), "bytes": run.bytes, "promised": run.promised,
+            "inTrash": run.inTrash,
+            "space": run.space.map { space -> Any in
+                [
+                    "freeBefore": space.before.free,
+                    "freeAfter": space.after.map { $0.free as Any } ?? NSNull(),
+                    "purgeableBefore": space.before.purgeable.map { $0 as Any } ?? NSNull(),
+                    "purgeableAfter": space.after?.purgeable.map { $0 as Any } ?? NSNull(),
+                    "freed": space.freed.map { $0 as Any } ?? NSNull(),
+                ]
+            } ?? NSNull(),
+            "purge": run.purge.map { ["items": $0.items, "promised": $0.promised, "freed": $0.freed] as Any }
+                ?? NSNull(),
             "entries": run.entries.map { entry -> [String: Any] in
                 [
                     "rule": entry.rule, "path": entry.original, "bytes": entry.bytes,
+                    "promised": entry.promised,
                     "state": entry.state.rawValue,
                     "trashed": entry.trashed ?? NSNull(), "restore": entry.restore ?? NSNull(),
                 ]

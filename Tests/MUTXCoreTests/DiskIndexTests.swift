@@ -12,8 +12,10 @@ private final class IndexFixture {
     var temporary: URL { base.appending(path: "T", directoryHint: .isDirectory) }
     var shared: URL { base.appending(path: "shared", directoryHint: .isDirectory) }
     var support: URL { base.appending(path: "support", directoryHint: .isDirectory) }
+    /// Further roots, such as the rest of a volume; none unless a test asks.
+    var system: [String] = []
     var scope: DiskIndexScope {
-        DiskIndexScope(home: home, temporary: temporary, shared: shared, fullDiskAccess: true)
+        DiskIndexScope(home: home, temporary: temporary, shared: shared, fullDiskAccess: true, system: system)
     }
 
     init() throws {
@@ -93,6 +95,51 @@ struct DiskIndexTests {
         #expect(index.walk(f.url("home/a"), limit: .max)?.kept == false)
         // Reached through a symbolic link: only the disk can say.
         #expect(index.walk(f.url("home/link"), limit: .max) == nil)
+    }
+
+    @Test func aRootHoldingTheOthersCountsEveryFolderOnceAndReplays() throws {
+        let f = try IndexFixture()
+        let support = try TestScratch.folder()
+        defer { TestScratch.remove(support) }
+        f.system = [f.base.path, f.base.appending(path: "volume/inner").path]
+        try f.write("home/a/file", bytes: 30_000)
+        try f.write("T/t", bytes: 2_000)
+        try f.write("volume/apps/app.bin", bytes: 50_000)
+        try f.write("volume/inner/deep/x", bytes: 7_000)
+        // The deeper extra root is found first, and the containing ones never walk into another root.
+        #expect(
+            f.scope.roots.map(\.path).suffix(2) == [f.base.appending(path: "volume/inner").path, f.base.path])
+        let walked = TreeWalk.walk(f.base, limit: .max, deadline: nil)
+        let (cold, _) = try #require(try DiskIndex.openBlocking(f.scope, in: support, rebuild: true))
+        #expect(cold.bytes == walked.bytes)
+        guard case .exact(let record) = cold.locate(f.home.path) else {
+            Issue.record("home isn't a recorded folder")
+            return
+        }
+        #expect(cold.root(of: record) == 0)
+        #expect(cold.locate(f.base.appending(path: "volume/inner/deep").path) != .outside)
+        #expect(same(cold.walk(f.home, limit: .max), TreeWalk.walk(f.home, limit: .max, deadline: nil)))
+
+        f.settle()
+        try f.write("volume/apps/new/y", bytes: 40_000)
+        try f.write("volume/inner/deep/z", bytes: 9_000)
+        try f.write("home/a/more", bytes: 11_000)
+        let (warm, status) = try #require(try DiskIndex.openBlocking(f.scope, in: support, rebuild: true))
+        #expect(status.rebuilt == nil || status.rebuilt == "FSEvents lost events", "\(status.rebuilt ?? "")")
+        let (fresh, _) = try #require(try DiskIndex.openBlocking(f.scope, in: nil, rebuild: true))
+        #expect(warm.differences(from: fresh).isEmpty)
+        #expect(warm.bytes == TreeWalk.walk(f.base, limit: .max, deadline: nil).bytes)
+    }
+
+    @Test func dataVolumeRootsFollowTheFirmlinksListAndEndWithTheVolume() throws {
+        let f = try IndexFixture()
+        let list = f.base.appending(path: "firmlinks")
+        try "/Applications\tApplications\n/Library\tLibrary\n/nonexistent-root\tx\n".write(
+            to: list, atomically: true, encoding: .utf8)
+        let roots = DiskIndexScope.dataVolumeRoots(firmlinks: list.path)
+        #expect(roots.contains("/Applications") && roots.contains("/Library"))
+        #expect(!roots.contains("/nonexistent-root"))
+        #expect(roots.last == "/System/Volumes/Data")
     }
 
     @Test func aHardLinkedFileCountsOnce() throws {
