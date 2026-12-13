@@ -67,7 +67,7 @@ package enum ResidentBenchmark {
     /// Writes into a scratch folder under `root`, a folder the resident indexes, and times how long each change
     /// takes to show in the shared snapshot. Removes the folder afterwards. Nil for a step that timed out.
     package static func latency(
-        root: URL, directory: URL, trials: Int = 5, bytes: Int = 1 << 20, timeout: TimeInterval = 30
+        root: URL, directory: URL, trials: Int = 5, bytes: Int = 1 << 20, timeout: TimeInterval = 45
     ) -> Latency {
         var result = Latency()
         var index = SharedIndex.open(in: directory)

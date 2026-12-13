@@ -64,12 +64,22 @@ extension DiskIndex {
             }
         }
         for path in changes.reportedScans {
+            // A rescan of a root, or of a folder holding roots, as FSEvents asks after dropping events, walks those
+            // roots again: each is recorded on its own, so the rest of the index stays.
             let above = path == "/" ? "/" : path + "/"
-            if scope.roots.contains(where: { $0.path == path || $0.path.hasPrefix(above) }) {
-                result.rebuild = "FSEvents asked for a rescan of \(path)"
-                return result
+            let covered = scope.roots.indices.filter {
+                scope.roots[$0].path == path || scope.roots[$0].path.hasPrefix(above)
             }
-            target(locate(path), scan: true)
+            for position in covered {
+                guard let record = rootRecords[position] else {
+                    result.rebuild = "FSEvents asked for a rescan of \(path)"
+                    return result
+                }
+                rescans.insert(record)
+            }
+            if !scope.roots.indices.contains(where: { scope.roots[$0].path == path }) {
+                target(locate(path), scan: true)
+            }
         }
         for path in changes.reportedFolders { target(locate(path), scan: false) }
         guard !rereads.isEmpty || !rescans.isEmpty else { return result }

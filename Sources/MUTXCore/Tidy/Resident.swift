@@ -22,6 +22,9 @@ package final class ResidentIndexer: @unchecked Sendable {
         package var tick: TimeInterval = 3
         package var persistInterval: TimeInterval = 600
         package var rebuildInterval: TimeInterval = 300
+        /// Folders coming or going are applied at most this often: each such apply rewrites every array and
+        /// republishes the whole snapshot, and the rest of the volume makes and removes folders all the time.
+        package var structuralInterval: TimeInterval = 30
         package var watchesOpenWriters = true
 
         package init() {}
@@ -47,6 +50,14 @@ package final class ResidentIndexer: @unchecked Sendable {
     private var unsaved = false
     private var saved = Date()
     private var nextFlush = Date.distantPast
+    /// Changes held back until the next structural apply, and the newest event id seen, which becomes the
+    /// cursor once nothing is held back.
+    private var deferred = DiskChanges.Found()
+    private var deferredFlush = false
+    private var lastStructural = Date.distantPast
+    private var latest: UInt64 = 0
+    private var urgent = false
+    private var holding: Bool { !deferred.reportedFolders.isEmpty || !deferred.reportedScans.isEmpty }
     private var writerBytes = [OpenWriterKey: Int64]()
     private var structureChanges = 0
     private var applies = 0
@@ -61,7 +72,7 @@ package final class ResidentIndexer: @unchecked Sendable {
         writer = SharedIndexWriter(directory: directory, scope: scope)
     }
 
-    package var file: URL { directory.appending(path: DiskIndex.fileName) }
+    package var file: URL { directory.appending(path: DiskIndex.fileName(for: scope)) }
 
     /// How many times folders came or went, for warm caches that depend on the tree's shape.
     package var structuralChanges: Int { queue.sync { structureChanges } }
@@ -204,18 +215,24 @@ package final class ResidentIndexer: @unchecked Sendable {
 
     /// On the events queue: folds a batch into what the next apply will read.
     private func receive(_ batch: [(String, FSEventStreamEventFlags, FSEventStreamEventId)]) {
-        let lost =
-            FSEventStreamEventFlags(
-                kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
-                    | kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagRootChanged)
+        let lost = FSEventStreamEventFlags(
+            kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagRootChanged)
+        // Dropped events name the folder whose subtree to scan again. On a loaded Mac they come every few minutes,
+        // and a walk of that subtree costs far less than a walk of the whole volume.
         let whole = FSEventStreamEventFlags(
-            kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagMount
+            kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped
+                | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagMount
                 | kFSEventStreamEventFlagUnmount)
         let done = FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone)
         var found = DiskChanges.Found()
         var newest: UInt64 = 0
         var replayed = false
         var probes = [String]()
+        var structural = Set<String>()
+        let folder = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)
+        let shape = FSEventStreamEventFlags(
+            kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved
+                | kFSEventStreamEventFlagItemRenamed)
         for (path, flags, id) in batch {
             if flags & done != 0 {
                 replayed = true
@@ -231,9 +248,11 @@ package final class ResidentIndexer: @unchecked Sendable {
                 let parent = Self.parent(of: path)
                 found.reportedFolders.insert(parent)
                 if parent.hasSuffix(Self.markerName) { probes.append(SurveyCache.fold(path)) }
+                if flags & folder != 0 && flags & shape != 0 { structural.insert(parent) }
             }
         }
-        let replaying = collector.add(found, newest: newest, historyDone: replayed, probes: probes)
+        let replaying = collector.add(
+            found, newest: newest, historyDone: replayed, probes: probes, structural: structural)
         if replaying && !replayed { return }
         schedule()
     }
@@ -256,8 +275,29 @@ package final class ResidentIndexer: @unchecked Sendable {
             collector.releaseFlush()
             return
         }
-        let (changes, newest, first) = collector.take()
+        var (changes, newest, first, structural) = collector.take()
         let clock = Date()
+        latest = max(latest, newest)
+        if urgent || first != nil || changes.everything
+            || clock.timeIntervalSince(lastStructural) >= options.structuralInterval
+        {
+            changes.reportedFolders.formUnion(deferred.reportedFolders)
+            changes.reportedScans.formUnion(deferred.reportedScans)
+            deferred = DiskChanges.Found()
+            urgent = false
+        } else {
+            // Hold back what makes or removes folders: subtrees to scan, folders whose subfolders came or went, and
+            // folders the index doesn't record yet. Size changes in recorded folders still apply now.
+            deferred.reportedScans.formUnion(changes.reportedScans)
+            changes.reportedScans = []
+            let held = changes.reportedFolders.filter { folder in
+                guard !structural.contains(folder), case .exact = index.locate(folder) else { return true }
+                return false
+            }
+            deferred.reportedFolders.formUnion(held)
+            changes.reportedFolders.subtract(held)
+            if holding { scheduleDeferred() }
+        }
         if first == nil && changes.reportedFolders.isEmpty && changes.reportedScans.isEmpty
             && !changes.everything
         {
@@ -276,15 +316,37 @@ package final class ResidentIndexer: @unchecked Sendable {
             rebuild(reason)
             return
         }
-        index.cursor = max(index.cursor, newest)
+        if !holding { index.cursor = max(index.cursor, latest) }
         numbers[.lastApply] = nanoseconds(Date().timeIntervalSince(clock))
-        if applied.structural { structureChanges += 1 }
+        if applied.structural {
+            structureChanges += 1
+            lastStructural = Date()
+        }
         if applied.changed || writer.generation == 0 {
             unsaved = true
             publish(index, touched: applied.structural ? nil : applied.touched)
         }
         let cost = Date().timeIntervalSince(clock)
         nextFlush = Date().addingTimeInterval(cost > 0.05 ? min(10, cost * 9) : 0)
+    }
+
+    /// Arms one flush for when held-back changes may apply.
+    private func scheduleDeferred() {
+        guard !deferredFlush else { return }
+        deferredFlush = true
+        let delay = max(0.1, options.structuralInterval - Date().timeIntervalSince(lastStructural))
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.deferredFlush = false
+            if self.holding && self.collector.claimFlush() { self.flush() }
+        }
+    }
+
+    /// Applies held-back changes now, on the queue.
+    private func applyHeld() {
+        guard holding else { return }
+        urgent = true
+        if collector.claimFlush() { flush() }
     }
 
     private func publish(_ index: DiskIndex, touched: Set<Int32>?) {
@@ -353,11 +415,13 @@ package final class ResidentIndexer: @unchecked Sendable {
         numbers[.openWriters] = UInt64(seen.count)
         numbers[.writerScan] = nanoseconds(Date().timeIntervalSince(clock))
         guard !found.reportedFolders.isEmpty else { return }
-        if collector.add(found, newest: 0, historyDone: false, probes: []) { return }
+        if collector.add(found, newest: 0, historyDone: false) { return }
         schedule()
     }
 
     private func persist(force: Bool) {
+        // The saved event id must not pass changes still held back.
+        applyHeld()
         guard let index, unsaved || force else { return }
         gate.write { index.compactIfNeeded() }
         gate.read {
@@ -394,7 +458,7 @@ package final class ResidentIndexer: @unchecked Sendable {
     package func changed(folders: [String]) {
         var found = DiskChanges.Found()
         found.reportedFolders = Set(folders.filter { $0.hasPrefix("/") })
-        guard !found.reportedFolders.isEmpty, !collector.add(found, newest: 0, historyDone: false, probes: [])
+        guard !found.reportedFolders.isEmpty, !collector.add(found, newest: 0, historyDone: false)
         else { return }
         schedule()
     }
@@ -435,7 +499,9 @@ package final class ResidentIndexer: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             let (seen, generation, idle) = queue.sync {
-                (collector.saw(token), writer.generation, !collector.busy)
+                // Held-back changes apply now rather than at the next structural interval.
+                if collector.saw(token) { applyHeld() }
+                return (collector.saw(token), writer.generation, !collector.busy && !holding)
             }
             if seen && idle { return generation }
             Thread.sleep(forTimeInterval: 0.02)
@@ -456,6 +522,8 @@ private final class Collector: @unchecked Sendable {
     private(set) var replaying = false
     /// Probes `synchronize` waits for, and whether each was seen.
     private var probes = [String: Bool]()
+    /// Folders whose subfolders FSEvents said came or went.
+    private var structural = Set<String>()
 
     func reset(replaying: Bool, start: Date) {
         lock.withLock {
@@ -466,8 +534,12 @@ private final class Collector: @unchecked Sendable {
     }
 
     /// Returns whether the history replay is still running, so nothing should be applied yet.
-    func add(_ more: DiskChanges.Found, newest id: UInt64, historyDone: Bool, probes seen: [String]) -> Bool {
+    func add(
+        _ more: DiskChanges.Found, newest id: UInt64, historyDone: Bool, probes seen: [String] = [],
+        structural folders: Set<String> = []
+    ) -> Bool {
         lock.withLock {
+            structural.formUnion(folders)
             for probe in seen where probes[probe] != nil { probes[probe] = true }
             if more.everything { found.everything = true }
             found.reportedFolders.formUnion(more.reportedFolders)
@@ -501,14 +573,15 @@ private final class Collector: @unchecked Sendable {
     func releaseFlush() { lock.withLock { flushing = false } }
 
     /// Everything collected, the newest event id in it, and when the replay began if this is its apply.
-    func take() -> (DiskChanges.Found, UInt64, Date?) {
+    func take() -> (DiskChanges.Found, UInt64, Date?, Set<String>) {
         lock.withLock {
             defer {
                 found = DiskChanges.Found()
+                structural = []
                 flushing = false
                 replayStart = nil
             }
-            return (found, newest, replayStart)
+            return (found, newest, replayStart, structural)
         }
     }
 }

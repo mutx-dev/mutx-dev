@@ -349,6 +349,13 @@ final class TidyModel {
         let bollard = bollard()
         Task(priority: .utility) {
             defer { measuringCoverage = false }
+            // A resident indexer answers from its live index and warm territories in well under a second.
+            if ResidentClient.running(in: DiskIndex.directory(default: TidyJournal.directory)),
+                let warm = await ResidentClient.coverage()
+            {
+                coverage = warm
+                return
+            }
             let context = await actions.context(bollard, folders)
             do {
                 coverage = try await CoverageReport.measure(context, rules: TidyEngine.rules)

@@ -142,29 +142,41 @@ private final class Resumer: @unchecked Sendable {
     }
 }
 
-/// What the resident keeps warm besides the index: the process census, refreshed every minute, and the rules'
-/// territories, refreshed every 15 minutes or two minutes after folders came or went. Coverage and read-only
-/// commands answer from them; acting always takes a census of its own.
+/// What the resident keeps warm besides the index: the process census, the rules' territories and the last coverage
+/// report. Each is computed when asked and kept for a while; only while someone asked in the last hour does a
+/// minute timer refresh them ahead of the next request, so an unused resident spends nothing on them. Acting always
+/// takes a census of its own.
 private final class WarmState: @unchecked Sendable {
     let resident: ResidentIndexer
     private let lock = NSLock()
     private var census: (Liveness, Date)?
     private var territories: (rules: [any TidyRule], date: Date, shape: Int)?
+    private var coverage: (CoverageReport, Date)?
+    private var asked = Date.distantPast
     private var task: Task<Void, Never>?
+
+    /// How old a kept census or coverage report may be when it answers.
+    static let censusAge: TimeInterval = 75
+    static let coverageAge: TimeInterval = 90
 
     init(resident: ResidentIndexer) { self.resident = resident }
 
     func start() {
         task = Task.detached(priority: .background) { [weak self] in
             while !Task.isCancelled {
-                await self?.refreshCensus()
-                if let self { _ = await self.rules() }
                 try? await Task.sleep(for: .seconds(60), tolerance: .seconds(10))
+                guard let self, Date().timeIntervalSince(self.lock.withLock({ self.asked })) < 3600 else {
+                    continue
+                }
+                await self.refreshCensus()
+                if self.lock.withLock({ self.coverage != nil }) { _ = try? await self.measureCoverage() }
             }
         }
     }
 
     func cancel() { task?.cancel() }
+
+    private func note() { lock.withLock { asked = Date() } }
 
     private func refreshCensus() async {
         let settings = HeadlessEnvironment.settings()
@@ -172,16 +184,19 @@ private final class WarmState: @unchecked Sendable {
         lock.withLock { census = (liveness, Date()) }
     }
 
-    /// The census, captured now if the kept one is more than a minute old.
+    /// The census, captured now if the kept one is too old.
     func liveness() async -> Liveness {
-        if let (kept, date) = lock.withLock({ census }), Date().timeIntervalSince(date) < 75 { return kept }
+        if let (kept, date) = lock.withLock({ census }), Date().timeIntervalSince(date) < Self.censusAge {
+            return kept
+        }
         await refreshCensus()
         return lock.withLock { census!.0 }
     }
 
     func context() async -> TidyContext { HeadlessEnvironment.context(liveness: await liveness()) }
 
-    /// Every rule, answering `territory` from the last time it was asked while that is fresh.
+    /// Every rule, answering `territory` from the last time it was asked while that is fresh: up to 15 minutes, or
+    /// two once folders came or went.
     func rules() async -> [any TidyRule] {
         let shape = resident.structuralChanges
         if let kept = lock.withLock({ territories }) {
@@ -194,26 +209,36 @@ private final class WarmState: @unchecked Sendable {
         return rules
     }
 
+    private func measureCoverage() async throws -> CoverageReport {
+        let context = await context()
+        let rules = await rules()
+        let report = try await resident.reading { index in
+            try await DiskIndex.$resident.withValue(index) {
+                try await CoverageReport.measure(context, rules: rules)
+            }
+        }
+        lock.withLock { coverage = (report, Date()) }
+        return report
+    }
+
     var handlers: ResidentListener.Handlers {
         ResidentListener.Handlers(
             status: { [resident] in
                 ["generation": resident.generation, "directory": resident.directory.path, "pid": Int(getpid())]
             },
             coverage: { [self] in
-                let context = await context()
-                let rules = await rules()
-                do {
-                    let report = try await resident.reading { index in
-                        try await DiskIndex.$resident.withValue(index) {
-                            try await CoverageReport.measure(context, rules: rules)
-                        }
-                    }
-                    return .success(report)
-                } catch {
-                    return .failure(error)
+                note()
+                if let (kept, date) = lock.withLock({ coverage }),
+                    Date().timeIntervalSince(date) < Self.coverageAge
+                {
+                    return .success(kept)
                 }
+                do { return .success(try await measureCoverage()) } catch { return .failure(error) }
             },
-            census: { [self] in await liveness() },
+            census: { [self] in
+                note()
+                return await liveness()
+            },
             checkpoint: { [resident] in resident.checkpoint() },
             synchronize: { [resident] in resident.synchronize() })
     }

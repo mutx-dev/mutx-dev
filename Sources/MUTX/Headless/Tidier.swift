@@ -320,7 +320,8 @@ struct Tidier: Sendable {
             fresh = cold.bytes
         }
         var object: [String: Any] = [
-            "file": folder.appending(path: DiskIndex.fileName).path, "fileBytes": status.fileBytes,
+            "file": DiskIndex.directory(default: folder).appending(path: DiskIndex.fileName(for: scope)).path,
+            "fileBytes": status.fileBytes,
             "directories": status.directories, "hardLinks": status.links, "bytes": bytes,
             "created": Self.stamp(status.created),
             "ageSeconds": Int(environment.now().timeIntervalSince(status.created)),

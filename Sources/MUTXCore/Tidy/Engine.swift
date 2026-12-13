@@ -38,12 +38,14 @@ package enum TidyEngine {
                     continuation.resume(returning: SurveyCache.begin(in: folder, home: context.home))
                 }
             }
+            // Rules look only in home and the temporary folders, so the survey's index leaves out the rest of the
+            // volume and replays none of its churn: system folders change all the time.
             let scope = DiskIndexScope(
                 home: context.home, temporary: context.temporary, shared: URL(filePath: "/private/tmp"),
-                fullDiskAccess: CoverageReport.hasFullDiskAccess(home: context.home))
+                fullDiskAccess: CoverageReport.hasFullDiskAccess(home: context.home), system: [])
             // A resident indexer's snapshot is already current, so nothing is loaded or replayed. It isn't used
             // while it is uncertain, after FSEvents lost events and before the resident walked the disk again.
-            if let found = SharedIndex.open(in: DiskIndex.directory(default: folder)), found.matches(scope),
+            if let found = SharedIndex.open(in: DiskIndex.directory(default: folder)), found.covers(scope),
                 !found.stats.uncertain
             {
                 shared = found

@@ -211,8 +211,8 @@ final class SharedIndexWriter {
         store(cursor, SnapshotLayout.cursor)
         store(uncertain ? 1 : 0, SnapshotLayout.flags)
         store(UInt64(min(roots.count, SnapshotLayout.maxRoots)), SnapshotLayout.rootCount)
-        for (position, offset) in layout.offsets.enumerated() {
-            store(UInt64(offset), SnapshotLayout.offsets + 8 * position)
+        for array in SnapshotLayout.Array.allCases {
+            store(UInt64(layout.offsets[array.rawValue]), SnapshotLayout.offsets + 8 * array.rawValue)
         }
         for (position, root) in roots.prefix(SnapshotLayout.maxRoots).enumerated() {
             slot.storeBytes(of: root, toByteOffset: SnapshotLayout.roots + 4 * position, as: Int32.self)

@@ -38,6 +38,25 @@ package struct DiskIndexScope: Sendable, Equatable {
         skippedExtensions = fullDiskAccess ? [] : CoverageReport.promptingExtensions
     }
 
+    /// Roots strictly inside `path`, also through the Data volume's own path. Each is walked on its own, so what
+    /// the index records under `path` leaves them out.
+    package static func nested(in path: String, roots: some Sequence<String>) -> [String] {
+        let inside = path == "/" ? "/" : path + "/"
+        return roots.filter { $0.hasPrefix(inside) || ("/System/Volumes/Data" + $0).hasPrefix(inside) }
+    }
+
+    /// Names the scope's files: a hash of the index format, Full Disk Access and every root.
+    package var key: String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        func add(_ bytes: some Sequence<UInt8>) {
+            for byte in bytes { hash = (hash ^ UInt64(byte)) &* 0x100_0000_01b3 }
+        }
+        add("\(DiskIndex.version).\(MemoryLayout<DiskIndex.Record>.stride).\(fullDiskAccess)".utf8)
+        for root in roots { add("\0\(root.ownedOnly)\0\(root.path)".utf8) }
+        let hex = String(hash, radix: 16)
+        return String(repeating: "0", count: 16 - hex.count) + hex
+    }
+
     /// Roots after home and the temporary folders: where the Data volume shows at the top of the file system, as
     /// macOS lists it in `/usr/share/firmlinks` (`/Applications`, `/Library`, `/Users`, `/opt`, `/private`,
     /// `/usr/local` and a few more), then the volume itself, for what only it shows, such as Spotlight's store and
@@ -156,7 +175,11 @@ package final class DiskIndex: @unchecked Sendable {
     /// Measured again from scratch once a day, so a change FSEvents can't attribute to a folder never lasts: a hard
     /// link made elsewhere to a file counted earlier changes only that file's ctime.
     static let lifetime: TimeInterval = 24 * 3600
-    package static let fileName = "disk-index.bin"
+
+    /// The saved index of `scope`. One file per scope and format, so builds that index different folders, or the
+    /// same folders with and without Full Disk Access, keep files of their own instead of rebuilding over each
+    /// other's.
+    package static func fileName(for scope: DiskIndexScope) -> String { "disk-index-\(scope.key).bin" }
 
     let scope: DiskIndexScope
     /// The FSEvents database of the roots' volume.
@@ -440,7 +463,9 @@ package final class DiskIndex: @unchecked Sendable {
         let path = url.path
         guard path.hasPrefix("/"), case .exact(let index) = locate(path) else { return nil }
         let top = records[Int(index)]
-        guard !top.has(Flag.unopened), !top.has(Flag.unreadable) else { return nil }
+        guard !top.has(Flag.unopened), !top.has(Flag.unreadable),
+            DiskIndexScope.nested(in: path, roots: scope.roots.map(\.path)).isEmpty
+        else { return nil }
         var info = stat()
         guard lstat(path, &info) == 0, info.st_ino == top.inode, info.st_mode & S_IFMT == S_IFDIR,
             let resolved = realpath(path, nil)

@@ -102,12 +102,26 @@ extension Tidier {
             }
             let children = Array((shared.children(of: path) ?? []).prefix(20))
             var object = describe(folder, path: path)
+            // Roots inside it, such as /private/tmp in /private, are recorded on their own: add them.
+            let nested = DiskIndexScope.nested(in: path, roots: shared.roots).compactMap { root in
+                shared.folder(root).map { (root, $0) }
+            }
+            let bytes = folder.bytes + nested.reduce(0) { $0 + $1.1.bytes }
+            let files = folder.files + nested.reduce(0) { $0 + $1.1.files }
+            let folders = folder.folders + nested.reduce(0) { $0 + $1.1.folders }
+            object["bytes"] = bytes
+            object["files"] = files
+            object["folders"] = folders
+            object["complete"] =
+                nested.allSatisfy { $0.1.complete && $0.1.measurable } && object["complete"] as? Bool == true
             object["generation"] = shared.generation
             object["children"] = children.map { describe($0, path: path + "/" + $0.name) }
+            object["separatelyIndexed"] = nested.map { describe($0.1, path: $0.0) }
             var lines = [
-                "\(Self.size(folder.bytes))\t\(path) · \(folder.files.formatted()) files · "
-                    + "\(folder.folders.formatted()) folders · generation \(shared.generation)"
+                "\(Self.size(bytes))\t\(path) · \(files.formatted()) files · \(folders.formatted()) folders · "
+                    + "generation \(shared.generation)"
             ]
+            lines += nested.map { "  \(Self.size($0.1.bytes))\t\($0.0) (indexed on its own)" }
             lines += children.map { "  \(Self.size($0.bytes))\t\($0.name)" }
             if let since {
                 let changes = shared.changes(since: since, below: path, limit: 50) ?? []

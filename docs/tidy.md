@@ -216,7 +216,7 @@ It subscribes only to `NOTIFY` events: `CREATE`, `WRITE`, `CLOSE` (modified file
 
 Each write is charged to the nearest coding agent above the writing process (Claude Code, Codex, Cursor Agent, Gemini CLI, OpenCode, Aider, Amp), else to the outermost app it runs in, such as Terminal, else to the process itself. A file's growth is its allocated size now minus the size last seen, so a file that grows while it stays open counts with every write. A file first seen at a write starts from its size then, so that first write isn't counted and nothing is counted twice. Renames move bytes between folders without charging anyone. Clones share blocks until written.
 
-Once a minute it appends one record per user to `/Library/Application Support/MUTX/Endpoint/<uid>/<yyyy-mm-dd>.jsonl`: each changed directory with its net and written bytes, files created and deleted, and bytes per program, plus each program's totals. The folders belong to root, each user's folder lists only to root, and each day file belongs to its user alone. Fourteen days are kept. Records hold directory paths, program names, executable paths and pids, never file names, contents or arguments. Settings shows the largest, for example "Claude Code wrote 38 GB in /private/tmp in the last day". The changed directories are exact, with no FSEvents coalescing, so the disk index can measure just those folders again; that hookup is still to come.
+Once a minute it appends one record per user to `/Library/Application Support/MUTX/Endpoint/<uid>/<yyyy-mm-dd>.jsonl`: each changed directory with its net and written bytes, files created and deleted, and bytes per program, plus each program's totals. The folders belong to root, each user's folder lists only to root, and each day file belongs to its user alone. Fourteen days are kept. Records hold directory paths, program names, executable paths and pids, never file names, contents or arguments. Settings shows the largest, for example "Claude Code wrote 38 GB in /private/tmp in the last day". The changed directories are exact, with no FSEvents coalescing, so the disk index can measure just those folders again. The resident indexer takes such a list (`ResidentIndexer.changed(folders:)`); reading the spool into it is still to come.
 
 **Building it.** With `ES_PROFILE` (the extension's profile) and `ES_APP_PROFILE` (the app's, with `com.apple.developer.system-extension.install`) set, and a `SIGNING_IDENTITY`, `Tools/build.sh` embeds `Contents/Library/SystemExtensions/dev.mutx.desktop.endpoint.systemextension` with its profile, and `Tools/sign.sh` signs it with `com.apple.developer.endpoint-security.client` and the app with the install entitlement. Without `ES_PROFILE` the bundle has neither the extension nor any entitlement: restricted entitlements without a matching profile stop the app at launch. `Tools/verify-release.sh` checks that.
 
@@ -229,11 +229,12 @@ Once a minute it appends one record per user to `/Library/Application Support/MU
 - **Schedule:** a LaunchAgent (`SMAppService.agent`) runs `MUTX --tidy --trigger scheduled` hourly, even when the app is closed. It has no UI and makes no network calls.
 - **CLI** (bundle executable, symlinked as `mutx` by the user):
   - `--status`, `--plan [--cached]`, `--apply <plan-id>`, `--tidy`, `--undo <run-id>`, `--protect <path>`, `--explain <path>`, `--forget-corrections [rule]`, `--rules`, `--worktrees`, `--coverage`, `--usage`, `--hook-snippet claude|codex`
+  - `--index [--verify | --bench]`, `--size <path> [--since <generation>]`, `--resident [--seconds <n> | --enable | --disable]` (see [Disk index](#disk-index))
   - `--json` everywhere
   - Exit codes: 0 done, 2 refused or partial, 3 nothing to do, 1 error
 - **MCP** (`MUTX --mcp`, stdio):
   - `tidy_status`, `tidy_plan`, `tidy_apply` (automatic findings only, unless a plan id from a person is given)
-  - `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary`, `disk_coverage`
+  - `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary`, `disk_coverage`, `folder_usage`
 - **Hooks:** a harness can run `mutx --tidy --trigger hook --scope <cwd>` when a session ends. That cleans what the session left behind, deterministically, with no model call.
 - **Bollard:** MUTX reads `bollard --json` workload directories, including project roots and every member's working directory. Bollard can read `~/Library/Application Support/dev.mutx.desktop/status.json` to show reclaimable bytes per project.
 
@@ -292,6 +293,55 @@ Verified on macOS 27.2.1 (26B131) on 2026-12-12:
 So the worktree report adds the keep reason `volatile` to kept worktrees in `/private/tmp` or `$TMPDIR` with uncommitted or untracked files, or with unpushed commits when their repository is there too, for example "In /private/tmp: uncommitted work is lost when macOS clears it". It only flags them; MUTX never moves work out of a temporary folder.
 
 Storage shows the largest name families in temporary folders, such as `pytest-of-*`, `node-compile-cache`, `archon-*` mktemp workspaces and `claude-<uid>`. **Explain** names the rules whose territory holds a family, closest first, and what the latest survey found there.
+
+## Disk index
+
+Coverage, storage sizes and rule surveys read folder totals from a disk index instead of walking the disk each time. It holds one record per folder: identity, parent, name, the allocated bytes, count and newest dates of its direct files, hard links once each, and whether it could be read. Records sit in depth-first order, so a folder's subtree total is a sum over a contiguous range. It is built by a parallel walk and kept current from FSEvents.
+
+There are two scopes, each in its own file in the support folder, named `disk-index-<key>.bin` after a hash of the index format, Full Disk Access and the roots:
+
+- **Home and temporary folders** (home, `$TMPDIR`, `/private/tmp`): storage sizes and surveys. Rules look nowhere else, so this index doesn't replay the rest of the volume's churn.
+- **The whole data volume** (the same roots plus every firmlinked place, as [Coverage](#coverage) lists them): coverage, `--index` and `--size`.
+
+Builds that index different roots, or the same roots with and without Full Disk Access, keep separate files and never rebuild over each other's. A file of another scope nobody read or wrote for a week is removed the next time an index is built.
+
+### Without the resident indexer
+
+Every open loads the file, replays what FSEvents recorded since its event id, applies the changed folders and returns. A small replay saves the file only once it is five minutes old, since rewriting tens of megabytes costs more than replaying the same few folders again. The index is walked again from scratch when it is more than a day old, when FSEvents lost events, or when the volume or user changed.
+
+### The resident indexer
+
+`MUTX --resident` keeps the whole-volume index live in one long-running process. `mutx --resident --enable` registers its LaunchAgent (`dev.mutx.desktop.resident`, `KeepAlive`, background process type, low-priority I/O, nice 10) with `SMAppService.agent`; `--disable` removes it. Nothing registers it by default. `--seconds <n>` runs it in the foreground for measuring.
+
+- **Start:** loads the saved index (or walks once), then opens one FSEvents stream on every root from the index's event id with full history, so what changed while it wasn't running is replayed before anything is published.
+- **Live:** file events with a 0.5 s latency; each batch rereads the changed folders' parents. Size changes apply at once. Folders coming or going rewrite every array and republish the whole snapshot, and the rest of the volume makes and removes folders constantly, so those apply at most every 30 s (or at once when someone waits for every change with `synchronize`). When applying takes longer than 50 ms the next apply waits up to nine times as long, at most ten seconds, so a burst of churn costs a bounded share of one efficiency core. Lost events or a changed root walk the disk again, at most once every five minutes; in between the snapshot is marked uncertain and surveys don't use it.
+- **Open files:** every 3 s it lists the person's own files open for writing (libproc: `proc_listpids`, `PROC_PIDLISTFDS`, `PROC_PIDFDVNODEPATHINFO`), stats them and rereads the folders of those that grew or shrank. A log an agent is still writing shows up before it is closed, which FSEvents alone would not report.
+- **Persist:** saves the index every ten minutes and when it stops; changes not applied yet stay after the saved event id, so the next start replays them. Compaction, which rewrites every array, runs only when folders came or went or when replaced entries add up.
+- **Warm state:** the process census, the rules' territories and the last coverage report are kept for 75 s, 15 min (two after folders came or went) and 90 s, and refreshed ahead of time only while someone asked in the last hour.
+- **XPC:** a Mach service of the same name answers `status`, `coverage`, `census`, `checkpoint` and `synchronize`. Both sides require the other to be the same app: in release builds its bundle identifier signed by MUTX's team, in debug builds the identifier alone. `mutx --coverage`, `--status` and the app's Coverage view ask it first.
+
+### What's in shared memory
+
+The resident publishes a snapshot in a POSIX shared memory object (`shm_open`, mode 0600, named `/mutx.<uid>.<pid>.<n>`); `disk-index.shared` in the support folder names it. A memory-mapped file would do the same, but macOS writes its dirty pages back to disk within about 15 seconds (measured: a 64 MB sparse mapping was fully allocated on disk after 15 s), which would turn every publish into disk writes.
+
+- **Header:** magic, version, owner uid, writer pid, a heartbeat, writer statistics, the scope's roots, and one word holding the current generation and which of two slots is current.
+- **Two slots**, each a complete snapshot behind a sequence counter that is odd while it is written. The writer fills the slot readers aren't using, then flips the current word; readers check the sequence before and after reading and retry if it moved, so they never block the writer and never see half a snapshot. Every index a reader takes from the mapping is bounds-checked.
+- **Per folder, in struct-of-arrays order and 128-byte aligned:** subtree bytes, files and folders in one 16-byte entry, so a size lookup is one load; parent, subtree size, entries, newest date, flags (unreadable, kept, Git checkout, dataless), inode, and the generation that last changed it.
+- **Names** of folders, and a path hash table (open addressing, 1.5 slots per folder) from the hash of a full path to its record, with case- and normalization-insensitive fallback as on APFS.
+- **A change log** of the last 16,384 total changes by generation, for "what grew since generation G".
+
+A change that only replaced folders' numbers updates just those folders and their ancestors in both slots; folders coming or going republish the whole snapshot.
+
+Readers (`SharedIndex`) answer the size of a folder, its children and what changed since a generation without a system call, in nanoseconds. Rule surveys use the snapshot in place of their index when it covers their roots. A folder holding another root, such as `/private` holding `/private/tmp`, is recorded without it; `--size` adds such roots back and lists them, and walks of such a folder go to the disk. Without a resident, or once it stopped (it marks the snapshot retired), everything falls back to the file as above.
+
+### Privacy
+
+The index, its file and the shared snapshot hold folder paths and names, sizes, counts, dates, inode numbers and flags. Never file names, contents or arguments. The open-file scan keeps only the folder of each file it found. The shared memory object and the file are readable only by their owner, and nothing leaves the Mac.
+
+### Commands
+
+- `mutx --index [--json]`: opens the whole-volume index and reports its size, age and how long loading, replaying and saving took; with a resident running, its statistics instead (generation, applies, publishes, CPU time, resident and peak memory). `--verify` also walks the disk and lists folders whose numbers differ. `--bench` times 10 million random lookups against the running resident's snapshot (mean, p50, p99) and how long a new folder, a closed file and a file still open take to appear.
+- `mutx --size <path> [--since <generation>] [--json]`: a folder's total and largest subfolders; with `--since`, the folders below it whose total changed after that generation and by how much. MCP: `folder_usage`.
 
 ## Permissions
 

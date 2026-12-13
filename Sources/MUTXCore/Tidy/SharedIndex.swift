@@ -137,9 +137,13 @@ package final class SharedIndex: @unchecked Sendable {
             fullDiskAccess: access)
     }
 
-    /// Whether the snapshot covers exactly the roots and access of `scope`, so it can stand in for its index.
-    package func matches(_ scope: DiskIndexScope) -> Bool {
-        roots == scope.roots.map(\.path) && fullDiskAccess == scope.fullDiskAccess
+    /// Whether the snapshot records every root of `scope` with the same access, so it can stand in for its index:
+    /// the resident's whole-volume snapshot answers for the home-only index too. Roots are home, the two temporary
+    /// folders, then the rest, so the ones that open only the person's folders line up.
+    package func covers(_ scope: DiskIndexScope) -> Bool {
+        fullDiskAccess == scope.fullDiskAccess && scope.roots.count <= roots.count
+            && zip(scope.roots.prefix(3), roots).allSatisfy { $0.path == $1 }
+            && Set(scope.roots.map(\.path)).isSubset(of: roots)
     }
 
     /// False once the writer replaced this mapping or stopped cleanly. Then `open` again.
@@ -311,9 +315,10 @@ package final class SharedIndex: @unchecked Sendable {
     /// still the recorded folder and isn't reached through a link.
     func walk(_ url: URL, limit: Int) -> TreeWalk? {
         let path = url.path
-        guard path.hasPrefix("/"), let folder = folder(path), folder.measurable, folder.entries <= limit else {
-            return nil
-        }
+        guard path.hasPrefix("/"), DiskIndexScope.nested(in: path, roots: roots).isEmpty,
+            let folder = folder(path),
+            folder.measurable, folder.entries <= limit
+        else { return nil }
         var info = stat()
         guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
             read({ $0.inodes[Int(folder.index)] }) == info.st_ino, let resolved = realpath(path, nil)
@@ -469,7 +474,8 @@ struct SnapshotLayout {
         case totals, parent, size, changed, newest, flags, entries, inode, nameStart, names, table, log
     }
 
-    var offsets = [Int](repeating: 0, count: Array.allCases.count)
+    /// Inline, so making a layout on every lookup allocates nothing.
+    var offsets = SIMD16<Int>()
     var total = 0
 
     init(count: Int, namesLength: Int, tableCapacity: Int, logCapacity: Int) {
@@ -518,7 +524,6 @@ struct SharedSnapshot {
     let names: UnsafePointer<UInt8>
     let table: UnsafePointer<SharedSlot>
     let log: UnsafePointer<SharedLogEntry>
-    let roots: [Int32]
 
     @inline(__always)
     init?(_ base: UnsafeRawPointer, capacity: Int) {
@@ -562,8 +567,14 @@ struct SharedSnapshot {
         names = at(.names, UInt8.self)
         table = at(.table, SharedSlot.self)
         log = at(.log, SharedLogEntry.self)
-        let rootCount = min(word(SnapshotLayout.rootCount), SnapshotLayout.maxRoots)
-        roots = (0..<max(0, rootCount)).map {
+    }
+
+    /// Each root's record. Read only when asked, so a lookup allocates nothing.
+    var roots: [Int32] {
+        let rootCount = min(
+            Int(truncatingIfNeeded: base.load(fromByteOffset: SnapshotLayout.rootCount, as: UInt64.self)),
+            SnapshotLayout.maxRoots)
+        return (0..<max(0, rootCount)).map {
             base.load(fromByteOffset: SnapshotLayout.roots + 4 * $0, as: Int32.self)
         }.filter { $0 >= 0 && Int($0) < count }
     }
@@ -766,5 +777,7 @@ struct SharedPointer: Codable {
         let encoder = PropertyListEncoder()
         encoder.outputFormat = .binary
         try encoder.encode(self).write(to: file, options: .atomic)
+        // Owner only, like the object it names.
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 }

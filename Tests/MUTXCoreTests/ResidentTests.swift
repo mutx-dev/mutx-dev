@@ -53,7 +53,7 @@ private func same(_ shared: TreeWalk?, _ walked: TreeWalk?) -> Bool {
 }
 
 /// Polls until `condition` holds, for changes that arrive through FSEvents.
-private func eventually(_ seconds: TimeInterval = 20, _ condition: () -> Bool) -> Bool {
+private func eventually(_ seconds: TimeInterval = 60, _ condition: () -> Bool) -> Bool {
     let deadline = Date().addingTimeInterval(seconds)
     while Date() < deadline {
         if condition() { return true }
@@ -85,7 +85,16 @@ struct ResidentTests {
         let writer = SharedIndexWriter(directory: f.support, scope: f.scope)
         try writer.publish(index, touched: nil, cursor: index.cursor, uncertain: false)
         let shared = try #require(SharedIndex.open(in: f.support))
-        #expect(shared.matches(f.scope))
+        #expect(shared.covers(f.scope))
+        // A snapshot of more roots stands in for an index of fewer, never the other way round.
+        let wider = DiskIndexScope(
+            home: f.home, temporary: f.temporary, shared: f.shared, fullDiskAccess: true,
+            system: [f.url("other").path])
+        #expect(!shared.covers(wider))
+        #expect(
+            !shared.covers(
+                DiskIndexScope(
+                    home: f.home, temporary: f.temporary, shared: f.shared, fullDiskAccess: false, system: [])))
         #expect(shared.generation == 1)
         for path in f.paths(index) + [f.url("home/link").path, f.url("home/absent").path] {
             let url = URL(filePath: path)
@@ -215,7 +224,7 @@ struct ResidentTests {
         try handle.seekToEnd()
         try handle.write(contentsOf: Data(repeating: 2, count: 300_000))
         try handle.close()
-        #expect(resident.synchronize() != nil)
+        #expect(resident.synchronize(timeout: 60) != nil)
         let shared = try #require(SharedIndex.open(in: f.support))
         let cold = try f.build()
         #expect(Set(f.paths(cold)) == Set(shared.paths()))
@@ -231,6 +240,34 @@ struct ResidentTests {
         #expect(saved.directories == cold.directories && saved.bytes == cold.bytes)
     }
 
+    @Test func newFoldersWaitForTheStructuralIntervalWhileSizesDoNot() throws {
+        let f = try ResidentFixture()
+        try f.write("home/logs/log", bytes: 1_000)
+        var options = ResidentIndexer.Options()
+        options.latency = 0.1
+        options.structuralInterval = 3_600
+        let resident = ResidentIndexer(scope: f.scope, directory: f.support, options: options)
+        try resident.start()
+        defer { resident.shutdown() }
+        #expect(eventually { SharedIndex.open(in: f.support) != nil })
+        // The first folder applies at once and starts the interval.
+        try FileManager.default.createDirectory(at: f.url("home/first"), withIntermediateDirectories: false)
+        #expect(eventually { SharedIndex.open(in: f.support)?.folder(f.url("home/first").path) != nil })
+        try FileManager.default.createDirectory(at: f.url("home/second"), withIntermediateDirectories: false)
+        let handle = try FileHandle(forWritingTo: f.url("home/logs/log"))
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(repeating: 1, count: 500_000))
+        try handle.close()
+        #expect(
+            eventually {
+                (SharedIndex.open(in: f.support)?.folder(f.url("home/logs").path)?.bytes ?? 0) > 500_000
+            })
+        #expect(SharedIndex.open(in: f.support)?.folder(f.url("home/second").path) == nil)
+        // Waiting for every change applies what was held back.
+        #expect(resident.synchronize(timeout: 60) != nil)
+        #expect(SharedIndex.open(in: f.support)?.folder(f.url("home/second").path) != nil)
+    }
+
     @Test func anOpenWriterGrowsBeforeItCloses() throws {
         let f = try ResidentFixture()
         try f.write("home/agent/session.jsonl", bytes: 0)
@@ -244,7 +281,7 @@ struct ResidentTests {
         #expect(eventually { SharedIndex.open(in: f.support)?.folder(folder) != nil })
         let handle = try FileHandle(forWritingTo: f.url("home/agent/session.jsonl"))
         defer { try? handle.close() }
-        #expect(resident.synchronize() != nil)
+        #expect(resident.synchronize(timeout: 60) != nil)
         try handle.write(contentsOf: Data(repeating: 4, count: 1 << 20))
         try handle.synchronize()
         // FSEvents says nothing until the close; only the open-writer scan can see this.

@@ -58,11 +58,12 @@ private actor StorageWorker {
         StoredStorage.load(from: summaryFile)?.snapshot(locations: locations(options))
     }
 
-    /// The disk index covers the same home and temporary folders Coverage measures, kept beside the history.
+    /// Storage locations are all in home and the temporary folders, so this index leaves out the rest of the volume
+    /// that Coverage measures, and doesn't replay its churn. Surveys use the same one.
     nonisolated var indexScope: DiskIndexScope {
         DiskIndexScope(
             home: home, temporary: temporary, shared: shared,
-            fullDiskAccess: CoverageReport.hasFullDiskAccess(home: home))
+            fullDiskAccess: CoverageReport.hasFullDiskAccess(home: home), system: [])
     }
 
     nonisolated var indexFolder: URL { DiskIndex.directory(default: summaryFile.deletingLastPathComponent()) }
@@ -78,8 +79,6 @@ private actor StorageWorker {
         let detail: @Sendable (InventoryProgress) -> Void = {
             events(.progress(names[$0.root] ?? "Storage", $0))
         }
-        // A resident indexer saves its current index first, so loading it leaves only seconds of history to replay.
-        if ResidentClient.running(in: indexFolder) { _ = await ResidentClient.checkpoint() }
         let index = try? await DiskIndex.open(indexScope, in: indexFolder, rebuild: false)?.0
         try Task.checkCancellation()
         let scan =
@@ -108,8 +107,6 @@ private actor StorageWorker {
 
     /// Walks home and the temporary folders once so later scans can read the index. Low priority: nothing waits.
     func prepareIndex() async {
-        // The resident indexer builds and saves its own.
-        guard !ResidentClient.running(in: indexFolder) else { return }
         _ = try? await DiskIndex.open(indexScope, in: indexFolder, rebuild: true)
     }
 
