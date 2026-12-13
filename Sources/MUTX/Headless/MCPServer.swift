@@ -84,6 +84,17 @@ enum MCPServer {
                 ]),
             ],
             [
+                "name": "folder_usage",
+                "description":
+                    "Size, file and folder counts of an absolute folder path and its largest subfolders, from MUTX's disk index. With since_generation, also the folders below it whose size changed after that generation and by how much. Answers from shared memory when the resident indexer runs; every answer carries the current generation to pass back later.",
+                "annotations": reading,
+                "inputSchema": schema(
+                    [
+                        "path": ["type": "string"],
+                        "since_generation": ["type": "integer", "minimum": 0],
+                    ], required: ["path"]),
+            ],
+            [
                 "name": "disk_coverage",
                 "description":
                     "Measure the whole data volume and account for every byte: what rules explain, known project work, the user's own files (by place and folder type, contents never read), apps and system data, and the largest unexplained folders, then how it adds up to the container's used space macOS reports, with the other volumes, unreadable folders and the remainder named. Reads metadata only; can take minutes when the disk index is cold.",
@@ -225,6 +236,13 @@ enum MCPServer {
             return result(tidier.protect(target))
         case "list_rules":
             return result(tidier.rules())
+        case "folder_usage":
+            guard let target = path("path") else { return text("path must be absolute.", error: true) }
+            let since = arguments["since_generation"]
+            guard since == nil || (since as? NSNumber).map({ $0.int64Value >= 0 }) == true else {
+                return text("since_generation must be a generation number.", error: true)
+            }
+            return result(await tidier.size(target, since: (since as? NSNumber)?.uint64Value))
         case "usage_summary":
             guard let range = (arguments["range"] ?? "7d") as? String, let parsed = TimeRange(name: range)
             else {

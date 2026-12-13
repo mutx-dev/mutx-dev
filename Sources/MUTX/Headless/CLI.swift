@@ -16,7 +16,10 @@ enum HeadlessCommand: Equatable {
     case rules(json: Bool)
     case worktrees(json: Bool)
     case coverage(json: Bool)
-    case index(json: Bool, verify: Bool)
+    case index(json: Bool, verify: Bool, bench: Bool = false)
+    case size(String, since: UInt64?, json: Bool)
+    /// Runs the resident indexer, or with `enable` registers or removes its LaunchAgent.
+    case resident(seconds: Double?, enable: Bool?, json: Bool)
     case usage(json: Bool, range: TimeRange)
     case hookSnippet(HookHarness)
     case mcp
@@ -134,8 +137,13 @@ enum Headless {
             (report, json) = (await tidier.worktrees(), asJSON)
         case .coverage(let asJSON):
             (report, json) = (await tidier.coverage(), asJSON)
-        case .index(let asJSON, let verify):
-            (report, json) = (await tidier.index(verify: verify), asJSON)
+        case .index(let asJSON, let verify, let bench):
+            (report, json) = (await tidier.index(verify: verify, bench: bench), asJSON)
+        case .size(let path, let since, let asJSON):
+            (report, json) = (await tidier.size(path, since: since), asJSON)
+        case .resident(let seconds, let enable, let asJSON):
+            guard let enable else { return await ResidentMode.run(seconds: seconds) }
+            (report, json) = (await ResidentMode.toggle(enable), asJSON)
         case .usage(let asJSON, let range):
             (report, json) = (await tidier.usage(range: range), asJSON)
         }
@@ -158,6 +166,10 @@ enum Headless {
         var fresh = false
         var cached = false
         var verify = false
+        var bench = false
+        var since: UInt64?
+        var seconds: Double?
+        var enable: Bool?
         var rules: [String] = []
         var scope: String?
         var trigger: TidyTrigger?
@@ -209,8 +221,14 @@ enum Headless {
             allowed = ["--json"]
             command = .coverage(json: false)
         case "--index":
-            allowed = ["--json", "--verify"]
+            allowed = ["--json", "--verify", "--bench"]
             command = .index(json: false, verify: false)
+        case "--size":
+            allowed = ["--json", "--since"]
+            command = .size(try subject(), since: nil, json: false)
+        case "--resident":
+            allowed = ["--json", "--seconds", "--enable", "--disable"]
+            command = .resident(seconds: nil, enable: nil, json: false)
         case "--usage":
             allowed = ["--json", "--range"]
             command = .usage(json: false, range: .week)
@@ -232,6 +250,20 @@ enum Headless {
             case "--fresh": fresh = true
             case "--cached": cached = true
             case "--verify": verify = true
+            case "--bench": bench = true
+            case "--since":
+                guard let parsed = UInt64(try value(flag)) else {
+                    throw Failure("--since needs a generation number.")
+                }
+                since = parsed
+            case "--seconds":
+                guard let parsed = Double(try value(flag)), parsed > 0 else {
+                    throw Failure("--seconds needs a positive number.")
+                }
+                seconds = parsed
+            case "--enable", "--disable":
+                guard enable == nil else { throw Failure("Give one of --enable and --disable.") }
+                enable = flag == "--enable"
             case "--rule": rules.append(try value(flag))
             case "--scope":
                 guard scope == nil else { throw Failure("Give one --scope.") }
@@ -265,7 +297,9 @@ enum Headless {
         case .rules: return .rules(json: json)
         case .worktrees: return .worktrees(json: json)
         case .coverage: return .coverage(json: json)
-        case .index: return .index(json: json, verify: verify)
+        case .index: return .index(json: json, verify: verify, bench: bench)
+        case .size(let path, _, _): return .size(path, since: since, json: json)
+        case .resident: return .resident(seconds: seconds, enable: enable, json: json)
         case .usage: return .usage(json: json, range: range ?? .week)
         default: return command
         }
@@ -353,8 +387,16 @@ enum Headless {
           mutx --rules [--json]              every rule with its safety class, mode and idle hours
           mutx --worktrees [--json]          worktree findings
           mutx --coverage [--json]           what rules explain, known project work and what neither covers
-          mutx --index [--verify] [--json]   bring the disk index up to date and show its state and timings;
-                                             --verify also walks the disk and lists folders that differ
+          mutx --index [--verify] [--json]   bring the disk index up to date and show its state and timings,
+                                             or the resident indexer's; --verify also walks the disk and
+                                             lists folders that differ
+          mutx --index --bench [--json]      time lookups in the resident indexer's shared snapshot and how
+                                             long a change takes to show there
+          mutx --size <path> [--since generation] [--json]
+                                             a folder's size and largest subfolders from the disk index;
+                                             --since lists what changed after a resident generation
+          mutx --resident [--seconds n]      run the resident indexer in the foreground
+          mutx --resident --enable|--disable keep it running in the background as a LaunchAgent, or stop
           mutx --usage [--range 24h|7d|30d|90d] [--json]
                                              local token counts, an API price estimate and limits, if
                                              usage reading is on; 7d by default

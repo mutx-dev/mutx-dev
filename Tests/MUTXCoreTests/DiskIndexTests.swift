@@ -66,6 +66,11 @@ private func same(_ indexed: TreeWalk?, _ walked: TreeWalk) -> Bool {
         && indexed.dataless == walked.dataless
 }
 
+/// A busy Mac makes FSEvents lose history, or drop events across what a small fixture holds; either rebuilds.
+private func lostEvents(_ status: DiskIndexStatus) -> Bool {
+    ["FSEvents lost events", "FSEvents dropped events across most of the disk"].contains(status.rebuilt)
+}
+
 /// FSEvents history is shared by the whole Mac, so these run one at a time to keep replays short.
 @Suite(.serialized)
 struct DiskIndexTests {
@@ -119,16 +124,47 @@ struct DiskIndexTests {
         #expect(cold.root(of: record) == 0)
         #expect(cold.locate(f.base.appending(path: "volume/inner/deep").path) != .outside)
         #expect(same(cold.walk(f.home, limit: .max), TreeWalk.walk(f.home, limit: .max, deadline: nil)))
+        // Its records leave out the roots inside it, so a walk of a folder holding one is the disk's to answer.
+        #expect(cold.walk(f.base.appending(path: "volume"), limit: .max) == nil)
+        #expect(cold.walk(f.base.appending(path: "volume/apps"), limit: .max) != nil)
 
         f.settle()
         try f.write("volume/apps/new/y", bytes: 40_000)
         try f.write("volume/inner/deep/z", bytes: 9_000)
         try f.write("home/a/more", bytes: 11_000)
         let (warm, status) = try #require(try DiskIndex.openBlocking(f.scope, in: support, rebuild: true))
-        #expect(status.rebuilt == nil || status.rebuilt == "FSEvents lost events", "\(status.rebuilt ?? "")")
+        #expect(status.rebuilt == nil || lostEvents(status), "\(status.rebuilt ?? "")")
         let (fresh, _) = try #require(try DiskIndex.openBlocking(f.scope, in: nil, rebuild: true))
         #expect(warm.differences(from: fresh).isEmpty)
         #expect(warm.bytes == TreeWalk.walk(f.base, limit: .max, deadline: nil).bytes)
+    }
+
+    @Test func indexesOfDifferentScopesKeepFilesOfTheirOwn() throws {
+        let f = try IndexFixture()
+        try f.write("home/a/file", bytes: 1_000)
+        let other = DiskIndexScope(
+            home: f.home, temporary: f.temporary, shared: f.shared, fullDiskAccess: false, system: [])
+        #expect(DiskIndex.fileName(for: f.scope) != DiskIndex.fileName(for: other))
+        #expect(DiskIndex.fileName(for: f.scope) == DiskIndex.fileName(for: f.scope))
+        let (_, first) = try #require(try DiskIndex.openBlocking(f.scope, in: f.support, rebuild: true))
+        let (_, second) = try #require(try DiskIndex.openBlocking(other, in: f.support, rebuild: true))
+        #expect(first.rebuilt == "there was none" && second.rebuilt == "there was none")
+        // Two builds taking turns, one with Full Disk Access and one without, each find their own file.
+        for _ in 0..<2 {
+            #expect(try DiskIndex.openBlocking(f.scope, in: f.support, rebuild: false)?.1.rebuilt == nil)
+            #expect(try DiskIndex.openBlocking(other, in: f.support, rebuild: false)?.1.rebuilt == nil)
+        }
+        // A file nothing opened for a week, such as one an older build left, goes when another is built.
+        let stale = f.support.appending(path: "disk-index.bin")
+        try Data([1]).write(to: stale)
+        // Read and written eight days ago.
+        var times = [timespec](repeating: timespec(tv_sec: time(nil) - 8 * 86_400, tv_nsec: 0), count: 2)
+        utimensat(AT_FDCWD, stale.path, &times, 0)
+        DiskIndex.sweep(keeping: f.support.appending(path: DiskIndex.fileName(for: f.scope)), now: Date())
+        #expect(!FileManager.default.fileExists(atPath: stale.path))
+        #expect(
+            FileManager.default.fileExists(
+                atPath: f.support.appending(path: DiskIndex.fileName(for: other)).path))
     }
 
     /// System roots belong to root. They're only measured, so the index opens them though the person doesn't own them.
@@ -184,10 +220,11 @@ struct DiskIndexTests {
         try handle.close()
         try f.write("T/new/deeper/file", bytes: 20_000)
         let (index, status) = try f.open()
-        // FSEvents drops events when the volume is busier than it can record; then the index must start over.
+        // FSEvents drops events when the volume is busier than it can record; then it names subtrees to rescan, or
+        // the index starts over when history itself was lost.
         let replayed = status.rebuilt == nil
-        #expect(replayed || status.rebuilt == "FSEvents lost events", "\(status.rebuilt ?? "")")
-        #expect(!replayed || status.applied.reread >= 1)
+        #expect(replayed || lostEvents(status), "\(status.rebuilt ?? "")")
+        #expect(!replayed || status.applied.reread + status.applied.rescanned >= 1)
         #expect(f.indexed(index) == f.bruteForce())
         #expect(
             same(
@@ -209,7 +246,7 @@ struct DiskIndexTests {
         try FileManager.default.removeItem(at: f.url("home/gone"))
         try FileManager.default.moveItem(at: f.url("home/from/moved"), to: f.url("home/to/moved"))
         let (index, status) = try f.open()
-        #expect(status.rebuilt == nil || status.rebuilt == "FSEvents lost events", "\(status.rebuilt ?? "")")
+        #expect(status.rebuilt == nil || lostEvents(status), "\(status.rebuilt ?? "")")
         #expect(index.walk(f.url("home/gone"), limit: .max) == nil)
         #expect(index.walk(f.url("home/from/moved"), limit: .max) == nil)
         #expect(
@@ -227,7 +264,7 @@ struct DiskIndexTests {
         let f = try IndexFixture()
         try f.write("home/file", bytes: 10)
         let (first, _) = try f.open()
-        let file = f.support.appending(path: DiskIndex.fileName)
+        let file = f.support.appending(path: DiskIndex.fileName(for: f.scope))
 
         first.volume = "00000000-0000-0000-0000-000000000000"
         try first.save(to: file)
@@ -248,17 +285,31 @@ struct DiskIndexTests {
         var lost = DiskChanges.Found()
         lost.everything = true
         #expect(try fourth.apply(lost).rebuild != nil)
-        // A rescan of a folder above a root.
+        // Dropped events alone name what to scan again.
+        var dropped = DiskChanges.Found()
+        dropped.everything = true
+        dropped.droppedOnly = true
+        dropped.reportedScans = [f.home.appending(path: "a").path]
+        #expect(try fourth.apply(dropped).rebuild == nil)
+        // A rescan of a folder above the roots would walk every root again, which a fresh build does for less.
         var above = DiskChanges.Found()
         above.reportedScans = [f.base.path]
-        #expect(try fourth.apply(above).rebuild != nil)
+        #expect(try fourth.apply(above).rebuild == "FSEvents dropped events across most of the disk")
+        // One root is walked again and the rest kept.
+        try f.write("T/more", bytes: 5_000)
+        var root = DiskChanges.Found()
+        root.reportedScans = [f.temporary.path]
+        #expect(try fourth.apply(root).rescanned == 1)
+        #expect(f.indexed(fourth) == f.bruteForce())
+        let (fresh, _) = try #require(try DiskIndex.openBlocking(f.scope, in: nil, rebuild: true))
+        #expect(fourth.differences(from: fresh).isEmpty)
     }
 
     @Test func aDamagedFileRebuilds() throws {
         let f = try IndexFixture()
         try f.write("home/a/file", bytes: 10_000)
         _ = try f.open()
-        let file = f.support.appending(path: DiskIndex.fileName)
+        let file = f.support.appending(path: DiskIndex.fileName(for: f.scope))
         var data = try Data(contentsOf: file)
         data[data.count - 3] ^= 0xff
         try data.write(to: file)
@@ -277,8 +328,10 @@ struct DiskIndexTests {
         let f = try IndexFixture()
         for folder in 0..<30 { try f.write("home/f\(folder)/g/h", bytes: folder * 1_000) }
         let (built, _) = try f.open()
-        let loaded = try DiskIndex.load(from: f.support.appending(path: DiskIndex.fileName), scope: f.scope)
-            .get()
+        let loaded = try DiskIndex.load(
+            from: f.support.appending(path: DiskIndex.fileName(for: f.scope)), scope: f.scope
+        )
+        .get()
         #expect(loaded.directories == built.directories)
         #expect(loaded.bytes == built.bytes)
         #expect(loaded.path(Int32(loaded.directories - 1)) == built.path(Int32(built.directories - 1)))

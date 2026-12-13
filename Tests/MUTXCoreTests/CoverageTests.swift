@@ -396,7 +396,8 @@ struct CoverageTests {
         try f.file("T/pytest-of-me/t", size: 2_000)
         let rules = [TerritoryRule(id: "caches", paths: [f.home.appending(path: "Library/Caches/Foo")])]
         _ = try await CoverageReport.measure(context, rules: rules, shared: f.shared, fullDiskAccess: true)
-        #expect(FileManager.default.fileExists(atPath: support.appending(path: DiskIndex.fileName).path))
+        let saved = try FileManager.default.contentsOfDirectory(atPath: support.path)
+        #expect(saved.contains { $0.hasPrefix("disk-index-") && $0.hasSuffix(".bin") })
 
         try f.file("home/Library/Caches/Foo/new/c", size: 40_000)
         try f.file("home/Developer/Code/Repos/Y/src/deep/x", size: 60_000)

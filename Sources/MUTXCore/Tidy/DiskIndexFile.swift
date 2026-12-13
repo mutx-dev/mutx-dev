@@ -37,6 +37,8 @@ extension DiskIndex {
     // MARK: Saving
 
     package func save(to file: URL) throws {
+        // Loading checks that link and hour ranges follow record order.
+        compactIfNeeded()
         try FileManager.default.createDirectory(
             at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
@@ -73,7 +75,7 @@ extension DiskIndex {
         header.bytes += [UInt8](repeating: 0, count: (8 - header.bytes.count % 8) % 8)
 
         let temporary = file.deletingLastPathComponent().appending(
-            path: ".\(Self.fileName).\(UUID().uuidString)")
+            path: ".\(file.lastPathComponent).\(UUID().uuidString)")
         let fd = Darwin.open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         var written = true
@@ -276,13 +278,15 @@ extension DiskIndex {
         timeout: TimeInterval = 20,
         stopped: @escaping @Sendable () -> Bool = { false }
     ) throws -> (DiskIndex, DiskIndexStatus)? {
+        let directory = directory.map { Self.directory(default: $0) }
         var status = DiskIndexStatus()
         var lock: Int32 = -1
         if let directory {
             try? FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             lock = Darwin.open(
-                directory.appending(path: "disk-index.lock").path, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+                directory.appending(path: "disk-index-\(scope.key).lock").path, O_RDWR | O_CREAT | O_CLOEXEC,
+                0o600)
             if lock >= 0 { flock(lock, LOCK_EX) }
         }
         defer {
@@ -296,7 +300,7 @@ extension DiskIndex {
             lstat($0.path, &info) == 0 ? DiskChanges.volume(info.st_dev) : nil
         }
         let start = FSEventsGetCurrentEventId()
-        let file = directory?.appending(path: fileName)
+        let file = directory?.appending(path: fileName(for: scope))
         var index: DiskIndex?
         var reason = directory == nil ? "it isn't kept" : nil
         if let file {
@@ -332,7 +336,18 @@ extension DiskIndex {
                             saved.cursor = start
                             index = saved
                             let saving = Date()
-                            if applied.changed || !advance(file, to: start) { try? saved.save(to: file) }
+                            if applied.changed {
+                                // Rewriting tens of megabytes after every replay costs more than replaying the same
+                                // few folders again, so a small replay saves only once the file is minutes old.
+                                let work = applied.reread + applied.rescanned + applied.walked
+                                if work >= Self.saveAfterFolders
+                                    || Self.age(of: file, now: now) >= Self.saveAfterSeconds
+                                {
+                                    try? saved.save(to: file)
+                                }
+                            } else if !advance(file, to: start) {
+                                try? saved.save(to: file)
+                            }
                             status.saveSeconds = Date().timeIntervalSince(saving)
                         }
                     } else {
@@ -350,6 +365,7 @@ extension DiskIndex {
                 let saving = Date()
                 try? built.save(to: file)
                 status.saveSeconds = Date().timeIntervalSince(saving)
+                sweep(keeping: file, now: now)
             }
             status.rebuilt = reason
             index = built
@@ -365,10 +381,39 @@ extension DiskIndex {
         return (index, status)
     }
 
+    static let saveAfterFolders = 2_000
+    static let saveAfterSeconds: TimeInterval = 300
+
+    /// Seconds since `file` was last written, infinite when it can't be read.
+    static func age(of file: URL, now: Date) -> TimeInterval {
+        var info = stat()
+        guard lstat(file.path, &info) == 0 else { return .infinity }
+        return now.timeIntervalSince1970 - Double(info.st_mtimespec.tv_sec)
+    }
+
+    /// Removes saved indexes of other scopes that nothing read or wrote for a week: what an older build or a scope
+    /// that no longer applies left behind. The file without a key is what builds before keyed files wrote. Locks
+    /// stay: one may be held, and they are empty.
+    static func sweep(keeping file: URL, now: Date) {
+        let directory = file.deletingLastPathComponent()
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: directory.path) else { return }
+        for name in names
+        where name.hasPrefix("disk-index") && name.hasSuffix(".bin") && name != file.lastPathComponent {
+            var info = stat()
+            let path = directory.appending(path: name).path
+            guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                now.timeIntervalSince1970 - Double(max(info.st_atimespec.tv_sec, info.st_mtimespec.tv_sec))
+                    > 7 * 86_400
+            else { continue }
+            unlink(path)
+        }
+    }
+
     /// `openBlocking` on a utility-priority thread of its own, cancelled with the calling task.
     package static func open(_ scope: DiskIndexScope, in directory: URL?, rebuild: Bool = true) async throws
         -> (DiskIndex, DiskIndexStatus)?
     {
+        if let resident, resident.scope == scope { return (resident, resident.status) }
         let stop = StopFlag()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -384,6 +429,27 @@ extension DiskIndex {
         } onCancel: {
             stop.set()
         }
+    }
+}
+
+extension DiskIndex {
+    /// Where the saved index and the resident indexer's shared map live: the support folder, or
+    /// `MUTX_INDEX_DIRECTORY` when set, so a measurement can run against its own copy.
+    package static func directory(default fallback: URL) -> URL {
+        if let path = ProcessInfo.processInfo.environment["MUTX_INDEX_DIRECTORY"], path.hasPrefix("/") {
+            return URL(filePath: path, directoryHint: .isDirectory)
+        }
+        return fallback
+    }
+
+    /// The numbers `open` reports for an index already in memory.
+    var status: DiskIndexStatus {
+        var status = DiskIndexStatus()
+        status.directories = records.count
+        status.links = links.count
+        status.created = created
+        status.cursor = cursor
+        return status
     }
 }
 

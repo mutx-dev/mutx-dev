@@ -62,8 +62,20 @@ package struct Liveness: Sendable {
             processes: Set(holders.map(\.pid)).count, paths: holders.count, complete: complete,
             bollard: bollard,
             bollardProblem: bollardProblem, hidden: hidden)
+        // memcmp rather than lexicographicallyPrecedes: a busy Mac has tens of thousands of holders, and the generic
+        // comparison made this sort take seconds in debug builds.
         index = holders.indices.map { (Self.key(holders[$0].path), $0) }
-            .sorted { $0.key.lexicographicallyPrecedes($1.key) }
+            .sorted { Self.precedes($0.key, $1.key) }
+    }
+
+    /// Bytewise order, a prefix before what extends it.
+    private static func precedes(_ left: [UInt8], _ right: [UInt8]) -> Bool {
+        left.withUnsafeBufferPointer { left in
+            right.withUnsafeBufferPointer { right in
+                let order = memcmp(left.baseAddress, right.baseAddress, min(left.count, right.count))
+                return order != 0 ? order < 0 : left.count < right.count
+            }
+        }
     }
 
     /// Capture every working directory and open file of the user's processes, plus Bollard workloads if enabled.
@@ -125,7 +137,7 @@ package struct Liveness: Sendable {
         var high = index.count
         while low < high {
             let middle = (low + high) / 2
-            if index[middle].key.lexicographicallyPrecedes(key) { low = middle + 1 } else { high = middle }
+            if Self.precedes(index[middle].key, key) { low = middle + 1 } else { high = middle }
         }
         return low
     }

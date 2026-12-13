@@ -406,7 +406,20 @@ extension DiskIndex {
             if ref.index == 0, let base = owner.base { return base }
             return offsets[Int(ref.part)] + ref.index
         }
+        // Exact capacities, and each part's arrays freed once merged: growing by doubling while every part is still
+        // held is what made a cold build peak at several times the index's size.
+        records.reserveCapacity(records.count + parts.reduce(0) { $0 + $1.records.count })
+        names.reserveCapacity(names.count + parts.reduce(0) { $0 + $1.names.count })
+        links.reserveCapacity(links.count + parts.reduce(0) { $0 + $1.links.count })
+        hours.reserveCapacity(hours.count + parts.reduce(0) { $0 + $1.hours.count })
         for (position, part) in parts.enumerated() {
+            defer {
+                part.records = []
+                part.parents = []
+                part.names = []
+                part.links = []
+                part.hours = []
+            }
             let nameOffset = UInt32(names.count)
             let linkOffset = UInt32(links.count)
             let hourOffset = UInt32(hours.count)
@@ -423,6 +436,8 @@ extension DiskIndex {
                     record.parent = kept.parent
                     record.nameStart = kept.nameStart
                     record.nameLength = kept.nameLength
+                    // Its subtree is unchanged until compaction, which an apply without new or removed folders skips.
+                    record.size = kept.size
                     records[Int(base)] = record
                 } else {
                     record.parent = global(part.parents[local], in: position)

@@ -31,6 +31,9 @@ agent="$contents/Library/LaunchAgents/dev.mutx.desktop.tidy.plist"
 cp Resources/LaunchAgents/dev.mutx.desktop.tidy.plist "$agent"
 daemon="$contents/Library/LaunchDaemons/dev.mutx.desktop.helper.plist"
 cp Resources/LaunchDaemons/dev.mutx.desktop.helper.plist "$daemon"
+# The resident indexer's LaunchAgent (MUTX --resident) and its Mach service.
+resident="$contents/Library/LaunchAgents/dev.mutx.desktop.resident.plist"
+cp Resources/LaunchAgents/dev.mutx.desktop.resident.plist "$resident"
 xcrun actool "$PWD/Resources/MUTX.icon" --compile "$contents/Resources" \
   --output-format human-readable-text --notices --warnings --platform macosx \
   --minimum-deployment-target 14.0 --target-device mac --app-icon MUTX \
@@ -43,6 +46,8 @@ if [[ $mode == debug ]]; then
   plutil -replace Label -string dev.mutx.desktop.debug.helper "$daemon"
   plutil -replace MachServices -json '{"dev.mutx.desktop.debug.helper":true}' "$daemon"
   plutil -replace AssociatedBundleIdentifiers -json '["dev.mutx.desktop.debug"]' "$daemon"
+  plutil -replace Label -string dev.mutx.desktop.debug.resident "$resident"
+  plutil -replace MachServices -json '{"dev.mutx.desktop.debug.resident":true}' "$resident"
 else
   for binary in "$contents/MacOS/MUTX" "$contents/MacOS/MUTXHelper"; do
     strip -S -x "$binary"
@@ -71,7 +76,7 @@ if [[ -n ${ES_PROFILE:-} ]]; then
   cp "$ES_APP_PROFILE" "$contents/embedded.provisionprofile"
   plutil -lint "$extension/Contents/Info.plist"
 fi
-plutil -lint "$contents/Info.plist" "$agent" "$daemon"
+plutil -lint "$contents/Info.plist" "$agent" "$resident" "$daemon"
 identity=-
 if [[ -n ${ES_PROFILE:-} ]]; then identity=$SIGNING_IDENTITY; fi
 Tools/sign.sh "$app" "$identity"

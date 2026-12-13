@@ -230,6 +230,9 @@ package enum DiskChanges {
         package var scans = Set<String>()
         /// History was lost; nothing can be trusted.
         package var everything = false
+        /// Only because FSEvents dropped events, which it pairs with a rescan of the folders concerned, so the disk
+        /// index can rescan those instead of walking everything.
+        package var droppedOnly = false
         /// `folders` and `scans` as FSEvents reported them, unfolded, for walking the index's names.
         package var reportedFolders = Set<String>()
         package var reportedScans = Set<String>()
@@ -302,10 +305,17 @@ package enum DiskChanges {
             if flags & FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone) != 0 {
                 replayed = true
             } else {
-                let lost =
-                    kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
-                    | kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagRootChanged
-                if flags & FSEventStreamEventFlags(lost) != 0 { found.everything = true }
+                let dropped = kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
+                let lost = kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagRootChanged
+                if flags & FSEventStreamEventFlags(lost) != 0 {
+                    found.everything = true
+                    found.droppedOnly = false
+                } else if flags & FSEventStreamEventFlags(dropped) != 0 {
+                    found.droppedOnly = !found.everything || found.droppedOnly
+                    found.everything = true
+                    found.scans.insert(SurveyCache.fold(path))
+                    found.reportedScans.insert(path)
+                }
                 // A volume mounted or unmounted on a folder changes what is under it.
                 let whole =
                     kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagMount

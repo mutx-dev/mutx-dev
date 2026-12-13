@@ -30,6 +30,7 @@ package enum TidyEngine {
     static func survey(_ context: TidyContext, rules: [any TidyRule], seconds: Double) async -> TidySurvey {
         var cache: SurveyCache?
         var index: DiskIndex?
+        var shared: SharedIndex?
         if let folder = context.caches {
             // Reading the FSEvents history blocks, so it stays off the cooperative pool.
             cache = await withCheckedContinuation { continuation in
@@ -37,15 +38,28 @@ package enum TidyEngine {
                     continuation.resume(returning: SurveyCache.begin(in: folder, home: context.home))
                 }
             }
-            // Only an index that is already there: a cold walk of home would cost more than it saves one survey.
-            index = try? await DiskIndex.open(
-                DiskIndexScope(
-                    home: context.home, temporary: context.temporary, shared: URL(filePath: "/private/tmp"),
-                    fullDiskAccess: CoverageReport.hasFullDiskAccess(home: context.home)),
-                in: folder, rebuild: false)?.0
+            // Rules look only in home and the temporary folders, so the survey's index leaves out the rest of the
+            // volume and replays none of its churn: system folders change all the time.
+            let scope = DiskIndexScope(
+                home: context.home, temporary: context.temporary, shared: URL(filePath: "/private/tmp"),
+                fullDiskAccess: CoverageReport.hasFullDiskAccess(home: context.home), system: [])
+            // A resident indexer's snapshot is already current, so nothing is loaded or replayed. It isn't used
+            // while it is uncertain, after FSEvents lost events and before the resident walked the disk again.
+            if let found = SharedIndex.open(in: DiskIndex.directory(default: folder)), found.covers(scope),
+                !found.stats.uncertain
+            {
+                shared = found
+            } else {
+                // Only an index that is already there: a cold walk of home would cost more than it saves one survey.
+                index = try? await DiskIndex.open(scope, in: folder, rebuild: false)?.0
+            }
         }
         let result = await SurveyCache.$current.withValue(cache) {
-            await DiskIndex.$current.withValue(index) { await search(context, rules: rules, seconds: seconds) }
+            await SharedIndex.$current.withValue(shared) {
+                await DiskIndex.$current.withValue(index) {
+                    await search(context, rules: rules, seconds: seconds)
+                }
+            }
         }
         cache?.end()
         // The snapshot the app and `--plan --cached` show first: only a survey of every rule that's on.

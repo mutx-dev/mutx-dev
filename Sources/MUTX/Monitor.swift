@@ -58,14 +58,15 @@ private actor StorageWorker {
         StoredStorage.load(from: summaryFile)?.snapshot(locations: locations(options))
     }
 
-    /// The disk index covers the same home and temporary folders Coverage measures, kept beside the history.
+    /// Storage locations are all in home and the temporary folders, so this index leaves out the rest of the volume
+    /// that Coverage measures, and doesn't replay its churn. Surveys use the same one.
     nonisolated var indexScope: DiskIndexScope {
         DiskIndexScope(
             home: home, temporary: temporary, shared: shared,
-            fullDiskAccess: CoverageReport.hasFullDiskAccess(home: home))
+            fullDiskAccess: CoverageReport.hasFullDiskAccess(home: home), system: [])
     }
 
-    nonisolated var indexFolder: URL { summaryFile.deletingLastPathComponent() }
+    nonisolated var indexFolder: URL { DiskIndex.directory(default: summaryFile.deletingLastPathComponent()) }
 
     /// Sizes come from the disk index when one is kept, brought up to date in about a second. Without one, every
     /// location is scanned, streaming rows as they finish, and `indexed` is false so the caller can build the index

@@ -187,6 +187,20 @@ struct HeadlessTests {
         #expect(try Headless.parse(["--coverage", "--json"]) == .coverage(json: true))
         #expect(try Headless.parse(["--index"]) == .index(json: false, verify: false))
         #expect(try Headless.parse(["--index", "--verify", "--json"]) == .index(json: true, verify: true))
+        #expect(try Headless.parse(["--index", "--bench"]) == .index(json: false, verify: false, bench: true))
+        #expect(try Headless.parse(["--size", "/p"]) == .size("/p", since: nil, json: false))
+        #expect(
+            try Headless.parse(["--size", "/p", "--since", "7", "--json"]) == .size("/p", since: 7, json: true))
+        #expect(try Headless.parse(["--resident"]) == .resident(seconds: nil, enable: nil, json: false))
+        #expect(
+            try Headless.parse(["--resident", "--seconds", "30"])
+                == .resident(seconds: 30, enable: nil, json: false))
+        #expect(
+            try Headless.parse(["--resident", "--enable"]) == .resident(seconds: nil, enable: true, json: false)
+        )
+        #expect(
+            try Headless.parse(["--resident", "--disable", "--json"])
+                == .resident(seconds: nil, enable: false, json: true))
         #expect(try Headless.parse(["--purge-page-cache"]) == .purgePageCache)
         #expect(try Headless.parse(["--forget-corrections"]) == .forgetCorrections(nil, json: false))
         #expect(try Headless.parse(["--forget-corrections", "--json"]) == .forgetCorrections(nil, json: true))
@@ -200,10 +214,47 @@ struct HeadlessTests {
             ["--rules", "extra"], ["--coverage", "--rule", "x"], ["--index", "--fresh"],
             ["--hook-snippet", "cursor"],
             ["open", "--status"], ["--plan", "--rule"], ["--forget-corrections", "a", "b"],
+            ["--size"], ["--size", "/p", "--since", "x"], ["--resident", "--enable", "--disable"],
+            ["--resident", "--seconds", "0"], ["--status", "--bench"],
             ["--purge-page-cache", "--json"],
         ] {
             #expect(throws: (any Error).self, "\(invalid)") { try Headless.parse(invalid) }
         }
+    }
+
+    @Test func folderSizesComeFromTheResidentSnapshot() async throws {
+        let fixture = try Fixture()
+        let project = fixture.scratch.appending(path: "project")
+        try Data(repeating: 1, count: 40_000).write(to: project.appending(path: ".build/object"))
+        let scope = DiskIndexScope(
+            home: fixture.root, temporary: fixture.root.appending(path: "T"),
+            shared: fixture.root.appending(path: "shared"), fullDiskAccess: true, system: [])
+        let index = try DiskIndex.build(scope, volume: "", cursor: 0, created: Date())
+        let folder = fixture.support.appending(path: "index")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let writer = SharedIndexWriter(directory: folder, scope: scope)
+        defer { writer.retire() }
+        _ = try writer.publish(index, touched: nil, cursor: 0, uncertain: false)
+        var environment = fixture.environment
+        environment.sharedIndex = { SharedIndex.open(in: folder) }
+        let tidier = Tidier(environment: environment)
+
+        let report = try object(await tidier.size(project.path, since: 0))
+        #expect(report["bytes"] as? Int64 == index.subtree(project.path)?.bytes)
+        #expect(report["generation"] as? Int == 1)
+        #expect(
+            (report["children"] as? [[String: Any]])?.compactMap { $0["path"] as? String } == [
+                project.appending(path: ".build").path
+            ])
+        #expect((report["changes"] as? [[String: Any]])?.isEmpty == false)
+        #expect(
+            await tidier.size(fixture.root.appending(path: "absent").path, since: nil).code
+                == HeadlessReport.nothing)
+
+        // Without a resident there are no generations to compare.
+        environment.sharedIndex = { nil }
+        #expect(
+            await Tidier(environment: environment).size(project.path, since: 3).code == HeadlessReport.error)
     }
 
     @Test func coverageReportsRulesAndProjectWorkApart() async throws {
@@ -580,8 +631,11 @@ struct HeadlessTests {
         #expect(
             Set(status.keys) == [
                 "free", "reclaimedToday", "automatic", "schedule", "lastRun", "pending", "demotedScopes",
+                "indexer",
             ])
         #expect(status["demotedScopes"] as? Int == 0)
+        // No resident indexer in the fixture.
+        #expect(status["indexer"] is NSNull)
         let pending = try #require(status["pending"] as? [String: Any])
         #expect(pending["automatic"] as? Int == 4096 + 8192)
         #expect(pending["review"] as? Int == 1 << 20)
@@ -727,7 +781,7 @@ struct HeadlessTests {
         #expect(
             Set(tools.compactMap { $0["name"] as? String }) == [
                 "tidy_status", "tidy_plan", "tidy_apply", "explain_path", "protect_path", "list_rules",
-                "worktrees", "usage_summary", "disk_coverage",
+                "worktrees", "usage_summary", "folder_usage", "disk_coverage",
             ])
         for tool in tools {
             #expect((tool["inputSchema"] as? [String: Any])?["additionalProperties"] as? Bool == false)
@@ -787,6 +841,20 @@ struct HeadlessTests {
         #expect(shipped == rendered)
         #expect(rendered["KeepAlive"] == nil)
         #expect(rendered["ProgramArguments"] as? [String] == ["MUTX", "--tidy", "--trigger", "scheduled"])
+    }
+
+    @Test func residentAgentMatchesTheRenderedPlist() throws {
+        let resource = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appending(path: "Resources/LaunchAgents/\(ResidentAgent.plistName)")
+        let shipped = try #require(
+            PropertyListSerialization.propertyList(from: Data(contentsOf: resource), format: nil)
+                as? NSDictionary)
+        let rendered = try #require(
+            PropertyListSerialization.propertyList(from: ResidentAgent.render(), format: nil) as? NSDictionary)
+        #expect(shipped == rendered)
+        #expect(rendered["ProgramArguments"] as? [String] == ["MUTX", "--resident"])
+        // The XPC client connects to the service named after the bundle, so the plist has to name the same one.
+        #expect((rendered["MachServices"] as? [String: Bool])?.keys.first == "dev.mutx.desktop.resident")
     }
 
     @Test func hookSnippetsDetachAndQuoteTheExecutable() throws {
