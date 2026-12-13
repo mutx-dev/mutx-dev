@@ -80,11 +80,17 @@ final class Permissions {
             if enabled {
                 if service.status != .enabled && service.status != .requiresApproval { try service.register() }
                 if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-            } else if service.status != .notRegistered {
+            } else if service.status.registered {
                 try await service.unregister()
             }
         } catch {
             problem = "\(name): \(error.localizedDescription)"
         }
     }
+}
+
+extension SMAppService.Status {
+    /// macOS reports `.notFound`, not `.notRegistered`, for a bundled service that was never registered, so
+    /// neither means the build lacks it: `register()` is what finds out, and its error is what to show.
+    var registered: Bool { self == .enabled || self == .requiresApproval }
 }

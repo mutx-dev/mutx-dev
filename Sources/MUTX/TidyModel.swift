@@ -570,6 +570,8 @@ final class TidyModel {
         let context = await actions.context(bollard(), projectFolders())
         let run = await actions.apply(TidyPlan(findings: findings, created: context.now), context)
         applying = false
+        forget(run)
+        await reloadJournal()
         registerUndo(run.entries)
         if report { await show(run) }
         if run.entries.isEmpty, let skip = run.skipped.first {
@@ -577,6 +579,20 @@ final class TidyModel {
         }
         refresh()
         return run
+    }
+
+    /// Drops what `run` moved from the survey on screen, so the totals change now rather than after the next check.
+    private func forget(_ run: TidyRun) {
+        let gone = Set(run.entries.map(\.original))
+        guard let current = survey, !gone.isEmpty else { return }
+        survey = TidySurvey(
+            date: current.date,
+            outcomes: current.outcomes.map { outcome in
+                .init(
+                    rule: outcome.rule,
+                    findings: outcome.findings.filter { $0.path.map(gone.contains) != true },
+                    problem: outcome.problem, seconds: outcome.seconds)
+            }, liveness: current.liveness)
     }
 
     /// "Tidy now": apply every automatic finding from the latest survey.

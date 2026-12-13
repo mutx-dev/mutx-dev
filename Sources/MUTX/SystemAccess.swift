@@ -62,7 +62,7 @@ final class SystemAccess {
             if enabled {
                 if service.status != .enabled && service.status != .requiresApproval { try service.register() }
                 if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
-            } else if service.status != .notRegistered {
+            } else if service.status.registered {
                 // Held items whose grace ran out go now; the rest wait in the holding folder until it's back on.
                 let grace = TidyPolicy.load().graceHours
                 _ = await TidyJournal.shared.purge(graceHours: grace, now: Date(), heldOnly: true)
@@ -187,7 +187,6 @@ struct SystemAccessRows: View {
     {
         switch status {
         case .requiresApproval: .action("Approve in Login Items")
-        case .notFound: .unavailable("Not in this build")
         default: .toggle(Binding(get: { status == .enabled }, set: { on in Task { await set(on) } }))
         }
     }

@@ -26,22 +26,28 @@ struct LivenessTests {
         #expect(!census.summary.bollard && census.summary.bollardProblem == nil)
         #expect(census.holder(of: busy)?.name == "sleep")
         #expect(census.running(["sleep"]))
-        #expect(census.holder(of: open)?.pid == getpid())
-        #expect(census.holder(of: open.deletingLastPathComponent())?.pid == getpid())
+        // Other processes may hold the same paths (Spotlight opens new files, `swift test` runs a second process
+        // that maps the same bundle), so this process need not be the first holder, only one of them.
+        func held(_ url: URL) throws -> Bool {
+            let real = try #require(realpath(url.path, nil))
+            defer { free(real) }
+            let path = String(cString: real)
+            return census.holder(of: url) != nil
+                && census.holders.contains {
+                    $0.pid == getpid() && ($0.path == path || $0.path.hasPrefix(path + "/"))
+                }
+        }
+        #expect(try held(open))
+        #expect(try held(open.deletingLastPathComponent()))
         #expect(census.holder(of: quiet) == nil)
         let directory = try #require(realpath(FileManager.default.currentDirectoryPath, nil))
         defer { free(directory) }
         #expect(census.holders.contains { $0.pid == getpid() && $0.path == String(cString: directory) })
-        // The running executable and the test bundle mapped into this process count too. `swift test` runs a
-        // second process that maps the same bundle, so this process need not be the first holder.
+        // The running executable and the test bundle mapped into this process count too.
         let loaded = [Bundle.main.executablePath] + Bundle.allBundles.map(\.executablePath)
         for path in loaded.compactMap({ $0 }).filter({ !$0.hasPrefix("/System/") && !$0.hasPrefix("/usr/lib/") }
         ) {
-            let real = try #require(realpath(path, nil))
-            defer { free(real) }
-            let mapped = String(cString: real)
-            #expect(census.holder(of: URL(filePath: mapped)) != nil, "\(path)")
-            #expect(census.holders.contains { $0.pid == getpid() && $0.path == mapped }, "\(path)")
+            #expect(try held(URL(filePath: path)), "\(path)")
         }
     }
 

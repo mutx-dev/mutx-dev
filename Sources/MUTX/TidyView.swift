@@ -148,10 +148,19 @@ private struct TidyOverviewPanel: View {
                 Button {
                     Task { await tidy.tidyNow() }
                 } label: {
-                    Label("Tidy Now", systemImage: "sparkles")
+                    if tidy.applying {
+                        Label {
+                            Text("Tidying…")
+                        } icon: {
+                            ProgressView().controlSize(.small)
+                        }
+                    } else {
+                        Label("Tidy Now", systemImage: "sparkles")
+                    }
                 }
                 .buttonStyle(PrimaryAction(emphasized: true))
-                .disabled(overview.automatic == 0 || tidy.busy)
+                // A check in progress doesn't block it: acting re-checks every item first.
+                .disabled(overview.automatic == 0 || tidy.applying)
                 .help("Apply every automatic finding now. MUTX re-checks each item first.")
                 if overview.review > 0 {
                     Button("Review…") {
@@ -636,7 +645,7 @@ struct TidyReview: View {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Tidy \(selected.count) Items…") { confirming = true }
-                    .buttonStyle(PrimaryAction(emphasized: true)).disabled(selected.isEmpty || tidy.busy)
+                    .buttonStyle(PrimaryAction(emphasized: true)).disabled(selected.isEmpty || tidy.applying)
             }
         }
         .padding(25).frame(width: 760, height: 580).background(Ink.dashboard)
@@ -1035,7 +1044,7 @@ private struct ActivityPanel: View {
             Text(Readout.size(entry.bytes)).monospacedDigit()
             if entry.state == .trashed {
                 Button("Put Back") { Task { await tidy.restore([entry]) } }.controlSize(.small).disabled(
-                    tidy.busy)
+                    tidy.applying)
             } else if let restore = entry.restore, entry.state == .removed {
                 Button("Copy Command") {
                     NSPasteboard.general.clearContents()

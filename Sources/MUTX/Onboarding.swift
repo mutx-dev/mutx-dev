@@ -247,22 +247,18 @@ struct Onboarding: View {
                     icon: "clock.arrow.circlepath", title: "Tidy every hour",
                     detail: "A small background task runs the rules even when MUTX is closed.",
                     without: "Without it, nothing is tidied unless you click Tidy Now.",
-                    state: permissions.background == .notFound
-                        ? .unavailable("Not in this build")
-                        : permissions.background == .requiresApproval
-                            ? .action("Approve in Login Items")
-                            : permissions.background == .enabled ? .done("On") : .toggle($background)
+                    state: permissions.background == .requiresApproval
+                        ? .action("Approve in Login Items")
+                        : permissions.background == .enabled ? .done("On") : .toggle($background)
                 ) { SMAppService.openSystemSettingsLoginItems() }
                 Line()
                 PermissionRow(
                     icon: "power", title: "Open at login",
                     detail: "Keeps free space and the last tidy in your menu bar.",
                     without: "Without it, open MUTX yourself after a restart.",
-                    state: permissions.login == .notFound
-                        ? .unavailable("Not in this build")
-                        : permissions.login == .requiresApproval
-                            ? .action("Approve in Login Items")
-                            : permissions.login == .enabled ? .done("On") : .toggle($login)
+                    state: permissions.login == .requiresApproval
+                        ? .action("Approve in Login Items")
+                        : permissions.login == .enabled ? .done("On") : .toggle($login)
                 ) { SMAppService.openSystemSettingsLoginItems() }
                 Line()
                 SystemAccessRows()
@@ -282,7 +278,7 @@ struct Onboarding: View {
     private var automation: some View {
         let rules = TidyEngine.rules
         let automaticRules = automaticRules
-        let scheduled = background && permissions.background != .notFound
+        let scheduled = background
         return VStack(alignment: .leading, spacing: 24) {
             heading(
                 "Tidy automatically",
@@ -428,8 +424,8 @@ struct Onboarding: View {
     }
 
     private func applyBackground() async {
-        if permissions.login != .notFound { await permissions.setLogin(login) }
-        if permissions.background != .notFound { await permissions.setBackground(background) }
+        await permissions.setLogin(login)
+        await permissions.setBackground(background)
     }
 
     private func finish() {

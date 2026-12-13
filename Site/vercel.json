@@ -26,32 +26,32 @@
     },
     {
       "source": "/download",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.2/MUTX-2.1.2-macOS-universal.dmg",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.3/MUTX-2.1.3-macOS-universal.dmg",
       "permanent": false
     },
     {
       "source": "/download/macos",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.2/MUTX-2.1.2-macOS-universal.dmg",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.3/MUTX-2.1.3-macOS-universal.dmg",
       "permanent": false
     },
     {
       "source": "/download/macos/arm64",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.2/MUTX-2.1.2-macOS-universal.dmg",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.3/MUTX-2.1.3-macOS-universal.dmg",
       "permanent": false
     },
     {
       "source": "/download/macos/intel",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.2/MUTX-2.1.2-macOS-universal.dmg",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.3/MUTX-2.1.3-macOS-universal.dmg",
       "permanent": false
     },
     {
       "source": "/download/macos/zip",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.2/MUTX-2.1.2-macOS-universal.zip",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/download/v2.1.3/MUTX-2.1.3-macOS-universal.zip",
       "permanent": false
     },
     {
       "source": "/download/macos/release-notes",
-      "destination": "https://github.com/mutx-dev/mutx-dev/releases/tag/v2.1.2",
+      "destination": "https://github.com/mutx-dev/mutx-dev/releases/tag/v2.1.3",
       "permanent": false
     },
     {
