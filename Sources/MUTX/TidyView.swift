@@ -161,7 +161,7 @@ private struct TidyOverviewPanel: View {
             }
             AutomaticSwitch()
         }
-        .contentTransition(.numericText()).animation(figures, value: overview.total)
+        .contentTransition(.opacity).animation(figures, value: overview.total)
     }
 
     private var figures: Animation? { reduceMotion ? nil : .smooth(duration: 0.35) }
@@ -229,7 +229,7 @@ private struct TidyOverviewPanel: View {
             Metric("Checked", tidy.survey.map { checked($0.date) } ?? pending ?? "—")
             Metric("In use", tidy.survey.map { liveness($0.liveness) } ?? pending ?? "—")
         }.padding(.vertical, 4)
-            .contentTransition(.numericText()).animation(figures, value: tidy.survey?.date)
+            .contentTransition(.opacity).animation(figures, value: tidy.survey?.date)
     }
 
     /// While a survey runs over the last one's figures, say how old they are.

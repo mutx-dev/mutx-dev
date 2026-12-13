@@ -141,6 +141,7 @@ struct StatusPanel: View {
             }.padding(.top, 2)
         }
         .padding(14).frame(width: 336)
+        .onAppear { tidy.surveyIfDue() }
     }
 
     private var space: some View {

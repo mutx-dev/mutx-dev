@@ -115,7 +115,7 @@ struct Onboarding: View {
             Text(title).foregroundStyle(.white.opacity(0.7))
             Spacer()
             if let value {
-                Text(value).monospacedDigit().fontWeight(.medium).contentTransition(.numericText())
+                Text(value).monospacedDigit().fontWeight(.medium).contentTransition(.opacity)
                     .animation(reduceMotion ? nil : .smooth(duration: 0.35), value: value)
             } else if busy {
                 ProgressView().controlSize(.mini).tint(.white)

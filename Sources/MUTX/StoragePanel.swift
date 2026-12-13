@@ -178,7 +178,7 @@ struct StoragePanel: View {
                     .buttonStyle(.plain).foregroundStyle(Ink.orange).fontWeight(.medium)
             }
         }
-        .contentTransition(.numericText()).animation(figures, value: report.total)
+        .contentTransition(.opacity).animation(figures, value: report.total)
     }
 
     /// Figures roll as locations finish, and simply change under Reduce Motion.
@@ -236,7 +236,7 @@ struct StoragePanel: View {
                 "Reviewable files",
                 snapshot.updating && report.review.isEmpty ? "Checking…" : report.review.count.formatted())
         }.padding(.vertical, 4)
-            .contentTransition(.numericText()).animation(figures, value: report.total)
+            .contentTransition(.opacity).animation(figures, value: report.total)
     }
 
     private func breakdown(_ report: StorageReport) -> some View {

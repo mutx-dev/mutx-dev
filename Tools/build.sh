@@ -9,8 +9,10 @@ case "$mode" in
     export MACOSX_DEPLOYMENT_TARGET=14.0
     args+=(--arch arm64 --arch x86_64 -debug-info-format none)
     ;;
+  # Optimized like a release, but for this Mac and under the debug identifier, so it never touches real data.
+  profile) args=(-c release -j "${JOBS:-4}" --arch arm64) ;;
   debug) ;;
-  *) echo "Usage: Tools/build.sh [debug|release]" >&2; exit 2 ;;
+  *) echo "Usage: Tools/build.sh [debug|profile|release]" >&2; exit 2 ;;
 esac
 # Endpoint Security builds embed the system extension and sign restricted entitlements, which need both
 # provisioning profiles and a real identity. Without ES_PROFILE nothing about the extension reaches the bundle.
@@ -39,7 +41,7 @@ xcrun actool "$PWD/Resources/MUTX.icon" --compile "$contents/Resources" \
   --minimum-deployment-target 14.0 --target-device mac --app-icon MUTX \
   --output-partial-info-plist "$PWD/dist/$mode/icon.plist"
 /usr/libexec/PlistBuddy -c "Merge '$PWD/dist/$mode/icon.plist'" "$contents/Info.plist"
-if [[ $mode == debug ]]; then
+if [[ $mode != release ]]; then
   plutil -replace CFBundleIdentifier -string dev.mutx.desktop.debug "$contents/Info.plist"
   plutil -replace Label -string dev.mutx.desktop.debug.tidy "$agent"
   # A debug helper serves only the debug app, under its own launchd label and Mach service.

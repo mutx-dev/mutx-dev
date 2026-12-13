@@ -1,3 +1,4 @@
+import CoreServices
 import Foundation
 import MUTXCore
 import Observation
@@ -24,6 +25,9 @@ final class WorkspaceCatalog {
 
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored private var live = false
+    /// False while MUTX is in the background. The watcher stops and, on return, replays what changed since `resume`.
+    @ObservationIgnored private var awake = true
+    @ObservationIgnored private var resume: FSEventStreamEventId?
     @ObservationIgnored private var stopped = false
     @ObservationIgnored private var loaded = false
     @ObservationIgnored private var watcher: Watch?
@@ -67,6 +71,14 @@ final class WorkspaceCatalog {
         }
         observe()
         if enabled { scan() }
+    }
+
+    /// Agents commit all day in a workspace, and each commit meant a scan nobody was looking at. In the background
+    /// nothing is watched; coming back replays the missed events, so only repositories that changed are read.
+    func setAwake(_ awake: Bool) {
+        guard awake != self.awake else { return }
+        self.awake = awake
+        observe()
     }
 
     func configure(_ folders: [URL], github: Bool) {
@@ -186,15 +198,24 @@ final class WorkspaceCatalog {
             watcher = nil
             watched = []
             watching = false
+            resume = nil
+            return
+        }
+        guard awake else {
+            if resume == nil { resume = Watch.mark }
+            watcher = nil
+            watched = next
+            watching = true
             return
         }
         guard watched != next || watcher == nil else { return }
         let locations = next
-        watcher = Watch(paths: locations.sorted()) { [weak self] paths, moved in
+        watcher = Watch(paths: locations.sorted(), since: resume ?? Watch.now) { [weak self] paths, moved in
             let change = WorkspaceEvents(paths: paths, moved: moved, roots: locations)
             guard change.rescan || !change.gitDirectories.isEmpty else { return }
             Task { @MainActor in self?.changed(change) }
         }
+        resume = nil
         watched = next
         watching = watcher != nil
     }

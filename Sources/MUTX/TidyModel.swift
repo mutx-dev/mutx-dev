@@ -242,6 +242,10 @@ final class TidyModel {
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var watcher: (any DispatchSourceFileSystemObject)?
     @ObservationIgnored private var ticket = 0
+    @ObservationIgnored private var attended = false
+    /// When the last survey and the last scheduled check began.
+    @ObservationIgnored private(set) var surveyed: Date?
+    @ObservationIgnored private var checked: Date?
     /// Undo, redo and the banner's button run one at a time, in order.
     @ObservationIgnored private var queue: Task<Void, Never>?
     @ObservationIgnored private var tokens: [UndoToken] = []
@@ -295,19 +299,36 @@ final class TidyModel {
             await self?.actions.reconcile()
             // Show history right away; the first survey can take a while on a large home folder.
             await self?.reloadJournal()
-            var elapsed = 0
-            var first = true
             while !Task.isCancelled {
                 guard let self else { return }
                 self.watchPolicy()
                 self.sampleSpace()
-                let minutes = self.minutes()
-                if elapsed == 0 && (first || minutes > 0) && !self.busy { self.refresh() }
-                first = false
-                let interval = max(5, minutes) * 60
+                await self.tick()
                 do { try await Task.sleep(for: .seconds(60), tolerance: .seconds(10)) } catch { return }
-                elapsed = (elapsed + 60) % interval
             }
+        }
+    }
+
+    /// Whether someone can see MUTX: the app is in front. Set by the app delegate.
+    func attend(_ present: Bool) {
+        attended = present
+        if present { surveyIfDue() }
+    }
+
+    /// Also called by the menu bar panel, which can open without bringing the app forward.
+    func surveyIfDue(now: Date = .now) {
+        if !busy, Schedule.due(since: surveyed, minutes: minutes(), now: now) { refresh() }
+    }
+
+    /// A survey is a minute of full CPU and a few hundred megabytes on a large home folder, so the schedule only
+    /// surveys while someone is looking. Unattended, it reads the journal instead, which is all notices need; the
+    /// LaunchAgent keeps `status.json` current for Bollard.
+    func tick(now: Date = .now) async {
+        if attended {
+            surveyIfDue(now: now)
+        } else if Schedule.due(since: checked, minutes: minutes(), now: now) {
+            checked = now
+            await reloadJournal()
         }
     }
 
@@ -329,6 +350,8 @@ final class TidyModel {
         ticket += 1
         let id = ticket
         task?.cancel()
+        surveyed = .now
+        checked = surveyed
         phase = "Checking rules"
         let folders = override ?? projectFolders()
         let bollard = bollard()
@@ -341,6 +364,7 @@ final class TidyModel {
             holdNewRules()
             await reloadJournal()
             if id == ticket { phase = nil }
+            relieveMemory()
         }
     }
 
@@ -370,10 +394,19 @@ final class TidyModel {
     func sampleSpace() {
         let home = URL(filePath: NSHomeDirectory(), directoryHint: .isDirectory)
         let values = try? home.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
-        capacity = values?.volumeTotalCapacity.map(Int64.init)
-        guard let available = values?.volumeAvailableCapacity else { return }
-        free = Int64(available)
-        space = SpaceSample.record(SpaceSample(date: .now, free: Int64(available)), in: space)
+        let total = values?.volumeTotalCapacity.map(Int64.init)
+        if capacity != total { capacity = total }
+        guard let available = values?.volumeAvailableCapacity.map(Int64.init) else { return }
+        // Free space moves by a few bytes every minute. Publishing only what the readouts can show keeps the
+        // menu bar label and an open window from redrawing for nothing.
+        if free.map(Readout.size) != Readout.size(available) { free = available }
+        // The chart keeps one sample an hour. Rewriting three months of samples every minute only moved its last
+        // point, so a new sample is taken, and saved, once each hour.
+        let now = Date.now
+        if let last = space.last, Calendar.current.isDate(last.date, equalTo: now, toGranularity: .hour) {
+            return
+        }
+        space = SpaceSample.record(SpaceSample(date: now, free: available), in: space)
         defaults.set(try? JSONEncoder().encode(space), forKey: "tidy.space")
     }
 

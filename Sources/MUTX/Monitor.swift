@@ -132,6 +132,9 @@ final class Monitor {
     /// Usage is read beside the storage scan, not after it, so the Usage page never waits on disk measurement.
     @ObservationIgnored private var usageScan: Task<Void, Never>?
     @ObservationIgnored private var timer: Task<Void, Never>?
+    @ObservationIgnored private var attended = false
+    /// When the last storage scan began.
+    @ObservationIgnored private(set) var scanned: Date?
     private var ticket = 0
     private var started = false
     private var pressure = StoragePressure()
@@ -189,7 +192,14 @@ final class Monitor {
         guard !started else { return }
         started = true
         schedule()
-        refresh()
+        if attended || options?.alerts == true { refresh() }
+    }
+
+    /// Whether someone can see MUTX. Growth alerts need scans regardless; otherwise a scan waits for someone.
+    func attend(_ present: Bool) {
+        attended = present
+        guard present, started, let options, !active else { return }
+        if Schedule.due(since: scanned, minutes: options.minutes, now: .now) { refresh() }
     }
 
     func stop() {
@@ -277,6 +287,7 @@ final class Monitor {
         guard let options, !active else { return }
         ticket += 1
         let id = ticket
+        scanned = .now
         warnings = []
         phase = "Measuring storage"
         let locations = worker.locations(options)
@@ -291,6 +302,7 @@ final class Monitor {
                     phase = nil
                     progress = nil
                 }
+                relieveMemory()
             }
             if freeBytes == nil {
                 let free = await worker.available()
@@ -380,15 +392,12 @@ final class Monitor {
         timer?.cancel()
         guard let options, options.minutes > 0 else { return }
         timer = Task(priority: .background) { [weak self] in
-            let interval = max(5, options.minutes) * 60
-            var elapsed = 0
+            let delay = options.alerts ? 60 : max(5, options.minutes) * 60
             while !Task.isCancelled {
-                let delay = options.alerts ? 60 : interval
                 do { try await Task.sleep(for: .seconds(delay), tolerance: .seconds(5)) } catch { return }
                 guard let self, !Task.isCancelled else { return }
-                elapsed += delay
-                if elapsed >= interval {
-                    if !self.active { self.refresh(); elapsed = 0 }
+                if Schedule.due(since: self.scanned, minutes: options.minutes, now: .now) {
+                    if !self.active, self.attended || options.alerts { self.refresh() }
                 } else if options.alerts {
                     let free = await self.worker.available()
                     guard !Task.isCancelled else { return }
