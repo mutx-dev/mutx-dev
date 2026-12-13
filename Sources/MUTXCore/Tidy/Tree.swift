@@ -24,6 +24,206 @@ package struct TreeStats: Sendable, Hashable {
     }
 }
 
+/// What removing a tree would give back, apart from its apparent size: APFS clones share blocks, a local snapshot
+/// keeps what it captured, and a hard link elsewhere keeps its file. Measured with APFS's private size (bytes that
+/// would be freed immediately if the file were deleted), which lists about 2.6 times slower than a plain walk, so
+/// only for findings about to be planned or acted on.
+package struct Freeable: Codable, Sendable, Hashable {
+    /// Allocated bytes, each hard-linked file once, as a plain walk counts them.
+    package var apparent: Int64 = 0
+    /// Bytes removing it frees once nothing holds them: after Trash is emptied, for items moved there.
+    package var bytes: Int64 = 0
+    /// Bytes clones elsewhere still share.
+    package var cloned: Int64 = 0
+    /// Bytes only a local snapshot keeps.
+    package var snapshotted: Int64 = 0
+    /// Bytes of hard-linked files with a link outside the tree.
+    package var linked: Int64 = 0
+    /// False when it couldn't be measured in time or read whole; `bytes` is then the apparent size.
+    package var measured = true
+
+    package init() {}
+
+    /// Apparent size only, for a finding that couldn't be measured.
+    package static func unmeasured(_ bytes: Int64) -> Freeable {
+        var freeable = Freeable()
+        freeable.apparent = bytes
+        freeable.bytes = bytes
+        freeable.measured = false
+        return freeable
+    }
+
+    /// Why it frees less than it shows, such as "the rest is shared with clones", or nil when it frees it all.
+    package var reason: String? {
+        guard measured else { return "MUTX couldn’t measure what it frees in time, so this is its full size" }
+        let parts = [
+            cloned > 0 ? "shared with clones" : nil, snapshotted > 0 ? "kept by a local snapshot" : nil,
+            linked > 0 ? "hard-linked elsewhere" : nil,
+        ].compactMap(\.self)
+        guard !parts.isEmpty else { return nil }
+        let listed =
+            parts.count == 1
+            ? parts[0] : parts.dropLast().joined(separator: ", ") + " or " + parts[parts.count - 1]
+        return "the rest is " + listed
+    }
+
+    /// Walks `url` without following links or crossing devices. Nil when something in it can't be read, or it has
+    /// more than `limit` entries or isn't done by `deadline`, so the caller falls back to the apparent size.
+    /// Cloud-only folders are skipped and nothing is downloaded.
+    package static func measure(_ url: URL, deadline: Date, limit: Int = 2_000_000) -> Freeable? {
+        let path = url.path
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+        let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)
+        setiopolicy_np(
+            IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+        defer {
+            if previous >= 0 {
+                setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, previous)
+            }
+        }
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return nil }
+        var tally = Tally()
+        switch info.st_mode & S_IFMT {
+        case S_IFREG:
+            guard let entry = file(path, info) else { return nil }
+            tally.add(entry)
+        case S_IFDIR:
+            guard walk(path, device: info.st_dev, deadline: deadline, limit: limit, into: &tally) else {
+                return nil
+            }
+        default:
+            return Freeable()
+        }
+        return tally.result()
+    }
+
+    /// One file's numbers, read with getattrlist.
+    private static func file(_ path: String, _ info: stat) -> DirectoryEntry? {
+        var request = attrlist()
+        request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        request.commonattr = attrgroup_t(ATTR_CMN_RETURNED_ATTRS)
+        request.forkattr =
+            attrgroup_t(ATTR_CMNEXT_PRIVATESIZE) | attrgroup_t(ATTR_CMNEXT_CLONEID)
+            | attrgroup_t(ATTR_CMNEXT_EXT_FLAGS)
+            | attrgroup_t(ATTR_CMNEXT_CLONE_REFCNT)
+        var buffer = [UInt8](repeating: 0, count: 128)
+        let options = UInt32(FSOPT_NOFOLLOW) | UInt32(FSOPT_ATTR_CMN_EXTENDED)
+        guard getattrlist(path, &request, &buffer, buffer.count, options) == 0 else { return nil }
+        var entry = DirectoryEntry()
+        entry.info = info
+        buffer.withUnsafeBytes { raw in
+            var field = raw.baseAddress! + 4
+            let returned = field.loadUnaligned(as: attribute_set_t.self)
+            field += MemoryLayout<attribute_set_t>.size
+            func take<T>(_: T.Type) -> T {
+                defer { field += MemoryLayout<T>.size }
+                return field.loadUnaligned(as: T.self)
+            }
+            let extended = returned.forkattr
+            if extended & attrgroup_t(ATTR_CMNEXT_PRIVATESIZE) != 0 {
+                entry.privateSize = Int64(take(off_t.self))
+            }
+            if extended & attrgroup_t(ATTR_CMNEXT_CLONEID) != 0 { entry.cloneID = take(UInt64.self) }
+            if extended & attrgroup_t(ATTR_CMNEXT_EXT_FLAGS) != 0 { entry.extendedFlags = take(UInt64.self) }
+            if extended & attrgroup_t(ATTR_CMNEXT_CLONE_REFCNT) != 0 { entry.clones = take(UInt32.self) }
+        }
+        return entry
+    }
+
+    private static func walk(_ path: String, device: dev_t, deadline: Date, limit: Int, into tally: inout Tally)
+        -> Bool
+    {
+        let reader = DirectoryReader(privateSize: true)
+        var pending = [path]
+        var entries = 0
+        while let folder = pending.popLast() {
+            let fd = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard fd >= 0 else { return false }
+            defer { close(fd) }
+            var stopped = false
+            let failure = reader.read(fd) { entry in
+                entries += 1
+                if entries > limit || (entries & 1023 == 0 && (Date() > deadline || Task.isCancelled)) {
+                    stopped = true
+                }
+                guard !stopped, let name = entry.name else { return }
+                if entry.error != 0 {
+                    stopped = true
+                    return
+                }
+                guard entry.info.st_dev == device else { return }
+                switch entry.type {
+                case S_IFDIR where !entry.isMountPoint && !entry.isDataless:
+                    pending.append(folder + "/" + name)
+                case S_IFREG where !entry.isDataless:
+                    tally.add(entry)
+                default:
+                    break
+                }
+            }
+            if failure != 0 || stopped || Date() > deadline { return false }
+        }
+        return true
+    }
+
+    /// Hard-linked files and full clones count only once all their links or clones are inside.
+    private struct Tally {
+        var freeable = Freeable()
+        var links = [UInt64: (seen: Int, links: Int, entry: DirectoryEntry)]()
+        var groups = [UInt64: (seen: Int, clones: Int, bytes: Int64)]()
+
+        mutating func add(_ entry: DirectoryEntry) {
+            let links = Int(entry.info.st_nlink)
+            guard links <= 1 else {
+                let known = self.links[entry.info.st_ino]
+                self.links[entry.info.st_ino] = ((known?.seen ?? 0) + 1, links, entry)
+                return
+            }
+            count(entry)
+        }
+
+        private mutating func count(_ entry: DirectoryEntry) {
+            let bytes = Int64(entry.info.st_blocks) * 512
+            freeable.apparent += bytes
+            if entry.clones > 1 && entry.cloneID != 0 {
+                let known = groups[entry.cloneID]
+                groups[entry.cloneID] = ((known?.seen ?? 0) + 1, Int(entry.clones), bytes)
+                return
+            }
+            let own = min(bytes, max(0, entry.privateSize ?? bytes))
+            freeable.bytes += own
+            if entry.extendedFlags & UInt64(EF_MAY_SHARE_BLOCKS) != 0 {
+                freeable.cloned += bytes - own
+            } else {
+                freeable.snapshotted += bytes - own
+            }
+        }
+
+        mutating func result() -> Freeable {
+            for (seen, links, entry) in links.values {
+                if seen >= links {
+                    count(entry)
+                } else {
+                    let bytes = Int64(entry.info.st_blocks) * 512
+                    freeable.apparent += bytes
+                    freeable.linked += bytes
+                }
+            }
+            for (seen, clones, bytes) in groups.values {
+                // Every full clone of this data is inside, so its blocks go with them, once.
+                if seen >= clones {
+                    freeable.bytes += bytes
+                    freeable.cloned += bytes * Int64(seen - 1)
+                } else {
+                    freeable.cloned += bytes * Int64(seen)
+                }
+            }
+            return freeable
+        }
+    }
+}
+
 /// One walk of a tree, everything rules read from it, and what a later survey needs to trust it again. During a
 /// survey a complete walk is kept in `SurveyCache.current`; it is reused while FSEvents reports nothing changed
 /// below the root, the root's own identity is the same and every hard-linked file inside is unchanged.
@@ -244,6 +444,12 @@ struct DirectoryEntry {
     /// Nonzero when the kernel could not read this entry's attributes.
     var error: Int32 = 0
     var isMountPoint = false
+    /// With a reader made for private sizes: bytes no clone or snapshot shares, the data stream's clone id, how
+    /// many full clones share it and the extended flags (`EF_*`).
+    var privateSize: Int64?
+    var cloneID: UInt64 = 0
+    var clones: UInt32 = 0
+    var extendedFlags: UInt64 = 0
     var type: mode_t { info.st_mode & S_IFMT }
     var isDataless: Bool { info.st_flags & UInt32(SF_DATALESS) != 0 }
 }
@@ -254,8 +460,15 @@ final class DirectoryReader {
     private let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 16)
     private var request = attrlist()
 
-    init() {
+    /// With `privateSize`, files also report APFS's private size, clone id, clone count and extended flags, which
+    /// makes listing about 2.6 times slower: only for candidates, never for the index.
+    init(privateSize: Bool = false) {
         request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        if privateSize {
+            request.forkattr =
+                attrgroup_t(ATTR_CMNEXT_PRIVATESIZE) | attrgroup_t(ATTR_CMNEXT_CLONEID)
+                | attrgroup_t(ATTR_CMNEXT_EXT_FLAGS) | attrgroup_t(ATTR_CMNEXT_CLONE_REFCNT)
+        }
         request.commonattr =
             attrgroup_t(ATTR_CMN_RETURNED_ATTRS) | attrgroup_t(ATTR_CMN_NAME) | attrgroup_t(ATTR_CMN_ERROR)
             | attrgroup_t(ATTR_CMN_DEVID) | attrgroup_t(ATTR_CMN_OBJTYPE) | attrgroup_t(ATTR_CMN_MODTIME)
@@ -335,6 +548,12 @@ final class DirectoryReader {
         }
         if has(file, ATTR_FILE_ALLOCSIZE) { entry.info.st_blocks = blkcnt_t(take(off_t.self) / 512) }
         if has(file, ATTR_FILE_DATALENGTH) { entry.info.st_size = take(off_t.self) }
+        // Extended common attributes come last, in the fork group's place.
+        let extended = returned.forkattr
+        if has(extended, ATTR_CMNEXT_PRIVATESIZE) { entry.privateSize = Int64(take(off_t.self)) }
+        if has(extended, ATTR_CMNEXT_CLONEID) { entry.cloneID = take(UInt64.self) }
+        if has(extended, ATTR_CMNEXT_EXT_FLAGS) { entry.extendedFlags = take(UInt64.self) }
+        if has(extended, ATTR_CMNEXT_CLONE_REFCNT) { entry.clones = take(UInt32.self) }
     }
 }
 

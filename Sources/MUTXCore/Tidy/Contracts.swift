@@ -81,13 +81,16 @@ package struct TidyFinding: Identifiable, Sendable, Codable, Hashable {
     package let action: TidyAction
     /// Identity captured at discovery (for example "dev:ino:mtime_ns:ctime_ns"). The executor refuses to act if it changed.
     package let fingerprint: String
+    /// What acting would give back, measured when a plan is made or right before acting. Nil until then. Not part
+    /// of the plan's identity.
+    package var freeable: Freeable?
 
     package var id: String { rule + "\u{1F}" + (path ?? action.arguments.joined(separator: " ")) }
     package var url: URL? { path.map { URL(filePath: $0) } }
 
     package init(
         rule: String, path: String?, title: String, detail: String, bytes: Int64, lastActivity: Date?,
-        owner: String?, action: TidyAction, fingerprint: String
+        owner: String?, action: TidyAction, fingerprint: String, freeable: Freeable? = nil
     ) {
         self.rule = rule
         self.path = path
@@ -98,6 +101,15 @@ package struct TidyFinding: Identifiable, Sendable, Codable, Hashable {
         self.owner = owner
         self.action = action
         self.fingerprint = fingerprint
+        self.freeable = freeable
+    }
+
+    /// The bytes acting promises to free: the measured freeable bytes, or the apparent size without them.
+    package var promised: Int64 { freeable?.bytes ?? bytes }
+    /// True when it frees noticeably less than it shows, or that couldn't be measured: more than 1 % and 1 MiB.
+    package var sharesSpace: Bool {
+        guard let freeable else { return false }
+        return !freeable.measured || freeable.bytes + max(bytes / 100, 1 << 20) < bytes
     }
 }
 
@@ -250,10 +262,12 @@ package struct TidyEntry: Codable, Sendable, Identifiable, Hashable {
     package var state: State
     /// Human-readable recovery instruction for non-trash actions, for example a `git worktree add` line.
     package let restore: String?
+    /// Bytes acting promised to free (`TidyFinding.promised`). Absent in entries from older versions.
+    package var freeable: Int64?
 
     package init(
         id: String, run: String, rule: String, original: String, trashed: String?, bytes: Int64, date: Date,
-        state: State, restore: String?
+        state: State, restore: String?, freeable: Int64? = nil
     ) {
         self.id = id
         self.run = run
@@ -264,7 +278,11 @@ package struct TidyEntry: Codable, Sendable, Identifiable, Hashable {
         self.date = date
         self.state = state
         self.restore = restore
+        self.freeable = freeable
     }
+
+    /// What this entry promised to free.
+    package var promised: Int64 { freeable ?? bytes }
 }
 
 package struct TidyRun: Codable, Sendable, Identifiable {
@@ -278,12 +296,44 @@ package struct TidyRun: Codable, Sendable, Identifiable {
         /// The only skip of a run that found another tidy holding the lock.
         package static let busy = Self(finding: "", reason: "Another tidy is running.")
     }
+    /// The data volume right before the run acted and right after.
+    package struct Space: Codable, Sendable, Hashable {
+        package var before: VolumeSpace
+        package var after: VolumeSpace?
+
+        package init(before: VolumeSpace, after: VolumeSpace? = nil) {
+            self.before = before
+            self.after = after
+        }
+
+        /// Change in free space across the run. Other programs write meanwhile, so this is what the disk did, not
+        /// only what the run did.
+        package var freed: Int64? { after.map { $0.free - before.free } }
+    }
+    /// Items an automatic run removed from Trash for good after the grace period, before acting.
+    package struct Purge: Codable, Sendable, Hashable {
+        package var items: Int
+        /// What they promised when they were trashed.
+        package var promised: Int64
+        /// Change in free space across the purge.
+        package var freed: Int64
+
+        package init(items: Int, promised: Int64, freed: Int64) {
+            self.items = items
+            self.promised = promised
+            self.freed = freed
+        }
+    }
+
     package let id: String
     package let trigger: TidyTrigger
     package let started: Date
     package var finished: Date?
     package var entries: [TidyEntry]
     package var skipped: [Skip]
+    /// Absent in runs from older versions and in runs that never acted.
+    package var space: Space?
+    package var purge: Purge?
 
     package init(id: String, trigger: TidyTrigger, started: Date) {
         self.id = id
@@ -293,6 +343,10 @@ package struct TidyRun: Codable, Sendable, Identifiable {
         skipped = []
     }
     package var bytes: Int64 { entries.reduce(0) { $0 &+ $1.bytes } }
+    /// Bytes the run's entries promised to free.
+    package var promised: Int64 { entries.reduce(0) { $0 &+ $1.promised } }
+    /// The part of `promised` sitting in Trash: it comes back only when Trash is emptied.
+    package var inTrash: Int64 { entries.filter { $0.state == .trashed }.reduce(0) { $0 &+ $1.promised } }
     /// True when the run did nothing because another tidy held the lock.
     package var busy: Bool { entries.isEmpty && skipped == [.busy] }
 }

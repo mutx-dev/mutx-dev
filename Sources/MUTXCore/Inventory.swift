@@ -347,7 +347,9 @@ struct DiskKey: Hashable, Sendable {
     }
 }
 
-func openRoot(_ url: URL) throws -> (Int32, DiskKey) {
+/// Opens a folder MUTX acts in or measures from, following no symbolic link anywhere in the path. It must belong to
+/// the person, except `/private/tmp` and, with `anyOwner`, folders only measured, such as the system's own.
+func openRoot(_ url: URL, anyOwner: Bool = false) throws -> (Int32, DiskKey) {
     let path = url.path
     guard url.isFileURL, url.host?.isEmpty != false, path.hasPrefix("/"), !path.utf8.contains(0),
         !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
@@ -355,7 +357,7 @@ func openRoot(_ url: URL) throws -> (Int32, DiskKey) {
     let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
     guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     var info = stat()
-    guard fstat(fd, &info) == 0, info.st_uid == geteuid() || path == "/private/tmp" else {
+    guard fstat(fd, &info) == 0, anyOwner || info.st_uid == geteuid() || path == "/private/tmp" else {
         close(fd)
         throw POSIXError(.EACCES)
     }

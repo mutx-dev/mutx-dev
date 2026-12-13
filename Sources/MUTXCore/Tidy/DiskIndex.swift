@@ -1,8 +1,10 @@
 import Darwin
 import Foundation
 
-/// What the disk index covers: home (one file system), `$TMPDIR` and `/private/tmp`, the same places Coverage
-/// measures. Temporary roots hold other users' files too, so there only the person's own folders are opened.
+/// What the disk index covers: home (one file system), `$TMPDIR` and `/private/tmp`, then the rest of the Data
+/// volume, the same places Coverage measures. Temporary roots hold other users' files too, so there only the person's
+/// own folders are opened. A root met inside another root is walked on its own, never as part of it, so `/Users`
+/// leaves out home and `/private` leaves out both temporary folders: every folder is counted once.
 package struct DiskIndexScope: Sendable, Equatable {
     package struct Root: Sendable, Equatable {
         package let path: String
@@ -16,16 +18,40 @@ package struct DiskIndexScope: Sendable, Equatable {
     let skipped: Set<String>
     let skippedExtensions: [String]
 
-    package init(home: URL, temporary: URL, shared: URL, fullDiskAccess: Bool) {
+    /// `system` lists the Data volume's other roots; nil means `dataVolumeRoots()`. Deeper roots come first, so a
+    /// path is always found under the closest root that holds it.
+    package init(home: URL, temporary: URL, shared: URL, fullDiskAccess: Bool, system: [String]? = nil) {
         let home = StorageLocation.physical(home).path
-        roots = [
+        let first = [
             Root(path: home, ownedOnly: false),
             Root(path: StorageLocation.physical(temporary).path, ownedOnly: true),
             Root(path: StorageLocation.physical(shared).path, ownedOnly: true),
         ]
+        let depth = { (path: String) in path.utf8.count { $0 == 47 } }
+        var seen = Set(first.map(\.path))
+        let others = (system ?? Self.dataVolumeRoots()).filter { seen.insert($0).inserted }
+            .enumerated().sorted { (depth($1.element), $0.offset) < (depth($0.element), $1.offset) }
+            .map { Root(path: $0.element, ownedOnly: false) }
+        roots = first + others
         self.fullDiskAccess = fullDiskAccess
         skipped = fullDiskAccess ? [] : Set(CoverageReport.promptingFolders.map { home + "/" + $0 })
         skippedExtensions = fullDiskAccess ? [] : CoverageReport.promptingExtensions
+    }
+
+    /// Roots after home and the temporary folders: where the Data volume shows at the top of the file system, as
+    /// macOS lists it in `/usr/share/firmlinks` (`/Applications`, `/Library`, `/Users`, `/opt`, `/private`,
+    /// `/usr/local` and a few more), then the volume itself, for what only it shows, such as Spotlight's store and
+    /// FSEvents history. Only folders that exist, so a missing one never looks unreadable.
+    package static func dataVolumeRoots(firmlinks: String = "/usr/share/firmlinks") -> [String] {
+        let listed = (try? String(contentsOfFile: firmlinks, encoding: .utf8))?.split(separator: "\n")
+            .compactMap {
+                $0.split(separator: "\t").first.map(String.init)
+            }.filter { $0.hasPrefix("/") }
+        let fallback = ["/Applications", "/Library", "/Users", "/opt", "/private", "/usr/local"]
+        return ((listed ?? fallback) + ["/System/Volumes/Data"]).filter { path in
+            var info = stat()
+            return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+        }
     }
 }
 

@@ -14,7 +14,7 @@ private final class ResidentFixture {
     /// Inside home, as in use: the resident's marker for `synchronize` has to be somewhere it watches.
     var support: URL { home.appending(path: "Library/Application Support/MUTX", directoryHint: .isDirectory) }
     var scope: DiskIndexScope {
-        DiskIndexScope(home: home, temporary: temporary, shared: shared, fullDiskAccess: true)
+        DiskIndexScope(home: home, temporary: temporary, shared: shared, fullDiskAccess: true, system: [])
     }
 
     init() throws {

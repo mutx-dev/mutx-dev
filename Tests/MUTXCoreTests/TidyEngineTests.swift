@@ -360,9 +360,9 @@ struct TidyEngineTests {
         try Data("someone else's".utf8).write(to: URL(filePath: swappedTrash))
 
         let journal = TidyJournal(directory: fixture.support)
-        #expect(await journal.purge(graceHours: 1, now: Date()) == 0)
-        #expect(await journal.purge(graceHours: 0, now: Date().addingTimeInterval(86_400)) == 0)
-        #expect(await journal.purge(graceHours: 1, now: Date().addingTimeInterval(7200)) == 4096)
+        #expect(await journal.purge(graceHours: 1, now: Date()) == (0, 0))
+        #expect(await journal.purge(graceHours: 0, now: Date().addingTimeInterval(86_400)) == (0, 0))
+        #expect(await journal.purge(graceHours: 1, now: Date().addingTimeInterval(7200)) == (1, 4096))
         #expect(!FileManager.default.fileExists(atPath: try #require(byOriginal[automatic.path]?.trashed)))
         #expect(FileManager.default.fileExists(atPath: swappedTrash))
         #expect(FileManager.default.fileExists(atPath: try #require(byOriginal[reviewed.path]?.trashed)))
@@ -771,7 +771,7 @@ struct TidyEngineTests {
         let folder = file.deletingLastPathComponent()
         let scope = DiskIndexScope(
             home: fixture.home, temporary: fixture.root.appending(path: "T"),
-            shared: fixture.root.appending(path: "shared"), fullDiskAccess: true)
+            shared: fixture.root.appending(path: "shared"), fullDiskAccess: true, system: [])
         // Built before the change below and never brought up to date.
         let stale = try #require(try DiskIndex.openBlocking(scope, in: nil, rebuild: true)).0
         let finding = try fixture.finding(folder, rule: "scratch")
@@ -789,12 +789,10 @@ struct TidyEngineTests {
         #expect(try #require(indexed.newest) < planned)
         #expect(try #require(disk.newest) > planned)
 
+        // The executor unbinds the index itself, whoever calls it.
         let run = await DiskIndex.$current.withValue(stale) {
-            await TidyEngine.acting {
-                await fixture.executor([StubRule(id: "scratch")]).apply(
-                    TidyPlan(findings: [finding], created: planned), trigger: .manual,
-                    context: fixture.context())
-            }
+            await fixture.executor([StubRule(id: "scratch")]).apply(
+                TidyPlan(findings: [finding], created: planned), trigger: .manual, context: fixture.context())
         }
         #expect(run.entries.isEmpty)
         #expect(run.skipped.first?.reason == "Something inside it changed in the last hour.")

@@ -176,10 +176,10 @@ struct SystemRulesTests {
         let second = await executor.apply(
             TidyPlan(findings: [fresh], created: Date()), trigger: .manual, context: f.context())
         let held = try #require(second.entries.first)
-        #expect(await journal.purge(graceHours: 72, now: Date().addingTimeInterval(3600)) == 0)
+        #expect(await journal.purge(graceHours: 72, now: Date().addingTimeInterval(3600)) == (0, 0))
         #expect(
             await journal.purge(graceHours: 72, now: Date().addingTimeInterval(73 * 3600), heldOnly: true)
-                == 4096)
+                == (1, 4096))
         #expect(f.helper.current.purged.map(\.0) == [held.id] && f.helper.current.purged.first?.1 == 72)
         #expect(await journal.runs().first { $0.id == second.id }?.entries.first?.state == .purged)
     }

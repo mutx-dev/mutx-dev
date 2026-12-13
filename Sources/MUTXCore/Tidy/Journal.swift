@@ -77,6 +77,8 @@ package actor TidyJournal {
         var admin: Spot?
         var common: String?
         var restore: String?
+        /// What the action promised to free.
+        var freeable: Int64?
     }
 
     /// Why an intended action didn't happen. `failed` is false when MUTX stopped before acting.
@@ -232,14 +234,18 @@ package actor TidyJournal {
 
     /// Permanently remove MUTX's own trashed items older than the grace period. Only items MUTX moved during
     /// unattended runs, verified by identity. Items a person trashed after review stay until they empty Trash.
-    /// A worktree's Git folder goes with it, which is what `git worktree prune` would have done.
+    /// A worktree's Git folder goes with it, which is what `git worktree prune` would have done. Returns how many
+    /// items went and what they promised to free when they were trashed.
     ///
     /// Held system items are purged after the grace period whoever approved them: there is no Trash to empty by
     /// hand. With `heldOnly`, Trash is left alone.
-    package func purge(graceHours: Int, now: Date, heldOnly: Bool = false) async -> Int64 {
-        guard graceHours > 0 else { return 0 }
+    package func purge(graceHours: Int, now: Date, heldOnly: Bool = false) async -> (
+        items: Int, promised: Int64
+    ) {
+        guard graceHours > 0 else { return (0, 0) }
         refresh()
         let cutoff = now.addingTimeInterval(-Double(graceHours) * 3600)
+        var purged = 0
         var bytes: Int64 = 0
         for id in itemIDs {
             guard let item = items[id], item.entry.state == .trashed, item.entry.date <= cutoff else {
@@ -249,7 +255,8 @@ package actor TidyJournal {
                 guard (try? await helper.purge(id, graceHours: graceHours)) != nil,
                     (try? append(Line(change: Change(id: id, state: .purged, date: now)))) != nil
                 else { continue }
-                bytes &+= item.entry.bytes
+                purged += 1
+                bytes &+= item.entry.promised
                 continue
             }
             guard !heldOnly, item.unattended, let trashed = item.entry.trashed, let identity = item.identity,
@@ -261,9 +268,10 @@ package actor TidyJournal {
             guard (try? append(Line(change: Change(id: id, state: .purged, date: now)))) != nil else {
                 continue
             }
-            bytes &+= item.entry.bytes
+            purged += 1
+            bytes &+= item.entry.promised
         }
-        return bytes
+        return (purged, bytes)
     }
 
     /// Deletes `target` only while it is still the item MUTX moved there.
@@ -343,7 +351,7 @@ package actor TidyJournal {
                             entry: TidyEntry(
                                 id: intent.id, run: run, rule: intent.rule ?? "", original: target.path,
                                 trashed: found.path, bytes: intent.bytes ?? 0, date: Date(), state: .trashed,
-                                restore: intent.restore),
+                                restore: intent.restore, freeable: intent.freeable),
                             identity: identity, unattended: intent.unattended, admin: admin)
                     } else {
                         line = Line(
@@ -387,11 +395,12 @@ package actor TidyJournal {
         return nil
     }
 
-    /// Bytes reclaimed by entries since `since` that haven't been put back.
+    /// Bytes entries since `since` that haven't been put back promised to free. Items still in Trash give theirs
+    /// back when Trash is emptied.
     package func reclaimed(since: Date) -> Int64 {
         refresh()
         return items.values.reduce(0) { total, item in
-            item.entry.date >= since && item.entry.state != .restored ? total &+ item.entry.bytes : total
+            item.entry.date >= since && item.entry.state != .restored ? total &+ item.entry.promised : total
         }
     }
 

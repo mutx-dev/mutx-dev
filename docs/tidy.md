@@ -233,23 +233,51 @@ Once a minute it appends one record per user to `/Library/Application Support/MU
   - Exit codes: 0 done, 2 refused or partial, 3 nothing to do, 1 error
 - **MCP** (`MUTX --mcp`, stdio):
   - `tidy_status`, `tidy_plan`, `tidy_apply` (automatic findings only, unless a plan id from a person is given)
-  - `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary`
+  - `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary`, `disk_coverage`
 - **Hooks:** a harness can run `mutx --tidy --trigger hook --scope <cwd>` when a session ends. That cleans what the session left behind, deterministically, with no model call.
 - **Bollard:** MUTX reads `bollard --json` workload directories, including project roots and every member's working directory. Bollard can read `~/Library/Application Support/dev.mutx.desktop/status.json` to show reclaimable bytes per project.
 
 ## Coverage
 
-The Coverage view measures home (one file system, physical blocks, hard links once), `$TMPDIR` and `/private/tmp`. It attributes each large area to the rules whose territory contains it, and counts bytes inside a rule's territory or a storage location as explained. Bytes inside a Git checkout (a folder with a `.git` folder or file) or a bare repository (`HEAD`, `objects` and `refs`) that no rule explains count as **known project work**: MUTX understands them as a person's work but has no rule to act on them. Dependency and build folders inside checkouts stay with their rules. A walk root is never a checkout itself, so a dotfiles repository in home doesn't claim all of home. The report gives:
+The Coverage view measures the whole data volume without root: home, `$TMPDIR`, `/private/tmp`, then every place `/usr/share/firmlinks` says the data volume appears (`/Applications`, `/Library`, `/Users`, `/opt`, `/private`, `/usr/local` and others) and `/System/Volumes/Data` for the rest. It counts physical blocks and each hard link once, and walks a folder that holds another root only once. Each measured byte falls in exactly one category, checked in this order:
 
-- the percentage explained by rules and, apart from it, the percentage that is known project work
-- the largest areas, explained or not, and separately the areas with the most bytes neither accounts for
-- every unreadable folder, cut to area depth, so the percentage never overstates what MUTX knows
+| Category | What it is |
+| --- | --- |
+| **Explained by rules** | Inside a rule's territory or a storage location MUTX tracks. |
+| **Known project work** | Inside a Git checkout (a folder with a `.git` folder or file) or a bare repository (`HEAD`, `objects` and `refs`) that no rule explains. Dependency and build folders inside checkouts stay with their rules. A walk root is never a checkout itself, so a dotfiles repository in home doesn't claim all of home. |
+| **Your files** | Desktop, Documents, Downloads, Movies, Music, Pictures, Public, iCloud Drive (`Library/Mobile Documents`), `Library/CloudStorage`, media libraries (`.photoslibrary`, `.musiclibrary`, `.tvlibrary`, `.imovielibrary`, `.fcpbundle`, `.logicx`, `.band`, `.aplibrary`, `.lrdata`, `.sparsebundle`) and folders in home named `archive*` or `backup*`. They're recognised by place and folder type; MUTX never reads their contents. |
+| **Apps and system data** | `~/Applications`, `~/Library`, everything outside home on the data volume, and other users' files in shared temporary folders. |
+| **Unexplained** | Measured, but none of the above. The report lists the largest such folders. |
 
-Without Full Disk Access the walk never opens folders whose reading would show a privacy prompt: Desktop, Documents, Downloads, iCloud Drive (`Library/Mobile Documents`), `Library/CloudStorage`, other apps' containers, Contacts, Calendars, Reminders and any `.photoslibrary`. They're listed as unreadable instead. Mail, Messages, Safari and similar folders fail without a prompt and are listed the same way.
+Coverage is the share of measured bytes in the first four. The report also lists the largest areas with the categories inside each, and every unreadable folder, cut to area depth. A rule-free area is subtitled with its largest category.
+
+### How it adds up
+
+Below the categories the report reconciles them with what macOS reports as used for the volume's APFS container (`statfs`, the figure Finder and `df` show), one line per source:
+
+- the five measured categories
+- **Root-only folders**, only when the [system helper](#the-system-helper) is on: what it measured as root in its areas, less what the walk read in the same places
+- **Not measured**: data volume space (per `diskutil apfs list`) that nothing above attributes, such as unreadable folders, local snapshots, file system metadata and changes while measuring. It's the honest remainder, never hidden. When the measured files add up to more than the data volume holds, the line becomes **Shared by clones**, a negative number: APFS clones share blocks, and the walk counts each copy in full.
+- every other volume in the container, as macOS reports it: System, Preboot, Recovery, Update and VM (swap)
+- **Container metadata**: APFS's own structures outside every volume
+
+The lines must sum to the used figure within a tolerance of 0.1 % of it, or the change in free space while measuring if larger. The report says whether they do and by how much. It also gives purgeable space (`volumeAvailableCapacityForImportantUsage` − `volumeAvailableCapacity`), which is already inside the lines, the bytes of extra hard links counted once, local snapshot names, and volumes outside the container, such as simulator runtimes, whose disk images are files counted on the data volume.
+
+Clone sharing isn't measured volume-wide: the index stores apparent physical sizes, so clones show only as a smaller **Not measured** line or as **Shared by clones**. Snapshot sizes need root, and the helper doesn't measure them yet, so they stay in **Not measured**.
+
+With the system helper on, Coverage asks for its `measure` sizes while the walk runs. Nested areas fold into the one that holds them, and each area adds only its total less what the walk recorded there, so nothing is counted twice. Other accounts' temporary folders, which the walk can't open, count in full. `--coverage --json` lists the areas under `privileged` and the added bytes as `privilegedBytes`.
+
+Without Full Disk Access the walk never opens folders whose reading would show a privacy prompt: Desktop, Documents, Downloads, iCloud Drive, `Library/CloudStorage`, other apps' containers, Contacts, Calendars, Reminders and any `.photoslibrary`. They're listed as unreadable instead. Mail, Messages, Safari and similar folders fail without a prompt and are listed the same way. Folders only root can read, such as parts of `/private/var`, are listed too.
 
 Some folders macOS denies to every app, such as `$TMPDIR/TemporaryItems`. Granting access can't change them. Storage lists them as not measured (protected by macOS) without marking the whole location incomplete, and Coverage lists them under unreadable and in `systemProtected`.
 
-`mutx --coverage [--json]` prints the same report. It reads metadata only.
+`mutx --coverage [--json]` and the read-only MCP tool `disk_coverage` give the same report. It reads metadata only.
+
+### What a cleanup frees
+
+A folder's size isn't what deleting it returns. APFS clones share blocks, hard links keep a file alive elsewhere, and local snapshots keep deleted blocks. At plan time, for findings that move a path to Trash or remove a worktree, MUTX measures what each frees with `ATTR_CMNEXT_PRIVATESIZE`, the clone reference count and hard-link counts. A clone group or hard-linked file counts only when every copy is inside the finding. Each finding gets 3 seconds and a plan 30 seconds in all; when time runs out, the finding falls back to its full size with a note. Plans, the review sheet and finding rows show both when they differ by more than 1 % and 1 MiB, for example "8.2 GB, frees 1.1 GB: the rest is shared with clones". The plan id doesn't depend on it.
+
+Runs record the volume's free and purgeable space before and after, and each entry's promised bytes. Since items go to Trash first, space returns when Trash is emptied, so a run records how much it left there, and a purge records the items it emptied, what they promised and the change in free space. Reports, `--status`, `status.json` (`promised`, `inTrash`, `freed` on the last run) and Activity show "Promised X · free space +Y during the run · Z returns when Trash is emptied". Free space also moves with everything else on the Mac, so Y is evidence, not proof.
 
 Rules that explain without acting (`.report` findings) list what they keep with its size: `local-models` (LM Studio, Ollama, Hugging Face, PyTorch, Whisper), `vm-disks` (Claude's VM bundle, OrbStack, Colima, Lima, Tart), `installed-toolchains` (rustup toolchains other than the default, uv, pipx, pnpm, Go modules, editor extensions, agent runtimes) and `agent-app-data` (agent histories and app profiles). Each names the vendor's own way to shrink it. `docker-volumes` reports the same way. Reports never count toward pending bytes. `app-caches` (browser-engine and compiler caches of agent and editor apps, a week idle with the app closed), `download-caches` (pip, Bun, Deno, Yarn, CocoaPods, Cargo, Gradle, SwiftPM, Poetry, PDM, Composer, conda and app update downloads, a month idle) and `agent-app-logs` (the Codex and Claude apps' logs) act.
 

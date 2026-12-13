@@ -30,6 +30,8 @@ struct TidyExecutor: Sendable {
     var clock: @Sendable () -> Date = { Date() }
     /// The root helper that acts on `.system` findings.
     let helper: any SystemHelping
+    /// The data volume's free and purgeable space, recorded before and after acting and purging.
+    var space: @Sendable (URL) -> VolumeSpace? = { VolumeSpace.current(at: $0) }
 
     /// A plan older than this is refused: what it describes may have changed in ways no fingerprint shows.
     static let planSeconds: TimeInterval = 4 * 3600
@@ -65,7 +67,14 @@ struct TidyExecutor: Sendable {
             defer { withExtendedLifetime(lock) {} }
             _ = await journal.reconcile(trash: trashFolder)
             if context.policy.automatic {
-                _ = await journal.purge(graceHours: context.policy.graceHours, now: clock())
+                // Trash gives space back only when it is emptied, so a purge's effect is recorded with the run.
+                let before = space(context.home)
+                let purged = await journal.purge(graceHours: context.policy.graceHours, now: clock())
+                if purged.items > 0 {
+                    let after = space(context.home)
+                    let freed = before.flatMap { before in after.map { $0.free - before.free } } ?? 0
+                    run.purge = .init(items: purged.items, promised: purged.promised, freed: freed)
+                }
                 let automatic = survey.findings.filter { finding in
                     rules.first { $0.id == finding.rule }.map {
                         context.policy.unattendedMode(for: $0) == .automatic
@@ -146,28 +155,41 @@ struct TidyExecutor: Sendable {
 
     /// Must hold the lock. Re-checks every item immediately before acting, against a census at most
     /// `censusSeconds` old. Writes an intent line right before each action and stops if the journal can't be written.
-    /// Never with a survey's cache: everything acting reads is measured now.
+    /// Never with a survey's cache or disk index: everything acting reads is measured now, whoever calls.
     private func act(_ plan: TidyPlan, _ started: TidyRun, attended: Bool, _ context: TidyContext) async
         -> TidyRun
     {
-        await SurveyCache.$current.withValue(nil) { await acting(plan, started, attended: attended, context) }
+        await Self.unbound { await acting(plan, started, attended: attended, context) }
+    }
+
+    /// Runs `body` with no survey cache or disk index bound, so every check reads the disk itself.
+    private static func unbound<T>(_ body: () async -> T) async -> T {
+        await SurveyCache.$current.withValue(nil) { await DiskIndex.$current.withValue(nil) { await body() } }
     }
 
     private func acting(_ plan: TidyPlan, _ started: TidyRun, attended: Bool, _ context: TidyContext) async
         -> TidyRun
     {
         var run = started
-        let findings = TidyEngine.distinct(plan.findings)
+        var findings = TidyEngine.distinct(plan.findings)
         func stop(_ remaining: ArraySlice<TidyFinding>, _ reason: String) -> TidyRun {
             run.skipped += remaining.map { .init(finding: $0.id, reason: reason) }
             run.finished = Date()
             return run
         }
-        guard !findings.isEmpty else { return stop([], "") }
+        guard !findings.isEmpty else {
+            // A run that only emptied Trash is still recorded, with what that freed.
+            let empty = stop([], "")
+            if empty.purge != nil { try? await journal.begin(empty) }
+            return empty
+        }
         guard clock().timeIntervalSince(plan.created) <= Self.planSeconds else {
             return stop(findings[...], "The plan is more than four hours old. Survey again before acting.")
         }
+        // What each item frees, for items the plan didn't measure, so the run can say what it promised.
+        findings = await TidyEngine.freeable(findings)
         let journalFailure = "MUTX couldn’t write its journal, so it stopped before this item."
+        if let before = space(context.home) { run.space = .init(before: before) }
         do { try await journal.begin(run) } catch { return stop(findings[...], journalFailure) }
         let bollard = context.liveness.summary.bollard || context.liveness.summary.bollardProblem != nil
         var fresh = context
@@ -209,6 +231,7 @@ struct TidyExecutor: Sendable {
             }
         }
         run.finished = Date()
+        run.space?.after = space(context.home)
         try? await journal.finish(run)
         return run
     }
@@ -265,7 +288,7 @@ struct TidyExecutor: Sendable {
         {
             TidyEntry(
                 id: id, run: run, rule: finding.rule, original: original, trashed: trashed,
-                bytes: finding.bytes, date: Date(), state: state, restore: restore)
+                bytes: finding.bytes, date: Date(), state: state, restore: restore, freeable: finding.promised)
         }
         func intend(
             target: TidyJournal.Spot? = nil, admin: TidyJournal.Spot? = nil, common: URL? = nil,
@@ -273,7 +296,8 @@ struct TidyExecutor: Sendable {
         ) async throws {
             let intent = TidyJournal.Intent(
                 id: id, run: run, finding: finding.id, rule: finding.rule, bytes: finding.bytes,
-                unattended: !attended, target: target, admin: admin, common: common?.path, restore: restore)
+                unattended: !attended, target: target, admin: admin, common: common?.path, restore: restore,
+                freeable: finding.promised)
             do { try await journal.intend(intent) } catch { throw JournalFailure() }
         }
         let hours = context.hours(for: rule)
@@ -652,8 +676,13 @@ struct TidyExecutor: Sendable {
     var policyFile: URL { directory.appending(path: "policy.json") }
 
     /// Move put-back entries to Trash again, as a new run a person started. Each must still be the exact item that
-    /// was put back, in the same folder, unprotected and not in use; a worktree must still be clean.
+    /// was put back, in the same folder, unprotected and not in use; a worktree must still be clean. Never with a
+    /// survey's cache or disk index.
     func redo(_ entries: [TidyEntry], context: TidyContext) async -> TidyRun {
+        await Self.unbound { await redoing(entries, context: context) }
+    }
+
+    private func redoing(_ entries: [TidyEntry], context: TidyContext) async -> TidyRun {
         var run = TidyRun(id: Self.newID(), trigger: .manual, started: Date())
         do {
             guard let lock = try TidyLock(in: directory) else {
@@ -662,6 +691,7 @@ struct TidyExecutor: Sendable {
                 return run
             }
             defer { withExtendedLifetime(lock) {} }
+            if let before = space(context.home) { run.space = .init(before: before) }
             try await journal.begin(run)
             let bollard = context.liveness.summary.bollard || context.liveness.summary.bollardProblem != nil
             let fresh = TidyContext(
@@ -691,6 +721,7 @@ struct TidyExecutor: Sendable {
             }
         }
         run.finished = Date()
+        run.space?.after = space(context.home)
         try? await journal.finish(run)
         await publish(run: run, context: context)
         return run
@@ -724,7 +755,8 @@ struct TidyExecutor: Sendable {
         }
         let intent = TidyJournal.Intent(
             id: id, run: run, finding: saved.original, rule: saved.rule, bytes: saved.bytes, unattended: false,
-            target: spot, admin: adminSpot, common: common?.path, restore: saved.restore)
+            target: spot, admin: adminSpot, common: common?.path, restore: saved.restore,
+            freeable: saved.freeable)
         do { try await journal.intend(intent) } catch { throw JournalFailure() }
         do {
             let (target, moved) = try moveToTrash(url, spot)
@@ -735,7 +767,8 @@ struct TidyExecutor: Sendable {
             return (
                 TidyEntry(
                     id: id, run: run, rule: saved.rule, original: saved.original, trashed: target?.path,
-                    bytes: saved.bytes, date: Date(), state: .trashed, restore: saved.restore),
+                    bytes: saved.bytes, date: Date(), state: .trashed, restore: saved.restore,
+                    freeable: saved.freeable),
                 moved, record
             )
         } catch { throw Attempted(underlying: error) }
@@ -794,7 +827,8 @@ extension TidyFinding {
     fileprivate func with(arguments: [String]) -> TidyFinding {
         TidyFinding(
             rule: rule, path: path, title: title, detail: detail, bytes: bytes, lastActivity: lastActivity,
-            owner: owner, action: TidyAction(action.kind, arguments), fingerprint: fingerprint)
+            owner: owner, action: TidyAction(action.kind, arguments), fingerprint: fingerprint,
+            freeable: freeable)
     }
 }
 
@@ -856,13 +890,17 @@ final class TidyLock: Sendable {
 ///
 /// ```
 /// { "version": 1, "date": "…", "free": 0, "reclaimedToday": 0, "reclaimedTotal": 0,
-///   "lastRun": { "id": "…", "trigger": "scheduled", "date": "…", "bytes": 0, "items": 0, "skipped": 0 } | absent,
+///   "lastRun": { "id": "…", "trigger": "scheduled", "date": "…", "bytes": 0, "items": 0, "skipped": 0,
+///                "promised": 0, "inTrash": 0, "freed": 0 | absent } | absent,
 ///   "pending": { "surveyed": "…" | absent, "automaticBytes": 0, "reviewBytes": 0, "reviewItems": 0, "items": 0,
 ///                "census": true | absent },
 ///   "projects": [ { "path": "/…", "reclaimableBytes": 0 } ], "demotedScopes": 0 }
 /// ```
 ///
-/// `pending` describes the last published survey minus what later runs acted on (kept in `pending.json`).
+/// `reclaimed*` and `promised` count what acted-on items promised to free (`TidyFinding.promised`); `inTrash` is the
+/// part that returns only when Trash is emptied, and `freed` the change in free space across the run, which other
+/// programs' writes also move. `pending` describes the last published survey minus what later runs acted on (kept in
+/// `pending.json`).
 /// `projects` groups those findings by their enclosing Git checkout, or else by the top folder below home, `$TMPDIR`
 /// or `/private/tmp`; largest first.
 package struct TidyStatus: Codable, Sendable, Equatable {
@@ -873,6 +911,9 @@ package struct TidyStatus: Codable, Sendable, Equatable {
         package let bytes: Int64
         package let items: Int
         package let skipped: Int
+        package var promised: Int64?
+        package var inTrash: Int64?
+        package var freed: Int64?
     }
     package struct Pending: Codable, Sendable, Equatable {
         package var surveyed: Date?
@@ -953,7 +994,9 @@ extension TidyExecutor {
         if let run {
             status.lastRun = .init(
                 id: run.id, trigger: run.trigger, date: run.finished ?? run.started, bytes: run.bytes,
-                items: run.entries.count, skipped: run.skipped.count)
+                items: run.entries.count, skipped: run.skipped.count, promised: run.promised,
+                inTrash: run.inTrash,
+                freed: run.space?.freed)
             let acted = Set(run.entries.map(\.original))
             pending?.findings.removeAll { acted.contains(Self.original($0)) }
         }
