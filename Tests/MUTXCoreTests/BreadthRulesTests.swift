@@ -201,8 +201,21 @@ struct BreadthRulesTests {
         let rule = SimulatorRuntimesRule(runtimes: { runtimes }, devices: { devices })
         let found = try await rule.findings(in: f.context(days: 0))
         #expect(found.map(\.title) == ["iOS 26.0 (23A1)"])
-        #expect(found.first?.action == TidyAction(.report, ["99C63703-08C7-4A29-93B8-CFB691C7F225"]))
-        #expect(found.first?.detail.contains("xcrun simctl runtime delete 99C63703") == true)
+        let finding = try #require(found.first)
+        #expect(
+            finding.action
+                == TidyAction(
+                    .command,
+                    ["/usr/bin/xcrun", "simctl", "runtime", "delete", "99C63703-08C7-4A29-93B8-CFB691C7F225"]))
+        #expect(TidyExecutor.allowed(finding.action.arguments, home: "/Users/me"))
+        try await rule.revalidate(finding, in: f.context(days: 0))
+        let inUse = Data(
+            #"{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-26-0":[{"udid":"F5460FB2-D039-4933-B203-E19958D09F13"}]}}"#
+                .utf8)
+        await #expect(throws: (any Error).self) {
+            try await SimulatorRuntimesRule(runtimes: { runtimes }, devices: { inUse }).revalidate(
+                finding, in: f.context(days: 0))
+        }
         #expect(found.first?.bytes == 8_000_000_000)
         #expect(
             try await SimulatorRuntimesRule(runtimes: { nil }, devices: { devices }).findings(
@@ -430,7 +443,8 @@ struct BreadthRulesTests {
             "unavailable-simulators": [.command], "simulators": [.command],
             "package-manager-caches": [.command],
             "docker-build-cache": [.command], "docker-dangling-images": [.command],
-            "docker-stopped-containers": [.command], "prunable-worktrees": [.pruneWorktrees],
+            "docker-stopped-containers": [.command], "simulator-runtimes": [.command],
+            "prunable-worktrees": [.pruneWorktrees],
             "landed-agent-worktrees": [.removeWorktree], "abandoned-agent-worktrees": [.removeWorktree],
         ]
         for rule in TidyEngine.rules {

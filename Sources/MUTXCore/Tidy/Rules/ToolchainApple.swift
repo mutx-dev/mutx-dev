@@ -47,8 +47,8 @@ struct SimulatorRuntime: Sendable, Hashable {
 }
 
 /// Downloaded simulator runtimes no simulator uses. macOS keeps them in system storage that only simctl and Xcode
-/// remove, so MUTX names the command instead of acting.
-struct SimulatorRuntimesRule: TidyRule {
+/// remove, so MUTX acts through `simctl runtime delete`.
+struct SimulatorRuntimesRule: TidyRule, TidyActionKinds {
     var runtimes: @Sendable () async -> Data? = {
         await SimulatorRuntimesRule.simctl(["runtime", "list", "-j"])
     }
@@ -59,10 +59,11 @@ struct SimulatorRuntimesRule: TidyRule {
     let id = "simulator-runtimes"
     let title = "Unused simulator runtimes"
     let summary =
-        "Downloaded simulator runtimes that no simulator uses and nothing ran for a month. Listed with the command that removes them."
+        "Downloaded simulator runtimes that no simulator uses and nothing ran for a month. Xcode downloads one again when you need it."
     let group = TidyGroup.simulators
     let safety = TidySafety.recoverable
     let defaultHours = 720
+    let actions: Set<TidyAction.Kind> = [.command]
 
     static func simctl(_ arguments: [String]) async -> Data? {
         guard FileManager.default.isExecutableFile(atPath: Toolchain.xcrun),
@@ -76,24 +77,36 @@ struct SimulatorRuntimesRule: TidyRule {
 
     func territory(in context: TidyContext) -> [URL] { [] }
 
-    func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        guard let list = await runtimes(), let devices = await devices() else { return [] }
+    /// Deletable runtimes that no simulator uses and that last ran before the rule's cutoff.
+    private func unused(in context: TidyContext) async throws -> [SimulatorRuntime]? {
+        guard let list = await runtimes(), let devices = await devices() else { return nil }
         let used = try SimulatorRuntime.used(devices)
         let cutoff = Toolchain.cutoff(self, context)
         return try SimulatorRuntime.parse(list).filter {
             $0.deletable && !used.contains($0.runtime) && ($0.lastUsed.map { $0 <= cutoff } ?? true)
-        }.map { runtime in
+        }
+    }
+
+    func findings(in context: TidyContext) async throws -> [TidyFinding] {
+        try await (unused(in: context) ?? []).map { runtime in
             TidyFinding(
                 rule: id, path: nil, title: "\(runtime.platform) \(runtime.version) (\(runtime.build))",
                 detail:
-                    "No simulator uses this runtime\(runtime.lastUsed.map { " and it last ran \(Toolchain.days(since: $0, context)) days ago" } ?? ""). Remove it in Xcode’s Components settings or with xcrun simctl runtime delete \(runtime.identifier). Xcode downloads it again.",
+                    "No simulator uses this runtime\(runtime.lastUsed.map { " and it last ran \(Toolchain.days(since: $0, context)) days ago" } ?? ""). MUTX removes it with simctl runtime delete; Xcode downloads it again when you need it.",
                 bytes: runtime.bytes, lastActivity: runtime.lastUsed, owner: "Simulator",
-                action: TidyAction(.report, [runtime.identifier]), fingerprint: runtime.identifier)
+                action: TidyAction(
+                    .command, [Toolchain.xcrun, "simctl", "runtime", "delete", runtime.identifier]),
+                fingerprint: runtime.identifier)
         }
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
-        throw Failure("MUTX only reports this; it never acts on it.")
+        guard let runtimes = try await unused(in: context) else {
+            throw Failure("Couldn’t list simulator runtimes.")
+        }
+        guard runtimes.contains(where: { $0.identifier == finding.fingerprint }) else {
+            throw Failure("A simulator uses this runtime now, or it ran recently.")
+        }
     }
 }
 

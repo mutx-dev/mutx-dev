@@ -121,7 +121,7 @@ Every shipped rule, in the order the engine runs them. **Idle** is the default i
 | `docker-build-cache` | recoverable | review | 7 d | command | Docker's build cache older than a week. Images, containers and volumes stay. |
 | `homebrew-cache` | regenerable | automatic | 30 d | trash | Bottles and sources Homebrew downloaded more than a month ago. |
 | `homebrew-old-versions` | recoverable | review | 7 d | trash | Formula versions a newer installed version replaced, as brew cleanup would remove. Never the version in use, a linked or pinned one. |
-| `simulator-runtimes` | recoverable | review | 30 d | report | Downloaded simulator runtimes that no simulator uses and nothing ran for a month. Listed with the command that removes them. |
+| `simulator-runtimes` | recoverable | review | 30 d | `simctl runtime delete` | Downloaded simulator runtimes that no simulator uses and nothing ran for a month. Xcode downloads one again when you need it. |
 | `old-xcode-apps` | recoverable | review | 30 d | trash | Copies of Xcode older than another one installed, not selected with xcode-select and unused for a month. |
 | `android-system-images` | recoverable | review | 30 d | trash | Emulator system images in the Android SDK that no virtual device uses, unused for a month. |
 | `docker-dangling-images` | recoverable | review | 7 d | command | Docker images with no tag, created more than a week ago. Docker keeps any a container uses. |
@@ -151,7 +151,7 @@ Checked on 2026-12-13 against the sources of [kondo](https://github.com/tbilling
 |---|---|
 | Project build and dependency folders (kondo, npkill, Mole `purge`) | `idle-dependencies`, `build-caches`. Not `build`, `bin`, `obj`, `vendor`, `deps` or Unity and Unreal folders: the names are too generic to tell from source. |
 | Xcode DerivedData, DeviceSupport, Archives, documentation cache (DevCleaner, Mole, CleanMyMac) | `xcode-derived-data`, `xcode-device-support`, `xcode-archives` (review only), `xcode-caches` |
-| Simulators and runtimes (`simctl delete unavailable`, `simctl runtime delete`, Mole) | `unavailable-simulators`, `simulators`, `simulator-runtimes` (report: only simctl removes runtimes) |
+| Simulators and runtimes (`simctl delete unavailable`, `simctl runtime delete`, Mole) | `unavailable-simulators`, `simulators`, `simulator-runtimes` (through `simctl runtime delete`) |
 | `brew cleanup`: old kegs, downloads, logs | `homebrew-old-versions`, `homebrew-cache`, Homebrew logs in `dev-tool-logs`. Old cask versions stay. |
 | `docker system prune`: build cache, dangling images, stopped containers, volumes | `docker-build-cache`, `docker-dangling-images`, `docker-stopped-containers` (review only), `docker-volumes` (report). Networks hold no space. |
 | Package caches: npm, pnpm, Yarn, Bun, pip, uv, Poetry, PDM, conda, Cargo, Go, Gradle, Maven, CocoaPods, Composer, SwiftPM, pre-commit (Mole, CleanMyMac) | `package-manager-caches`, `download-caches`, `app-caches`. Go modules, Maven, pnpm's store, Dart's pub cache, NuGet and Coursier are reported, because builds read them in place. |
@@ -189,7 +189,7 @@ Some folders macOS denies to every app, such as `$TMPDIR/TemporaryItems`. Granti
 
 `mutx --coverage [--json]` prints the same report. It reads metadata only.
 
-Rules that explain without acting (`.report` findings) list what they keep with its size: `local-models` (LM Studio, Ollama, Hugging Face, PyTorch, Whisper), `vm-disks` (Claude's VM bundle, OrbStack, Colima, Lima, Tart), `installed-toolchains` (rustup toolchains other than the default, uv, pipx, pnpm, Go modules, editor extensions, agent runtimes) and `agent-app-data` (agent histories and app profiles). Each names the vendor's own way to shrink it. `simulator-runtimes` and `docker-volumes` report the same way. Reports never count toward pending bytes. `app-caches` (browser-engine and compiler caches of agent and editor apps, a week idle with the app closed), `download-caches` (pip, Bun, Deno, Yarn, CocoaPods, Cargo, Gradle, SwiftPM, Poetry, PDM, Composer, conda and app update downloads, a month idle) and `agent-app-logs` (the Codex and Claude apps' logs) act.
+Rules that explain without acting (`.report` findings) list what they keep with its size: `local-models` (LM Studio, Ollama, Hugging Face, PyTorch, Whisper), `vm-disks` (Claude's VM bundle, OrbStack, Colima, Lima, Tart), `installed-toolchains` (rustup toolchains other than the default, uv, pipx, pnpm, Go modules, editor extensions, agent runtimes) and `agent-app-data` (agent histories and app profiles). Each names the vendor's own way to shrink it. `docker-volumes` reports the same way. Reports never count toward pending bytes. `app-caches` (browser-engine and compiler caches of agent and editor apps, a week idle with the app closed), `download-caches` (pip, Bun, Deno, Yarn, CocoaPods, Cargo, Gradle, SwiftPM, Poetry, PDM, Composer, conda and app update downloads, a month idle) and `agent-app-logs` (the Codex and Claude apps' logs) act.
 
 ### Temporary folders on macOS
 
