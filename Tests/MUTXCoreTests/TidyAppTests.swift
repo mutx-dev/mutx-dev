@@ -1,5 +1,7 @@
 import Foundation
+import Observation
 import Testing
+import os
 @testable import MUTX
 @testable import MUTXCore
 
@@ -277,9 +279,17 @@ struct TidyModelTests {
         #expect(model.space.count == 1 && model.free != nil)
         #expect(defaults.data(forKey: "tidy.space") != nil)
         defaults.removeObject(forKey: "tidy.space")
+        let redraws = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = model.free
+        } onChange: {
+            redraws.withLock { $0 += 1 }
+        }
         model.sampleSpace()
         #expect(model.space.count == 1)
         #expect(defaults.data(forKey: "tidy.space") == nil)
+        // A few bytes either way doesn't change what the readouts show, so nothing redraws.
+        #expect(redraws.withLock { $0 } == 0)
     }
 
     @Test func undoAndRedoGoThroughTheWindowsUndoManager() async throws {

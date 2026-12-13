@@ -388,7 +388,9 @@ final class TidyModel {
         let total = values?.volumeTotalCapacity.map(Int64.init)
         if capacity != total { capacity = total }
         guard let available = values?.volumeAvailableCapacity.map(Int64.init) else { return }
-        if free != available { free = available }
+        // Free space moves by a few bytes every minute. Publishing only what the readouts can show keeps the
+        // menu bar label and an open window from redrawing for nothing.
+        if free.map(Readout.size) != Readout.size(available) { free = available }
         // The chart keeps one sample an hour. Rewriting three months of samples every minute only moved its last
         // point, so a new sample is taken, and saved, once each hour.
         let now = Date.now

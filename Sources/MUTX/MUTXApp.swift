@@ -29,8 +29,10 @@ struct MUTXApp: App {
 
     var body: some Scene {
         Window("MUTX", id: "main") {
-            Root().environment(studio).environment(monitor).environment(tidy).environment(lifecycle.permissions)
-                .preferredColorScheme(colorScheme)
+            MainWindow().environment(studio).environment(monitor).environment(tidy).environment(
+                lifecycle.permissions
+            )
+            .preferredColorScheme(colorScheme)
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
@@ -185,7 +187,15 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
         tidy.alerts = { [monitor] in monitor.options?.alerts == true }
     }
 
+    /// A login launch belongs in the menu bar; a window would interrupt the person signing in. Launching with
+    /// `--args -launchInMenuBar YES` starts the same way, which `Tools/budget.sh` uses to measure a closed window.
+    private(set) static var startsInMenuBar = false
+
     func applicationWillFinishLaunching(_ notification: Notification) {
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        let login = event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        Self.startsInMenuBar =
+            monitor.menuBarEnabled && (login || UserDefaults.standard.bool(forKey: "launchInMenuBar"))
         let dock = UserDefaults.standard.object(forKey: "app.dock") as? Bool ?? true
         if !dock && monitor.menuBarEnabled { NSApp.setActivationPolicy(.accessory) }
     }
@@ -201,11 +211,7 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
         }
         activeChanged()
         Task { await permissions.refresh() }
-        // A login launch belongs in the menu bar; a window would interrupt the person signing in.
-        let event = NSAppleEventManager.shared().currentAppleEvent
-        if monitor.menuBarEnabled,
-            event?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
-        {
+        if Self.startsInMenuBar {
             // Matched by role, not identifier: the status item's window can't become main, the app window can.
             DispatchQueue.main.async {
                 NSApp.windows.filter { $0.canBecomeMain && !($0 is NSPanel) }.forEach { $0.close() }
@@ -237,13 +243,79 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     }
 }
 
+/// SwiftUI keeps a closed `Window` scene's view graph alive (about 20 MB for Root) and sends no
+/// `onDisappear`, so the window drops its content when it closes and rebuilds it when it is shown again.
+private struct MainWindow: View {
+    @Environment(Studio.self) private var studio
+    @State private var shown = !Lifecycle.startsInMenuBar
+    @State private var started = false
+
+    var body: some View {
+        ZStack {
+            Ink.paper
+            if shown { Root() }
+        }
+        .background(Visibility { shown = $0 })
+        .onOpenURL { url in
+            guard url.isFileURL, !studio.running else { return }
+            studio.open(url)
+        }
+        .onAppear {
+            guard !started else { return }
+            started = true
+            if CommandLine.arguments.contains("--sample") {
+                studio.open()
+            } else if !studio.opening && studio.repository == nil {
+                studio.showingWorkspace = studio.catalog.configured
+            }
+        }
+    }
+}
+
+/// Reports `false` when the hosting window closes and `true` when it is ordered in again. Minimizing or hiding
+/// keeps the content.
+private struct Visibility: NSViewRepresentable {
+    let changed: (Bool) -> Void
+
+    func makeNSView(context: Context) -> Watcher { Watcher(changed: changed) }
+    func updateNSView(_ view: Watcher, context: Context) {}
+
+    final class Watcher: NSView {
+        let changed: (Bool) -> Void
+        private var observation: NSKeyValueObservation?
+        private var closing: NSObjectProtocol?
+
+        init(changed: @escaping (Bool) -> Void) {
+            self.changed = changed
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            closing.map(NotificationCenter.default.removeObserver)
+            closing = nil
+            guard let window else { return observation = nil }
+            observation = window.observe(\.isVisible) { [weak self] window, _ in
+                guard window.isVisible else { return }
+                DispatchQueue.main.async { self?.changed(true) }
+            }
+            closing = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.changed(false) }
+            }
+        }
+    }
+}
+
 private struct Root: View {
     @Environment(Studio.self) private var studio
     @Environment(Monitor.self) private var monitor
     @AppStorage("tidy.onboarded") private var onboarded = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dropTarget = false
-    @State private var started = false
 
     var body: some View {
         @Bindable var studio = studio
@@ -302,10 +374,6 @@ private struct Root: View {
         } isTargeted: {
             dropTarget = $0
         }
-        .onOpenURL { url in
-            guard url.isFileURL, !studio.running else { return }
-            studio.open(url)
-        }
         .sheet(item: $studio.sheet) { item in
             switch item {
             case .setup: WorkspaceSetup(catalog: studio.catalog)
@@ -330,15 +398,6 @@ private struct Root: View {
             Button("OK") { studio.error = nil }
         } message: {
             Text(studio.error ?? "")
-        }
-        .onAppear {
-            guard !started else { return }
-            started = true
-            if CommandLine.arguments.contains("--sample") {
-                studio.open()
-            } else if !studio.opening && studio.repository == nil {
-                studio.showingWorkspace = studio.catalog.configured
-            }
         }
     }
 }
