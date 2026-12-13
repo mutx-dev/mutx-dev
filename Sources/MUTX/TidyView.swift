@@ -1023,7 +1023,7 @@ private struct ActivityPanel: View {
                 )
                 .help(entry.original)
                 Text(
-                    [TidyEngine.rule(entry.rule)?.title ?? entry.rule, entry.state.label].joined(
+                    [TidyEngine.rule(entry.rule)?.title ?? entry.rule, entry.label].joined(
                         separator: " · ")
                 ).font(.system(size: 11)).foregroundStyle(Ink.muted)
                 if let restore = entry.restore, entry.state == .removed {
@@ -1111,7 +1111,7 @@ struct CleanupReportView: View {
                 Text(
                     [
                         (entry.original as NSString).abbreviatingWithTildeInPath,
-                        TidyEngine.rule(entry.rule)?.title ?? entry.rule, entry.state.label,
+                        TidyEngine.rule(entry.rule)?.title ?? entry.rule, entry.label,
                     ].joined(separator: " · ")
                 )
                 .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
@@ -1254,7 +1254,21 @@ extension TidyAction {
         case .pruneWorktrees: "Removes Git’s records of worktrees that no longer exist. Files aren’t touched."
         case .command:
             "Runs \(arguments.first.map { ($0 as NSString).lastPathComponent } ?? "a vendor tool") with fixed arguments."
+        case .system:
+            "MUTX’s system helper checks it again as root and moves it to a holding folder. Undo puts it back; after the grace period the helper deletes it."
         case .report: "Nothing. It’s listed so you know about it."
+        }
+    }
+}
+
+extension TidyEntry {
+    /// Held system items have no Trash: they wait in the helper's holding folder.
+    var label: String {
+        guard held else { return state.label }
+        switch state {
+        case .trashed: return "Held by MUTX"
+        case .purged: return "Deleted after the grace period"
+        default: return state.label
         }
     }
 }

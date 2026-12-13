@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import MUTXSystem
 
 /// Declares which action kinds a rule's findings may carry. The executor refuses any other kind, so a plan can't pair
 /// a rule with an action it never proposes. Rules that don't conform may only trash.
@@ -27,6 +28,8 @@ struct TidyExecutor: Sendable {
     }
     /// The time idle checks and plan age compare against.
     var clock: @Sendable () -> Date = { Date() }
+    /// The root helper that acts on `.system` findings.
+    let helper: any SystemHelping
     /// The data volume's free and purgeable space, recorded before and after acting and purging.
     var space: @Sendable (URL) -> VolumeSpace? = { VolumeSpace.current(at: $0) }
 
@@ -39,10 +42,15 @@ struct TidyExecutor: Sendable {
     /// A worktree folder younger than this may still be in the middle of being set up.
     static let youngSeconds: TimeInterval = 3600
 
-    init(rules: [any TidyRule] = TidyEngine.rules, directory: URL = TidyJournal.directory) {
+    init(
+        rules: [any TidyRule] = TidyEngine.rules, directory: URL = TidyJournal.directory,
+        helper: any SystemHelping = SystemHelperClient.live
+    ) {
         self.rules = rules
         self.directory = directory
-        journal = directory == TidyJournal.directory ? .shared : TidyJournal(directory: directory)
+        self.helper = helper
+        journal =
+            directory == TidyJournal.directory ? .shared : TidyJournal(directory: directory, helper: helper)
     }
 
     /// Survey, then act on every automatic finding without asking. Purges expired grace items first.
@@ -75,6 +83,8 @@ struct TidyExecutor: Sendable {
                 run = await act(
                     TidyPlan(findings: automatic, created: context.now), run, attended: false, context)
             } else {
+                // The helper's holding folder has no Trash to empty by hand, so its grace runs out either way.
+                _ = await journal.purge(graceHours: context.policy.graceHours, now: clock(), heldOnly: true)
                 run.skipped = [.init(finding: "", reason: "Automatic tidying is off.")]
                 run.finished = Date()
             }
@@ -255,8 +265,10 @@ struct TidyExecutor: Sendable {
             throw Failure("The rule \(rule.id) doesn’t propose this kind of action.")
         }
         if let url = finding.url {
-            if let reason = context.blocker(for: url) { throw Failure(reason) }
-            if kind == .trash || kind == .removeWorktree {
+            if let reason = kind == .system ? context.systemBlocker(for: url) : context.blocker(for: url) {
+                throw Failure(reason)
+            }
+            if kind == .trash || kind == .removeWorktree || kind == .system {
                 guard Self.inside(url, rule.territory(in: context)) else {
                     throw Failure("It’s outside the folders the rule \(rule.id) looks after.")
                 }
@@ -379,6 +391,25 @@ struct TidyExecutor: Sendable {
                 }
             } catch { throw Attempted(underlying: error) }
             return (entry(.removed, original: Self.original(finding)), nil, nil)
+        case .system:
+            let arguments = finding.action.arguments
+            guard let url = finding.url, arguments.count == 1,
+                let cleanup = SystemCleanup(rawValue: arguments[0])
+            else { throw Failure("The system finding is incomplete.") }
+            try Fingerprint.verify(url, finding.fingerprint)
+            // No target: the item goes to the helper's holding folder, whose manifest records it, not to Trash.
+            try await intend()
+            let request = SystemHoldRequest(
+                id: id, run: run, cleanup: cleanup, path: url.path, fingerprint: finding.fingerprint,
+                hours: hours)
+            do {
+                let held = try await helper.hold(request)
+                return (entry(.trashed, original: url.path, trashed: held.held), nil, nil)
+            } catch let refusal as SystemRefusal {
+                // The helper checked again and changed nothing.
+                try? await journal.settle(id, reason: refusal.message, failed: false)
+                throw Failure(refusal.message)
+            } catch { throw Attempted(underlying: error) }
         case .report:
             throw Failure("Shown for coverage only. Nothing to do.")
         }

@@ -354,12 +354,15 @@ struct Tidier: Sendable {
             "unreadable": report.unreadable, "unreadableOmitted": report.unreadableOmitted,
             "systemProtected": report.systemProtected, "rootOnly": report.rootOnly,
             "sharedLinks": report.sharedLinks,
-            "privileged": report.privileged.map { sizes -> Any in
-                [
-                    "date": Self.stamp(sizes.date), "snapshots": sizes.snapshots.map { $0 as Any } ?? NSNull(),
-                    "areas": sizes.areas.map { ["path": $0.path, "bytes": $0.bytes] },
-                ]
+            "privileged": report.privileged.map { areas -> Any in
+                areas.map {
+                    [
+                        "area": $0.area, "title": $0.title, "path": $0.path, "bytes": $0.bytes,
+                        "complete": $0.complete,
+                    ] as [String: Any]
+                }
             } ?? NSNull(),
+            "privilegedBytes": report.privilegedBytes.map { $0 as Any } ?? NSNull(),
         ]
         let percent = { (ratio: Double) in "\(Int((ratio * 1000).rounded()) / 10)%" }
         var lines = [

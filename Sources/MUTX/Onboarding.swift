@@ -264,6 +264,8 @@ struct Onboarding: View {
                             ? .action("Approve in Login Items")
                             : permissions.login == .enabled ? .done("On") : .toggle($login)
                 ) { SMAppService.openSystemSettingsLoginItems() }
+                Line()
+                SystemAccessRows()
             }
             if let problem = permissions.problem {
                 ReportMessage(message: problem, icon: "exclamationmark.triangle")

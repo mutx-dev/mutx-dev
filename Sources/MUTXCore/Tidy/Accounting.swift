@@ -34,43 +34,6 @@ package struct VolumeSpace: Codable, Sendable, Hashable {
     }
 }
 
-/// Sizes of places only root can read, such as `/private/var/db`, Spotlight's store or other users' folders, as a
-/// privileged helper measured them. MUTX itself never runs as root; a report accepts these only for places its own
-/// walk couldn't open, so nothing is counted twice.
-package struct PrivilegedSizes: Codable, Sendable, Equatable {
-    package struct Area: Codable, Sendable, Equatable {
-        /// Absolute physical path.
-        package var path: String
-        /// Allocated bytes, hard links once.
-        package var bytes: Int64
-
-        package init(path: String, bytes: Int64) {
-            self.path = path
-            self.bytes = bytes
-        }
-    }
-
-    package var date: Date
-    package var areas: [Area]
-    /// Bytes only local snapshots of the data volume hold, which deleting them would free. Nil when unknown.
-    package var snapshots: Int64?
-
-    package init(date: Date, areas: [Area], snapshots: Int64? = nil) {
-        self.date = date
-        self.areas = areas
-        self.snapshots = snapshots
-    }
-
-    package var bytes: Int64 { areas.reduce(0) { $0 &+ $1.bytes } }
-}
-
-/// A privileged helper that measures folders MUTX can't open. The coverage report passes the folders its walk
-/// couldn't read and uses what comes back.
-package protocol PrivilegedSizing: Sendable {
-    /// Sizes of `paths`, or nil when no helper is installed or it refuses.
-    func sizes(of paths: [String]) async -> PrivilegedSizes?
-}
-
 /// The APFS container that holds the data volume, from `diskutil apfs list -plist`, which needs no privileges.
 package struct APFSUsage: Sendable, Equatable {
     package struct Volume: Sendable, Equatable {
@@ -187,7 +150,7 @@ package struct Reconciliation: Sendable {
         case measured
         /// Reported by macOS.
         case macOS
-        /// Measured by a privileged helper.
+        /// Measured as root by MUTX’s system helper.
         case helper
         /// What macOS reports less everything measured.
         case remainder
@@ -196,7 +159,7 @@ package struct Reconciliation: Sendable {
             switch self {
             case .measured: "measured"
             case .macOS: "reported by macOS"
-            case .helper: "privileged helper"
+            case .helper: "system helper"
             case .remainder: "remainder"
             }
         }
@@ -258,7 +221,7 @@ package struct Reconciliation: Sendable {
 
     package init(
         usage: APFSUsage, used: Int64, purgeable: Int64?, drift: Int64, measured: Measured,
-        privileged: PrivilegedSizes?, unreadable: Int
+        privileged: Int64?, unreadable: Int
     ) {
         self.used = used
         self.drift = drift
@@ -295,16 +258,11 @@ package struct Reconciliation: Sendable {
         if let privileged {
             lines.append(
                 Line(
-                    id: "privileged", title: "Root-only folders", bytes: privileged.bytes, source: .helper,
-                    detail: "Folders only root can read, measured by MUTX’s privileged helper."))
-            accounted += privileged.bytes
-            if let snapshots = privileged.snapshots {
-                lines.append(
-                    Line(
-                        id: "snapshots", title: "Local snapshots", bytes: snapshots, source: .helper,
-                        detail: "Bytes only the data volume’s local snapshots hold."))
-                accounted += snapshots
-            }
+                    id: "privileged", title: "Root-only folders", bytes: privileged, source: .helper,
+                    detail:
+                        "What MUTX’s system helper measured as root in system areas, beyond what the walk could read "
+                        + "there."))
+            accounted += privileged
         }
         let left = data - accounted
         let snapshotNote =

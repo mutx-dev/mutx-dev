@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import MUTXSystem
 
 /// Persistent record of every run and every item acted on, at `journal.jsonl` in its directory.
 ///
@@ -109,9 +110,13 @@ package actor TidyJournal {
         let identity: Identity?
         let unattended: Bool
         let admin: Admin?
+        /// In the system helper's holding folder, which only the helper can reach.
+        var held: Bool { identity == nil && entry.held }
     }
 
     package let directory: URL
+    /// Puts back and purges held items.
+    private let helper: any SystemHelping
     private var file: URL { directory.appending(path: "journal.jsonl") }
     private var offset: off_t = 0
     private var runIDs: [String] = []
@@ -121,8 +126,9 @@ package actor TidyJournal {
     private var intents: [String: [Intent]] = [:]
     private var outcomes: [String: Outcome] = [:]
 
-    package init(directory: URL = TidyJournal.directory) {
+    package init(directory: URL = TidyJournal.directory, helper: any SystemHelping = SystemHelperClient.live) {
         self.directory = directory
+        self.helper = helper
     }
 
     /// Completed and interrupted runs, newest first, each with the current state of its entries.
@@ -154,6 +160,12 @@ package actor TidyJournal {
     /// the worktree, then `git worktree repair` relinks them.
     package func restore(_ entry: TidyEntry) async throws {
         refresh()
+        if let item = items[entry.id], item.entry.state == .trashed, item.held {
+            // The helper checks the held item and its original folder by identity and never replaces anything.
+            try await helper.restore(entry.id)
+            try append(Line(change: Change(id: entry.id, state: .restored, date: Date())))
+            return
+        }
         guard let item = items[entry.id], item.entry.state == .trashed, let trashed = item.entry.trashed,
             let identity = item.identity
         else { throw Failure("Only items MUTX moved to Trash and hasn’t emptied can be put back.") }
@@ -224,16 +236,30 @@ package actor TidyJournal {
     /// unattended runs, verified by identity. Items a person trashed after review stay until they empty Trash.
     /// A worktree's Git folder goes with it, which is what `git worktree prune` would have done. Returns how many
     /// items went and what they promised to free when they were trashed.
-    package func purge(graceHours: Int, now: Date) async -> (items: Int, promised: Int64) {
+    ///
+    /// Held system items are purged after the grace period whoever approved them: there is no Trash to empty by
+    /// hand. With `heldOnly`, Trash is left alone.
+    package func purge(graceHours: Int, now: Date, heldOnly: Bool = false) async -> (
+        items: Int, promised: Int64
+    ) {
         guard graceHours > 0 else { return (0, 0) }
         refresh()
         let cutoff = now.addingTimeInterval(-Double(graceHours) * 3600)
         var purged = 0
         var bytes: Int64 = 0
         for id in itemIDs {
-            guard let item = items[id], item.unattended, item.entry.state == .trashed,
-                item.entry.date <= cutoff,
-                let trashed = item.entry.trashed, let identity = item.identity,
+            guard let item = items[id], item.entry.state == .trashed, item.entry.date <= cutoff else {
+                continue
+            }
+            if item.held {
+                guard (try? await helper.purge(id, graceHours: graceHours)) != nil,
+                    (try? append(Line(change: Change(id: id, state: .purged, date: now)))) != nil
+                else { continue }
+                purged += 1
+                bytes &+= item.entry.promised
+                continue
+            }
+            guard !heldOnly, item.unattended, let trashed = item.entry.trashed, let identity = item.identity,
                 Self.remove(URL(filePath: trashed), identity)
             else { continue }
             if let admin = item.admin, let trashed = admin.trashed, let identity = admin.identity {

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import MUTXSystem
 
 /// Whether this process has Full Disk Access, read from files only that permission opens. Opening them fails with
 /// EPERM and never shows a prompt, and the answer changes as soon as the person flips the switch in System Settings.
@@ -106,8 +107,10 @@ package struct CoverageReport: Sendable {
     package let rootOnly: [String]
     /// Bytes of hard-linked files found again through another link. `measured` counts each file once.
     package let sharedLinks: Int64
-    /// What a privileged helper measured in places the walk couldn't open. Nil without a helper.
-    package let privileged: PrivilegedSizes?
+    /// What MUTX's root helper measured, outermost areas only. Nil when the helper is off or didn't answer.
+    package let privileged: [SystemMeasurement]?
+    /// Bytes the helper found beyond what the walk measured in the same places. Nil without the helper.
+    package let privilegedBytes: Int64?
     /// How the categories add up to `used`. Nil when macOS's volume figures couldn't be read.
     package let reconciliation: Reconciliation?
 
@@ -116,7 +119,7 @@ package struct CoverageReport: Sendable {
         personal: Int64 = 0, system: Int64 = 0, areas: [Area], unexplained: [Area] = [], unreadable: [String],
         unreadableOmitted: Int = 0, systemProtected: [String] = [], fullDiskAccess: Bool = true,
         complete: Bool = true, rootOnly: [String] = [], sharedLinks: Int64 = 0,
-        privileged: PrivilegedSizes? = nil,
+        privileged: [SystemMeasurement]? = nil, privilegedBytes: Int64? = nil,
         reconciliation: Reconciliation? = nil
     ) {
         self.date = date
@@ -137,6 +140,7 @@ package struct CoverageReport: Sendable {
         self.rootOnly = rootOnly
         self.sharedLinks = sharedLinks
         self.privileged = privileged
+        self.privilegedBytes = privilegedBytes
         self.reconciliation = reconciliation
     }
 
@@ -153,14 +157,14 @@ package struct CoverageReport: Sendable {
 
     /// Measure the whole data volume (one file system, no symlinks), then attribute areas to rule territories and
     /// categories, and reconcile the totals with macOS's own figures. Without Full Disk Access, folders whose reading
-    /// would show a privacy prompt are skipped and listed as unreadable, so a scan never prompts. `privileged`, when
-    /// given, is asked for the sizes of folders the walk couldn't open.
+    /// would show a privacy prompt are skipped and listed as unreadable, so a scan never prompts. When the root
+    /// helper is on, its sizes of root-only areas fill in what the walk couldn't read.
     package static func measure(
-        _ context: TidyContext, rules: [any TidyRule], privileged: (any PrivilegedSizing)? = nil
+        _ context: TidyContext, rules: [any TidyRule], helper: (any SystemHelping)? = SystemHelperClient.live
     ) async throws -> CoverageReport {
         try await measure(
             context, rules: rules, shared: URL(filePath: "/private/tmp"),
-            fullDiskAccess: hasFullDiskAccess(home: context.home), system: nil, privileged: privileged,
+            fullDiskAccess: hasFullDiskAccess(home: context.home), system: nil, helper: helper,
             volumes: { await APFSUsage.current(for: $0) })
     }
 
@@ -200,9 +204,11 @@ package struct CoverageReport: Sendable {
     static func measure(
         _ context: TidyContext, rules: [any TidyRule], shared: URL, fullDiskAccess: Bool,
         system: [String]? = [],
-        privileged: (any PrivilegedSizing)? = nil, volumes: (@Sendable (URL) async -> APFSUsage?)? = nil
+        helper: (any SystemHelping)? = nil, volumes: (@Sendable (URL) async -> APFSUsage?)? = nil
     ) async throws -> CoverageReport {
         let before = VolumeSpace.current(at: context.home)
+        // The helper walks its areas as root while the index comes up to date.
+        async let helped = measurements(from: helper)
         // The index comes up to date on its own thread while the rules name their territories.
         let scope = DiskIndexScope(
             home: context.home, temporary: context.temporary, shared: shared, fullDiskAccess: fullDiskAccess,
@@ -255,15 +261,8 @@ package struct CoverageReport: Sendable {
         let rootOnly = shallowest(found.refused)
         let systemProtected = Array(found.systemProtected.sorted().prefix(100))
 
-        // Only sizes of places the walk didn't measure count, so nothing is counted twice.
-        var accepted: PrivilegedSizes?
-        if let privileged, !rootOnly.isEmpty,
-            let sizes = await privileged.sizes(of: Array(rootOnly.prefix(2_000)))
-        {
-            accepted = PrivilegedSizes(
-                date: sizes.date, areas: sizes.areas.filter { index.unmeasured($0.path) },
-                snapshots: sizes.snapshots)
-        }
+        let privileged = await helped.map(outermost)
+        let privilegedBytes = privileged.map { beyond($0, index: index) }
         try Task.checkCancellation()
         let usage = await volumes?(context.home)
         let after = VolumeSpace.current(at: context.home)
@@ -276,7 +275,7 @@ package struct CoverageReport: Sendable {
                     measured: .init(
                         explained: totals.explained, project: totals.project, personal: totals.personal,
                         system: totals.system, unexplained: totals.unexplained),
-                    privileged: accepted, unreadable: rootOnly.count)
+                    privileged: privilegedBytes, unreadable: rootOnly.count)
             }
         }
         return CoverageReport(
@@ -286,8 +285,28 @@ package struct CoverageReport: Sendable {
             areas: all.prefix(60).map(area), unexplained: Array(unexplained),
             unreadable: Array(unreadable.prefix(50)), unreadableOmitted: max(0, unreadable.count - 50),
             systemProtected: systemProtected, fullDiskAccess: fullDiskAccess, complete: !found.deep,
-            rootOnly: Array(rootOnly.prefix(2_000)), sharedLinks: found.sharedLinks, privileged: accepted,
-            reconciliation: reconciliation)
+            rootOnly: Array(rootOnly.prefix(2_000)), sharedLinks: found.sharedLinks, privileged: privileged,
+            privilegedBytes: privilegedBytes, reconciliation: reconciliation)
+    }
+
+    private static func measurements(from helper: (any SystemHelping)?) async -> [SystemMeasurement]? {
+        guard let helper, helper.available else { return nil }
+        return try? await helper.measure()
+    }
+
+    /// The areas no other measured area contains, so each byte is counted once.
+    static func outermost(_ measurements: [SystemMeasurement]) -> [SystemMeasurement] {
+        let areas = Set(measurements.map(\.area))
+        return measurements.filter { $0.parent.map { !areas.contains($0) } ?? true }
+    }
+
+    /// Bytes the helper measured beyond the walk: in each area, its total less what the walk read there. Other
+    /// accounts' temporary folders are wholly beyond it, and the walk's own temporary folder sits in the same parent.
+    static func beyond(_ measurements: [SystemMeasurement], index: DiskIndex) -> Int64 {
+        measurements.reduce(0) { total, area in
+            let walked = area.area == "other-accounts-temporary" ? 0 : index.measuredBytes(under: area.path)
+            return total &+ max(0, area.bytes - walked)
+        }
     }
 
     /// Paths shallowest first, each dropped when a kept path holds it.
@@ -341,17 +360,20 @@ extension Array {
 extension DiskIndex {
     /// True when the index holds no bytes for `path`: it lies outside every root, or in or under a folder the walk
     /// never opened.
-    func unmeasured(_ path: String) -> Bool {
-        switch locate(path) {
-        case .outside: return true
-        case .within(let record), .exact(let record):
-            var current = record
-            while current >= 0 {
-                if records[Int(current)].flags & (Flag.unopened | Flag.refused) != 0 { return true }
-                current = records[Int(current)].parent
+    /// Bytes the walk recorded at and under `path`, each hard-linked file once. Zero when no record is there.
+    func measuredBytes(under path: String) -> Int64 {
+        guard case .exact(let record) = locate(path) else { return 0 }
+        let start = Int(record)
+        var total: Int64 = 0
+        var seen = Set<UInt64>()
+        for record in records[start..<start + Int(records[start].size)] {
+            total &+= record.ownedBytes &+ record.foreignBytes
+            for link in links[Int(record.linkStart)..<Int(record.linkStart + record.linkCount)]
+            where seen.insert(link.inode).inserted {
+                total &+= link.bytes
             }
-            return false
         }
+        return total
     }
 }
 

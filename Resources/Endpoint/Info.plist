@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>en</string>
+    <key>CFBundleDisplayName</key><string>MUTX Endpoint Security</string>
+    <key>CFBundleExecutable</key><string>dev.mutx.desktop.endpoint</string>
+    <key>CFBundleIdentifier</key><string>dev.mutx.desktop.endpoint</string>
+    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+    <key>CFBundleName</key><string>MUTX Endpoint Security</string>
+    <key>CFBundlePackageType</key><string>SYSX</string>
+    <key>CFBundleShortVersionString</key><string>0</string>
+    <key>CFBundleVersion</key><string>0</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>NSHumanReadableCopyright</key><string>© 2026 MUTX</string>
+    <key>NSSystemExtensionUsageDescription</key><string>Shows which coding agent wrote which files, so MUTX can tell you where disk space went. It only observes file changes, and nothing leaves your Mac.</string>
+</dict>
+</plist>

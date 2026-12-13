@@ -54,6 +54,7 @@ A finding qualifies only if all of these hold:
 - `removeWorktree`: for a clean linked worktree. At plan time MUTX records its commit, branch and a hash of `git status`. Just before acting, under a per-repository lock, it recomputes them, and it refuses if anything changed or Git is mid-operation. It then moves the folder to Trash, then Git's record of the worktree, but only if a dry-run prune lists exactly that entry. It never runs a real prune, `git clean` or `--force`. Undo puts the record back, then the folder, then runs `git worktree repair`.
 - `pruneWorktrees`: removes admin data only.
 - `command`: a short allowlist of vendor commands, such as `xcrun simctl delete <udid>`.
+- `system`: a root-owned item that the optional system helper checks again as root and moves into its holding folder. See [System areas and Endpoint Security](#system-areas-and-endpoint-security).
 
 **Agent worktrees.** Removal loses only what exists nowhere else, so MUTX keeps a worktree only for that:
 
@@ -66,7 +67,7 @@ Landed worktrees qualify after 24 idle hours and the rest after a week, or after
 
 **New rules:** a rule an update adds that is `regenerable` joins automatic tidying when the master switch is on, and the app names it. Any other new rule suggests until the person chooses.
 
-**Grace:** items trashed by automatic runs stay in Trash for `policy.graceHours` (72 by default). After that, MUTX permanently removes only the items it moved itself, matched by identity. Items a person trashed after review stay until the person empties Trash.
+**Grace:** items trashed by automatic runs stay in Trash for `policy.graceHours` (72 by default). After that, MUTX permanently removes only the items it moved itself, matched by identity. Items a person trashed after review stay until the person empties Trash. Items the system helper holds have no Trash to empty, so they are deleted after the grace period whoever approved them, even with automatic tidying off.
 
 **Corrections:** MUTX learns from the person without a model. Putting back an item a rule removed (Undo, `mutx --undo`), or protecting a path a rule found in the last survey, records a correction for that rule in `policy.json` under `corrections`, with the item, its scope and the date. The scope is the item's folder, or for worktree removals the repository (its common Git directory). Corrections only ever make a rule ask first:
 
@@ -140,6 +141,14 @@ Every shipped rule, in the order the engine runs them. **Idle** is the default i
 | `vm-disks` | irreplaceable | review | — | report | Disk images of agent sandboxes and container VMs, with each vendor's own way to shrink them. |
 | `installed-toolchains` | recoverable | review | — | report | Language runtimes, CLI tools, editor extensions and agent runtimes. Listed for their size. |
 | `agent-app-data` | irreplaceable | review | — | report | History, state and plugin data of coding agents and their apps. Listed for their size; the apps manage them. |
+| `system-installers` | recoverable | review | 30 d | system | Install macOS apps in /Applications for a macOS older than the one running. |
+| `system-simulator-caches` | regenerable | review | 7 d | system | Simulator caches in /Library/Developer/CoreSimulator built for an earlier macOS build. |
+| `system-simulator-runtimes` | recoverable | review | 30 d | system | Simulator runtimes in /Library/Developer that no simulator of any user on this Mac uses. |
+| `system-xcode-copies` | recoverable | review | 30 d | system | Root-owned Xcode copies in /Applications older than the selected Xcode. |
+| `system-library-caches` | regenerable | review | 30 d | system | Entries in /Library/Caches, other than Apple’s, that nothing changed for a month. |
+| `system-areas` | irreplaceable | review | — | report | Sizes of system databases, logs, Spotlight, caches, simulator files, installers and other accounts’ temporary folders. |
+
+The `system-` rules find nothing until the system helper is on, and always ask first, whatever their class.
 
 `idle-dependencies` also knows `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.tox`, `.nox`, `.dart_tool`, `.angular`, `.terraform`, `.zig-cache`, `zig-cache`, `.stack-work`, `dist-newstyle` and `.pixi`, with the same evidence: a tracked manifest beside the folder, Git ignores the folder, and a lockfile where one pins the restore.
 
@@ -159,6 +168,59 @@ Checked on 2026-12-13 against the sources of [kondo](https://github.com/tbilling
 | JetBrains, VS Code and Electron app caches and logs (Mole, CleanMyMac) | `ide-caches`, `dev-tool-logs`, `app-caches`, `electron-app-caches` |
 | iOS device backups, crash reports (CleanMyMac) | `ios-backups` (review only), `diagnostic-reports` |
 | Browser caches, mail downloads, language files, app leftovers (CleanMyMac, Pearcleaner, Mole) | Out of scope: not what developer tools or agents leave. |
+
+## System areas and Endpoint Security
+
+Both are optional and off by default. Neither sends anything off the Mac.
+
+### The system helper
+
+Settings → Access → **Measure and tidy system areas** (also on the onboarding permissions step) registers a LaunchDaemon with `SMAppService.daemon(plistName: "dev.mutx.desktop.helper.plist")`. The plist ships in `Contents/Library/LaunchDaemons`; its `BundleProgram` is `Contents/MacOS/MUTXHelper`, a separate executable in the app bundle. macOS asks you to approve it in System Settings → General → Login Items & Extensions. It starts on demand when MUTX connects and exits a minute after the last connection. Turning the switch off deletes held items whose grace ran out, then unregisters it; anything still held waits in the holding folder until you turn it on again.
+
+The helper offers one narrow XPC Mach service, `dev.mutx.desktop.helper`. Every connection must come from MUTX's own signature, `anchor apple generic and identifier "dev.mutx.desktop" and certificate leaf[subject.OU] = "95MRXX25LF"`, which `NSXPCConnection.setCodeSigningRequirement` checks on every message. Debug builds run as `dev.mutx.desktop.debug.helper` and accept only the ad hoc signed debug app (`identifier "dev.mutx.desktop.debug"`), which anyone could imitate, so they are for development only. The app checks the helper's signature the same way. Moving, restoring, purging and the page cache need the connecting user to be an administrator; measuring doesn't.
+
+| Call | What it does |
+|---|---|
+| `version` | The interface version. App and helper from different builds refuse each other. |
+| `measure` | Sizes of root-only areas: `/private/var/db` with `diagnostics` and `uuidtext`, the Spotlight index, `/private/var/log`, `/private/var/vm`, `/Library/Caches`, `/Library/Developer/CoreSimulator`, `/Library/Updates`, each macOS installer app, and other accounts' `/private/var/folders` as one total with a folder count. Sizes only, never names inside. |
+| `candidates` | Root-owned items that pass every check below right now. |
+| `hold(request)` | Moves one item into the holding folder after checking it again. |
+| `restore(id)` | Puts a held item back. |
+| `purge(id, graceHours)` | Deletes a held item after the grace period, never less than a day. |
+| `held` | Items in the holding folder. |
+| `purgePageCache` | Runs `/usr/sbin/purge`, at most every five seconds. Only `mutx --purge-page-cache` calls it, for `COLD=1 Tools/bench.sh`. |
+
+There is no call that runs a command or deletes a path the client names. A hold names one of five cleanups and a path, and the helper decides the rest:
+
+| Cleanup | Folder | Evidence |
+|---|---|---|
+| `installer` | `/Applications` | `Install macOS <name>.app` for a release older than the running macOS. Unknown names are skipped. |
+| `simulatorCache` | `/Library/Developer/CoreSimulator/Caches/dyld` | A folder named for a macOS build other than the running one. |
+| `simulatorRuntime` | `/Library/Developer/CoreSimulator/Profiles/Runtimes` | A `.simruntime` whose identifier no `device.plist` of any user's simulators or test devices names. A device set it can't read keeps every runtime. |
+| `xcode` | `/Applications` | `Xcode*.app` older than the Xcode `xcode-select` picks for the system. The rule also skips the one it picks for you. |
+| `libraryCache` | `/Library/Caches` | Any entry except `com.apple.*` and hidden ones. |
+
+**Checked again as root, every time.** The path is absolute and plain and its folder is exactly the cleanup's folder. The folder opens without following any symbolic link (`O_NOFOLLOW_ANY`) and belongs to root. The item is not a link, belongs to root and is on the same volume. The cleanup's evidence holds. No `.mutx-keep` sits above it and no protected name inside it. Everything inside is readable and unchanged for the cleanup's idle time (30 days, 7 for simulator caches) or the rule's, if longer. No process of any user or of the system holds it: the helper takes its own census of every process's working directory, executable, open and mapped files, and an incomplete census refuses. Its identity still matches the finding's fingerprint.
+
+**Holding, Undo and grace.** The move is one rename on the same volume (`RENAME_EXCL`), through the folder descriptor the checks used, into `/Library/Application Support/MUTX/Held/<run>/<id>/`, which only root can read. The helper writes its own manifest there before and after the move, and MUTX's journal records the held path. Undo asks the helper by id; it moves the item back only while it and its original folder are the ones it recorded, and never replaces anything. After `policy.graceHours` the next tidy run asks the helper to delete it. Nothing root-owned is ever deleted directly. A refusal from the helper changes nothing and isn't counted as a failure.
+
+The rules add your own gates: your protected paths, your process census and your `xcode-select`. Markers inside folders you can't read are the helper's to check.
+
+`kern.maxvnodes` stays as macOS sets it: no measurement here shows MUTX's scans reaching the vnode limit. macOS may refuse to move an app in `/Applications` without App Management permission; the helper then reports the refusal and changes nothing. That path hasn't been exercised as root yet.
+
+### Endpoint Security
+
+`MUTXEndpoint` is a system extension built on Endpoint Security. It is built with every package but embedded only in builds made with an Endpoint Security provisioning profile, because Apple must grant the entitlement first.
+
+It subscribes only to `NOTIFY` events: `CREATE`, `WRITE`, `CLOSE` (modified files only), `RENAME`, `UNLINK`, `TRUNCATE` and `CLONE`, plus `FORK`, `EXEC` and `EXIT` to follow process trees. It never subscribes to `AUTH` events, so it can't block or delay a file operation. It mutes its own process with `es_mute_process`, system targets (`/System`, `/dev`, `/private/var/db`, `/private/var/vm`, `/private/var/log`, Spotlight and FSEvents stores, and `/Library/Application Support/MUTX`) with `ES_MUTE_PATH_TYPE_TARGET_PREFIX`, and system daemons in `/System/Library`, `/usr/libexec` and `/usr/sbin` with `ES_MUTE_PATH_TYPE_PREFIX`. `/usr/bin` stays visible, because agents run `git`, `cp` and `rm`.
+
+Each write is charged to the nearest coding agent above the writing process (Claude Code, Codex, Cursor Agent, Gemini CLI, OpenCode, Aider, Amp), else to the outermost app it runs in, such as Terminal, else to the process itself. A file's growth is its allocated size now minus the size last seen, so a file that grows while it stays open counts with every write. A file first seen at a write starts from its size then, so that first write isn't counted and nothing is counted twice. Renames move bytes between folders without charging anyone. Clones share blocks until written.
+
+Once a minute it appends one record per user to `/Library/Application Support/MUTX/Endpoint/<uid>/<yyyy-mm-dd>.jsonl`: each changed directory with its net and written bytes, files created and deleted, and bytes per program, plus each program's totals. The folders belong to root, each user's folder lists only to root, and each day file belongs to its user alone. Fourteen days are kept. Records hold directory paths, program names, executable paths and pids, never file names, contents or arguments. Settings shows the largest, for example "Claude Code wrote 38 GB in /private/tmp in the last day". The changed directories are exact, with no FSEvents coalescing, so the disk index can measure just those folders again; that hookup is still to come.
+
+**Building it.** With `ES_PROFILE` (the extension's profile) and `ES_APP_PROFILE` (the app's, with `com.apple.developer.system-extension.install`) set, and a `SIGNING_IDENTITY`, `Tools/build.sh` embeds `Contents/Library/SystemExtensions/dev.mutx.desktop.endpoint.systemextension` with its profile, and `Tools/sign.sh` signs it with `com.apple.developer.endpoint-security.client` and the app with the install entitlement. Without `ES_PROFILE` the bundle has neither the extension nor any entitlement: restricted entitlements without a matching profile stop the app at launch. `Tools/verify-release.sh` checks that.
+
+**Turning it on.** In such a build, Settings → Access shows **See which agent writes what**. It submits an `OSSystemExtensionRequest`; MUTX must be in `/Applications`. Approve the extension in System Settings → General → Login Items & Extensions → Endpoint Security Extensions, and give it Full Disk Access, which every Endpoint Security client needs. Turning the switch off removes it.
 
 ## Surfaces
 
@@ -194,16 +256,16 @@ Coverage is the share of measured bytes in the first four. The report also lists
 Below the categories the report reconciles them with what macOS reports as used for the volume's APFS container (`statfs`, the figure Finder and `df` show), one line per source:
 
 - the five measured categories
-- **Root-only folders** and **Local snapshots**, only when a privileged helper supplied sizes
+- **Root-only folders**, only when the [system helper](#the-system-helper) is on: what it measured as root in its areas, less what the walk read in the same places
 - **Not measured**: data volume space (per `diskutil apfs list`) that nothing above attributes, such as unreadable folders, local snapshots, file system metadata and changes while measuring. It's the honest remainder, never hidden. When the measured files add up to more than the data volume holds, the line becomes **Shared by clones**, a negative number: APFS clones share blocks, and the walk counts each copy in full.
 - every other volume in the container, as macOS reports it: System, Preboot, Recovery, Update and VM (swap)
 - **Container metadata**: APFS's own structures outside every volume
 
 The lines must sum to the used figure within a tolerance of 0.1 % of it, or the change in free space while measuring if larger. The report says whether they do and by how much. It also gives purgeable space (`volumeAvailableCapacityForImportantUsage` − `volumeAvailableCapacity`), which is already inside the lines, the bytes of extra hard links counted once, local snapshot names, and volumes outside the container, such as simulator runtimes, whose disk images are files counted on the data volume.
 
-Clone sharing isn't measured volume-wide: the index stores apparent physical sizes, so clones show only as a smaller **Not measured** line or as **Shared by clones**. Snapshot sizes need root.
+Clone sharing isn't measured volume-wide: the index stores apparent physical sizes, so clones show only as a smaller **Not measured** line or as **Shared by clones**. Snapshot sizes need root, and the helper doesn't measure them yet, so they stay in **Not measured**.
 
-A privileged helper can supply sizes through `PrivilegedSizing` (`sizes(of:) -> PrivilegedSizes`), with bytes per folder and, optionally, bytes held only by snapshots. Coverage asks it only about folders the walk couldn't open and uses only those answers, so nothing is counted twice.
+With the system helper on, Coverage asks for its `measure` sizes while the walk runs. Nested areas fold into the one that holds them, and each area adds only its total less what the walk recorded there, so nothing is counted twice. Other accounts' temporary folders, which the walk can't open, count in full. `--coverage --json` lists the areas under `privileged` and the added bytes as `privilegedBytes`.
 
 Without Full Disk Access the walk never opens folders whose reading would show a privacy prompt: Desktop, Documents, Downloads, iCloud Drive, `Library/CloudStorage`, other apps' containers, Contacts, Calendars, Reminders and any `.photoslibrary`. They're listed as unreadable instead. Mail, Messages, Safari and similar folders fail without a prompt and are listed the same way. Folders only root can read, such as parts of `/private/var`, are listed too.
 
@@ -241,6 +303,8 @@ Each one is optional. Onboarding shows all of them on one step, with what you lo
 | Notifications | Low disk space, fast growth and what a scheduled tidy reclaimed. | Status shows only in the app and menu bar. |
 | Background item | The hourly LaunchAgent (`SMAppService.agent`) that runs `MUTX --tidy --trigger scheduled`. macOS lists it under Login Items → Allow in the Background. | Nothing is tidied unless you click Tidy Now or an agent runs `mutx --tidy`. |
 | Login item | Opens MUTX at login, so free space and the last tidy stay in the menu bar. | Open MUTX yourself after a restart. |
+| System helper | Measures root-only areas and moves old installers, Xcode copies, simulator files and caches you approve into a holding folder (`SMAppService.daemon`). Approved in Login Items. | System areas stay unmeasured and untouched. |
+| Endpoint Security | Only in builds with an Endpoint Security profile. Shows which agent wrote what, and where. Approved in Login Items & Extensions, plus Full Disk Access for the extension. | MUTX sees folder sizes, not who wrote them. |
 
 MUTX detects Full Disk Access by opening files only that permission allows, such as `~/Library/Safari/Bookmarks.plist` and the system `TCC.db`. These fail with `EPERM` and never prompt. Recent macOS versions keep no per-user `TCC.db`, so it isn't used as a probe. When macOS offers to quit and reopen MUTX after the switch is turned on, onboarding resumes at the same step.
 

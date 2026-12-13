@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import MUTXSystem
 import Testing
 
 @testable import MUTXCore
@@ -302,27 +303,34 @@ struct CoverageTests {
         #expect(report.areas.map(\.bytes).reduce(0, +) == report.measured)
     }
 
-    @Test func aPrivilegedHelperFillsOnlyWhatTheWalkCouldNotOpen() async throws {
-        struct Helper: PrivilegedSizing {
-            let measured: String
-            let asked = Asked()
-            final class Asked: @unchecked Sendable {
-                let lock = NSLock()
-                var paths = [String]()
-            }
-            func sizes(of paths: [String]) async -> PrivilegedSizes? {
-                asked.lock.withLock { asked.paths = paths }
-                return PrivilegedSizes(
-                    date: Date(),
-                    areas: paths.map { .init(path: $0, bytes: 1_000_000) } + [.init(path: measured, bytes: 7)],
-                    snapshots: 2_000_000)
-            }
+    @Test func theSystemHelperAddsOnlyWhatTheWalkCouldNotRead() async throws {
+        struct Helper: SystemHelping {
+            let measurements: [SystemMeasurement]
+            var available: Bool { true }
+            func measure() async throws -> [SystemMeasurement] { measurements }
+            func candidates() async throws -> [SystemCandidate] { [] }
+            func hold(_ request: SystemHoldRequest) async throws -> SystemHeldItem { throw SystemRefusal("no") }
+            func restore(_ id: String) async throws {}
+            func purge(_ id: String, graceHours: Int) async throws {}
+            func held() async throws -> [SystemHeldItem] { [] }
+            func purgePageCache() async throws {}
         }
         let f = try CoverageFixture()
-        let open = try f.file("volume/open/file", size: 10_000)
+        let open = try f.file("volume/db/open/file", size: 10_000)
         try f.file("volume/db/locked/secret", size: 10_000)
         try #require(chmod(f.base.appending(path: "volume/db/locked").path, 0) == 0)
-        let helper = Helper(measured: f.base.appending(path: "volume/open").path)
+        let db = f.base.appending(path: "volume/db").path
+        // The helper sees the whole area, the part the walk read included, and a nested area inside it.
+        let helper = Helper(measurements: [
+            SystemMeasurement(
+                area: "db", title: "Databases", path: db, bytes: open + 1_000_000, complete: true),
+            SystemMeasurement(
+                area: "locked", title: "Locked", path: db + "/locked", bytes: 1_000_000, complete: true,
+                parent: "db"),
+            SystemMeasurement(
+                area: "other-accounts-temporary", title: "Others", path: "/private/var/folders", bytes: 500,
+                complete: true, count: 1),
+        ])
         let usage = APFSUsage(
             container: "disk9", capacity: 1_000_000_000, free: 400_000_000,
             volumes: [
@@ -331,16 +339,16 @@ struct CoverageTests {
             ], data: "disk9s5", others: [.init(name: "iOS Simulator", roles: [], device: "disk12s1", used: 5)])
         let report = try await CoverageReport.measure(
             f.context, rules: [], shared: f.shared, fullDiskAccess: true,
-            system: [f.base.appending(path: "volume").path], privileged: helper, volumes: { _ in usage })
+            system: [f.base.appending(path: "volume").path], helper: helper, volumes: { _ in usage })
         let locked = f.base.appending(path: "volume/db/locked").path
         #expect(report.rootOnly == [locked])
-        #expect(helper.asked.lock.withLock { helper.asked.paths } == [locked])
-        #expect(report.privileged?.areas == [.init(path: locked, bytes: 1_000_000)])
+        #expect(report.privileged?.map(\.area) == ["db", "other-accounts-temporary"])
+        #expect(report.privilegedBytes == 1_000_500)
         #expect(report.measured == open)
         let reconciliation = try #require(report.reconciliation)
         let lines = Dictionary(uniqueKeysWithValues: reconciliation.lines.map { ($0.id, $0) })
-        #expect(lines["privileged"]?.bytes == 1_000_000 && lines["snapshots"]?.bytes == 2_000_000)
-        #expect(lines["unattributed"]?.bytes == 500_000_000 - report.measured - 3_000_000)
+        #expect(lines["privileged"]?.bytes == 1_000_500 && lines["privileged"]?.source == .helper)
+        #expect(lines["unattributed"]?.bytes == 500_000_000 - report.measured - 1_000_500)
         #expect(lines["volume.disk9s1"]?.bytes == 90_000_000 && lines["volume.disk9s1"]?.source == .macOS)
         #expect(lines["container"]?.bytes == 10_000_000)
         #expect(reconciliation.total == usage.used)
