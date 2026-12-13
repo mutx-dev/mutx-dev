@@ -1,11 +1,11 @@
 # Handoff, 2026-12-13
 
-MUTX is paused after 2.1.2. Nothing below has started.
+MUTX is paused after 2.1.3. Nothing below has started.
 
 ## Live
 
-- v2.1.2 is published as latest and notarized. It is 2.1.1 (the Data Access Blocked fix, #3909) plus perf/window.
-- Cask `mutx-desktop` 2.1.2 in mutx-dev/homebrew-tap.
+- v2.1.3 is published as latest and notarized: hourly tidying, open at login and system areas can be turned on on a fresh install, and Tidy Now works while a check runs.
+- Cask `mutx-desktop` 2.1.3 in mutx-dev/homebrew-tap.
 - mutx.dev runs `Site/` from main on the Vercel project mutx-maintenance. Deploy manually from inside `Site/`.
 
 ## Open
