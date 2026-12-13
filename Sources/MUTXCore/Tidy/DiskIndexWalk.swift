@@ -257,7 +257,9 @@ final class IndexWalk: @unchecked Sendable {
             let opened: Int32
             if unit.depth == 0 {
                 do {
-                    opened = try openRoot(URL(filePath: unit.path, directoryHint: .isDirectory)).0
+                    opened = try openRoot(
+                        URL(filePath: unit.path, directoryHint: .isDirectory), anyOwner: !root.ownedOnly
+                    ).0
                 } catch {
                     let code = (error as? POSIXError)?.code.rawValue ?? EIO
                     if code != ENOENT {

@@ -131,6 +131,20 @@ struct DiskIndexTests {
         #expect(warm.bytes == TreeWalk.walk(f.base, limit: .max, deadline: nil).bytes)
     }
 
+    /// System roots belong to root. They're only measured, so the index opens them though the person doesn't own them.
+    @Test func aRootOwnedSystemRootIsWalked() throws {
+        let f = try IndexFixture()
+        f.system = ["/private/etc/ssh"]
+        #expect(throws: POSIXError.self) { try openRoot(URL(filePath: "/private/etc/ssh")) }
+        let (index, _) = try #require(try DiskIndex.openBlocking(f.scope, in: nil, rebuild: true))
+        guard case .exact(let record) = index.locate("/private/etc/ssh") else {
+            Issue.record("the system root isn't a recorded folder")
+            return
+        }
+        #expect(!index.records[Int(record)].has(DiskIndex.Flag.unreadable))
+        #expect(index.measuredBytes(under: "/private/etc/ssh") > 0)
+    }
+
     @Test func dataVolumeRootsFollowTheFirmlinksListAndEndWithTheVolume() throws {
         let f = try IndexFixture()
         let list = f.base.appending(path: "firmlinks")

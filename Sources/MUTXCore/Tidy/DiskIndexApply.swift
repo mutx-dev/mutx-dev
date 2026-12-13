@@ -163,7 +163,11 @@ extension DiskIndex {
         else { return .gone }
         let fd: Int32
         if depth == 0 {
-            guard let opened = try? openRoot(URL(filePath: path, directoryHint: .isDirectory)).0 else {
+            guard
+                let opened = try? openRoot(
+                    URL(filePath: path, directoryHint: .isDirectory), anyOwner: !root.ownedOnly
+                ).0
+            else {
                 return .gone
             }
             fd = opened
