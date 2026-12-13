@@ -81,7 +81,7 @@
       <div class="stats">
         <div><b>3.2 s</b><span>First look at 172 GB in 153,000 folders. Level with gdu, the fastest tool we tested, on 40% less CPU.</span></div>
         <div><b>36 ms</b><span>Every look after, even right after a change. The fastest rescan took 3.0 s.</span></div>
-        <div><b>LOOKUP_NS</b><span>For a folder’s size from the resident indexer’s shared memory, without a system call.</span></div>
+        <div><b>250 ns</b><span>To read a folder’s size from the resident indexer’s shared memory, with no system call. Changes show up within about a second.</span></div>
       </div>
       <div class="charts">
         <figure>
