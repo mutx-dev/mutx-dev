@@ -93,7 +93,7 @@ enum ResidentMode {
         do {
             if enable {
                 if service.status != .enabled { try service.register() }
-            } else if service.status != .notRegistered {
+            } else if service.status.registered {
                 try await service.unregister()
             }
         } catch {

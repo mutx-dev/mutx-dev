@@ -17,8 +17,7 @@ enum TidySchedule {
         switch status {
         case .enabled: "on"
         case .requiresApproval: "waiting for approval in Login Items"
-        case .notRegistered: "off"
-        case .notFound: "not installed"
+        case .notRegistered, .notFound: "off"
         @unknown default: "unknown"
         }
     }

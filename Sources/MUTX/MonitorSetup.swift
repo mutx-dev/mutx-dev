@@ -264,7 +264,6 @@ struct AccessPreferences: View {
     {
         switch status {
         case .requiresApproval: .action("Approve in Login Items")
-        case .notFound: .unavailable("Not in this build")
         default: .toggle(Binding(get: { status == .enabled }, set: { on in Task { await set(on) } }))
         }
     }
