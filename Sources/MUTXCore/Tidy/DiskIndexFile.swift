@@ -37,6 +37,8 @@ extension DiskIndex {
     // MARK: Saving
 
     package func save(to file: URL) throws {
+        // Loading checks that link and hour ranges follow record order.
+        compactIfNeeded()
         try FileManager.default.createDirectory(
             at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700])
@@ -369,6 +371,7 @@ extension DiskIndex {
     package static func open(_ scope: DiskIndexScope, in directory: URL?, rebuild: Bool = true) async throws
         -> (DiskIndex, DiskIndexStatus)?
     {
+        if let resident, resident.scope == scope { return (resident, resident.status) }
         let stop = StopFlag()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -384,6 +387,27 @@ extension DiskIndex {
         } onCancel: {
             stop.set()
         }
+    }
+}
+
+extension DiskIndex {
+    /// Where the saved index and the resident indexer's shared map live: the support folder, or
+    /// `MUTX_INDEX_DIRECTORY` when set, so a measurement can run against its own copy.
+    package static func directory(default fallback: URL) -> URL {
+        if let path = ProcessInfo.processInfo.environment["MUTX_INDEX_DIRECTORY"], path.hasPrefix("/") {
+            return URL(filePath: path, directoryHint: .isDirectory)
+        }
+        return fallback
+    }
+
+    /// The numbers `open` reports for an index already in memory.
+    var status: DiskIndexStatus {
+        var status = DiskIndexStatus()
+        status.directories = records.count
+        status.links = links.count
+        status.created = created
+        status.cursor = cursor
+        return status
     }
 }
 

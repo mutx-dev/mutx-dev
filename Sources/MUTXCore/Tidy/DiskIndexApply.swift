@@ -12,6 +12,10 @@ extension DiskIndex {
         package var rescanned = 0
         /// New folders and subtrees walked.
         package var walked = 0
+        /// Records were added or removed, so they moved: positions from before the apply mean nothing now.
+        package var structural = false
+        /// Folders whose direct numbers were replaced in place. Their positions hold when `structural` is false.
+        package var touched = Set<Int32>()
         package var changed: Bool { reread + rescanned + walked > 0 }
     }
 
@@ -90,6 +94,8 @@ extension DiskIndex {
                 setiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, previous)
             }
         }
+        let recordsBefore = records.count
+        let removalsBefore = removalCount
         let roots = indexRoots()
         let keys = Set(rootKeys.compactMap { $0 })
         let lister = IndexLister(scope: scope, rootKeys: keys)
@@ -109,6 +115,7 @@ extension DiskIndex {
             {
             case .read:
                 result.reread += 1
+                result.touched.insert(folder)
             case .unchanged:
                 break
             case .gone:
@@ -132,13 +139,24 @@ extension DiskIndex {
             remove(folder)
             result.rescanned += 1
         }
+        // The entries of folders read again are replaced by the ones merging appends.
+        let replaced = result.touched.reduce(0) { total, folder in
+            total + Int(records[Int(folder)].linkCount + records[Int(folder)].hourCount)
+        }
         merge(parts)
         if !units.isEmpty {
             let walk = IndexWalk(scope: scope, roots: roots, rootKeys: keys, stopped: stopped)
             merge(try walk.run(units))
         }
         result.walked = units.count - result.rescanned
-        compact()
+        result.structural = records.count != recordsBefore || removalCount != removalsBefore
+        // Compaction rewrites every array, so a change that only replaced folders' numbers leaves it for later:
+        // an open file growing in one folder shouldn't cost a pass over half a million records.
+        if result.structural {
+            compact()
+        } else {
+            discard(replaced)
+        }
         return result
     }
 

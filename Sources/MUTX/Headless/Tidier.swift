@@ -36,22 +36,46 @@ struct HeadlessEnvironment: Sendable {
     var saved: @Sendable () -> TidySurvey? = { TidySurvey.saved() }
     /// Local usage totals, or nil while usage reading is off.
     var usage: @Sendable () async throws -> HeadlessUsage? = { try await HeadlessEnvironment.readUsage() }
+    /// A context with the resident indexer's process census, for commands that only read. Nil without one.
+    var warmContext: @Sendable () async -> TidyContext? = { nil }
+    /// Coverage from the resident indexer's warm index and territories. Nil without one.
+    var residentCoverage: @Sendable () async -> CoverageReport? = { nil }
+    /// The resident indexer's shared snapshot. Nil without one.
+    var sharedIndex: @Sendable () -> SharedIndex? = { nil }
+    /// Where the disk index and the shared snapshot live.
+    var indexFolder: URL = DiskIndex.directory(default: TidyJournal.directory)
+
+    /// Whether Bollard is on and which folders the person chose. The CLI and both LaunchAgents share the app's
+    /// defaults domain, so they see the same folders.
+    static func settings() -> (bollard: Bool, folders: [URL]) {
+        let defaults = UserDefaults.standard
+        let roots = (defaults.stringArray(forKey: "workspace.roots") ?? []).map {
+            URL(filePath: $0, directoryHint: .isDirectory)
+        }
+        let options = defaults.data(forKey: "monitor.options").flatMap {
+            try? JSONDecoder().decode(MonitorOptions.self, from: $0)
+        }
+        return (options?.bollard ?? false, roots + (options?.folders ?? []))
+    }
+
+    /// The context `TidyEngine.context` builds, around a census taken elsewhere.
+    static func context(liveness: Liveness) -> TidyContext {
+        var context = TidyContext(
+            home: URL(filePath: NSHomeDirectory(), directoryHint: .isDirectory),
+            temporary: StorageLocation.physical(FileManager.default.temporaryDirectory), now: .now,
+            liveness: liveness, policy: TidyPolicy.load(), projectFolders: settings().folders)
+        context.caches = TidyJournal.directory
+        return context
+    }
 
     static var live: Self {
-        Self(
+        let folder = DiskIndex.directory(default: TidyJournal.directory)
+        var environment = Self(
             support: TidyJournal.directory, policyFile: TidyPolicy.file, now: { Date() },
             rules: { TidyEngine.rules },
             context: {
-                // The CLI and the LaunchAgent share the app's defaults domain, so they see the same folders.
-                let defaults = UserDefaults.standard
-                let roots = (defaults.stringArray(forKey: "workspace.roots") ?? []).map {
-                    URL(filePath: $0, directoryHint: .isDirectory)
-                }
-                let options = defaults.data(forKey: "monitor.options").flatMap {
-                    try? JSONDecoder().decode(MonitorOptions.self, from: $0)
-                }
-                return await TidyEngine.context(
-                    bollard: options?.bollard ?? false, projectFolders: roots + (options?.folders ?? []))
+                let settings = settings()
+                return await TidyEngine.context(bollard: settings.bollard, projectFolders: settings.folders)
             },
             survey: { await TidyEngine.survey($0, rules: $1) },
             publish: { await TidyEngine.publish($0, context: $1) },
@@ -69,6 +93,18 @@ struct HeadlessEnvironment: Sendable {
             },
             schedule: { TidySchedule.describe(TidySchedule.status) },
             attended: { Attendance.attended() }, confirm: { Attendance.confirm($0) })
+        environment.indexFolder = folder
+        environment.sharedIndex = { SharedIndex.open(in: folder) }
+        environment.warmContext = {
+            guard ResidentClient.running(in: folder), let liveness = await ResidentClient.census() else {
+                return nil
+            }
+            return context(liveness: liveness)
+        }
+        environment.residentCoverage = {
+            ResidentClient.running(in: folder) ? await ResidentClient.coverage() : nil
+        }
+        return environment
     }
 }
 
@@ -107,7 +143,7 @@ struct Tidier: Sendable {
         let now = environment.now()
         var notes: [String] = []
         if fresh {
-            let context = await environment.context()
+            let context = await readingContext()
             let survey = await environment.survey(context, active(context.policy))
             await environment.publish(survey, context)
             if !survey.liveness.complete { notes.append(Self.censusNote) }
@@ -119,7 +155,9 @@ struct Tidier: Sendable {
         let free = environment.free()
         let schedule = environment.schedule()
         let demoted = policy.demotions.count
+        let indexer = environment.sharedIndex()?.stats
         let object: [String: Any] = [
+            "indexer": indexer.map(Self.describe) ?? NSNull(),
             "free": free.map { $0 as Any } ?? NSNull(),
             "demotedScopes": demoted,
             "reclaimedToday": today,
@@ -154,6 +192,11 @@ struct Tidier: Sendable {
                     + "as of \(Self.stamp(surveyed))")
         } else {
             lines.append("Pending\tunknown, run mutx --status --fresh")
+        }
+        if let indexer {
+            lines.append(
+                "Disk index\tlive · \(indexer.directories.formatted()) folders · generation \(indexer.generation)"
+                    + (indexer.uncertain ? " · walking again after lost events" : ""))
         }
         if demoted > 0 {
             lines.append(
@@ -191,7 +234,7 @@ struct Tidier: Sendable {
             return .failure("Give an absolute or relative path.")
         }
         let url = URL(filePath: given)
-        let context = await environment.context()
+        let context = await readingContext()
         let rules = environment.rules().filter { rule in
             rule.territory(in: context).contains { Self.within(path, StorageLocation.physical($0).path) }
         }
@@ -237,7 +280,7 @@ struct Tidier: Sendable {
     }
 
     func worktrees() async -> HeadlessReport {
-        let context = await environment.context()
+        let context = await readingContext()
         let rules = active(context.policy).filter { $0.group == .worktrees }
         let survey = await environment.survey(context, rules)
         return listing(survey, policy: context.policy, empty: "No worktree findings.")
@@ -246,9 +289,11 @@ struct Tidier: Sendable {
     /// Brings the disk index up to date, walking from scratch if it must, and reports its size, age and how long
     /// loading, replaying and saving took. With `verify`, also walks the disk from scratch right after and lists the
     /// folders whose numbers differ, which only changes made in between should explain. Reads metadata only.
-    func index(verify: Bool = false) async -> HeadlessReport {
+    func index(verify: Bool = false, bench: Bool = false) async -> HeadlessReport {
+        if bench { return await benchmark() }
+        if !verify, let shared = environment.sharedIndex() { return resident(shared) }
         let context = await environment.context()
-        let folder = context.caches ?? TidyJournal.directory
+        let folder = environment.indexFolder
         let access = CoverageReport.hasFullDiskAccess(home: context.home)
         let scope = DiskIndexScope(
             home: context.home, temporary: context.temporary, shared: URL(filePath: "/private/tmp"),
@@ -325,12 +370,16 @@ struct Tidier: Sendable {
     /// Measures home and temporary storage: what rules explain, what is known project work, and the largest areas
     /// neither accounts for. Changes nothing on disk.
     func coverage() async -> HeadlessReport {
-        let context = await environment.context()
         let report: CoverageReport
-        do {
-            report = try await environment.coverage(context, environment.rules())
-        } catch {
-            return .failure("Couldn’t measure coverage. \(error.localizedDescription)")
+        if let warm = await environment.residentCoverage() {
+            report = warm
+        } else {
+            let context = await readingContext()
+            do {
+                report = try await environment.coverage(context, environment.rules())
+            } catch {
+                return .failure("Couldn’t measure coverage. \(error.localizedDescription)")
+            }
         }
         let describe = { (area: CoverageReport.Area) -> [String: Any] in
             [
@@ -396,7 +445,7 @@ struct Tidier: Sendable {
                 liveness: saved.liveness)
             created = saved.date
         } else {
-            let context = await environment.context()
+            let context = await readingContext()
             let rules = overlapping(
                 active(context.policy).filter { ids.isEmpty || ids.contains($0.id) }, bound, context)
             survey = await environment.survey(context, rules)
@@ -637,6 +686,13 @@ struct Tidier: Sendable {
     // MARK: Helpers
 
     static let censusNote = "MUTX couldn’t inspect every process, so it treats everything as in use."
+
+    /// For commands that only read: the resident indexer's census when one runs, else a fresh one. Acting takes
+    /// its own census right before every item either way.
+    private func readingContext() async -> TidyContext {
+        if let warm = await environment.warmContext() { return warm }
+        return await environment.context()
+    }
 
     private func active(_ policy: TidyPolicy) -> [any TidyRule] {
         environment.rules().filter { policy.mode(for: $0) != .off }

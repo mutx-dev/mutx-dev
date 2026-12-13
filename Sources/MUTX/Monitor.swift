@@ -65,7 +65,7 @@ private actor StorageWorker {
             fullDiskAccess: CoverageReport.hasFullDiskAccess(home: home))
     }
 
-    nonisolated var indexFolder: URL { summaryFile.deletingLastPathComponent() }
+    nonisolated var indexFolder: URL { DiskIndex.directory(default: summaryFile.deletingLastPathComponent()) }
 
     /// Sizes come from the disk index when one is kept, brought up to date in about a second. Without one, every
     /// location is scanned, streaming rows as they finish, and `indexed` is false so the caller can build the index
@@ -78,6 +78,8 @@ private actor StorageWorker {
         let detail: @Sendable (InventoryProgress) -> Void = {
             events(.progress(names[$0.root] ?? "Storage", $0))
         }
+        // A resident indexer saves its current index first, so loading it leaves only seconds of history to replay.
+        if ResidentClient.running(in: indexFolder) { _ = await ResidentClient.checkpoint() }
         let index = try? await DiskIndex.open(indexScope, in: indexFolder, rebuild: false)?.0
         try Task.checkCancellation()
         let scan =
@@ -106,6 +108,8 @@ private actor StorageWorker {
 
     /// Walks home and the temporary folders once so later scans can read the index. Low priority: nothing waits.
     func prepareIndex() async {
+        // The resident indexer builds and saves its own.
+        guard !ResidentClient.running(in: indexFolder) else { return }
         _ = try? await DiskIndex.open(indexScope, in: indexFolder, rebuild: true)
     }
 

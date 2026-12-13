@@ -23,6 +23,9 @@ cp Resources/Mark.png LICENSE NOTICE "$contents/Resources/"
 cp Resources/Info.plist "$contents/Info.plist"
 agent="$contents/Library/LaunchAgents/dev.mutx.desktop.tidy.plist"
 cp Resources/LaunchAgents/dev.mutx.desktop.tidy.plist "$agent"
+# The resident indexer's LaunchAgent (MUTX --resident) and its Mach service.
+resident="$contents/Library/LaunchAgents/dev.mutx.desktop.resident.plist"
+cp Resources/LaunchAgents/dev.mutx.desktop.resident.plist "$resident"
 xcrun actool "$PWD/Resources/MUTX.icon" --compile "$contents/Resources" \
   --output-format human-readable-text --notices --warnings --platform macosx \
   --minimum-deployment-target 14.0 --target-device mac --app-icon MUTX \
@@ -31,6 +34,8 @@ xcrun actool "$PWD/Resources/MUTX.icon" --compile "$contents/Resources" \
 if [[ $mode == debug ]]; then
   plutil -replace CFBundleIdentifier -string dev.mutx.desktop.debug "$contents/Info.plist"
   plutil -replace Label -string dev.mutx.desktop.debug.tidy "$agent"
+  plutil -replace Label -string dev.mutx.desktop.debug.resident "$resident"
+  plutil -replace MachServices -json '{"dev.mutx.desktop.debug.resident":true}' "$resident"
 else
   binary="$contents/MacOS/MUTX"
   strip -S -x "$binary"
@@ -40,7 +45,7 @@ else
     exit 1
   fi
 fi
-plutil -lint "$contents/Info.plist" "$agent"
+plutil -lint "$contents/Info.plist" "$agent" "$resident"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 echo "$app"

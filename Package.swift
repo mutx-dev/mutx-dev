@@ -6,7 +6,9 @@ let package = Package(
     platforms: [.macOS(.v14)],
     products: [.executable(name: "MUTX", targets: ["MUTX"])],
     targets: [
-        .target(name: "MUTXCore"),
+        // Atomics and shm_open for the shared disk index (SharedIndex.swift).
+        .target(name: "MUTXShared"),
+        .target(name: "MUTXCore", dependencies: ["MUTXShared"]),
         .executableTarget(name: "MUTX", dependencies: ["MUTXCore"]),
         .testTarget(name: "MUTXCoreTests", dependencies: ["MUTXCore", "MUTX"]),
     ]

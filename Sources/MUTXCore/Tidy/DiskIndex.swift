@@ -41,6 +41,9 @@ package struct DiskIndexScope: Sendable, Equatable {
 package final class DiskIndex: @unchecked Sendable {
     /// The index of the survey running in this task, if any. Bound only while rules search.
     @TaskLocal package static var current: DiskIndex?
+    /// The resident indexer's own index, bound while it answers a request, so `open` hands it out instead of
+    /// loading the saved file.
+    @TaskLocal package static var resident: DiskIndex?
 
     /// 88 bytes. Times are nanoseconds since 1970.
     struct Record {
@@ -144,6 +147,11 @@ package final class DiskIndex: @unchecked Sendable {
     var hours: [Hour] = []
     /// Record of each scope root, nil when it has none.
     private(set) var rootRecords: [Int32?] = []
+    /// Link and hour entries that folders read again replaced. Until `compact` drops them, records keep their
+    /// order and ranges, so reads are unaffected; only saving needs them gone.
+    private(set) var garbage = 0
+    /// Records marked removed since the index was created, so `apply` can tell a change of structure.
+    private var removals = 0
 
     init(scope: DiskIndexScope, volume: String, cursor: UInt64, created: Date) {
         self.scope = scope
@@ -282,6 +290,48 @@ package final class DiskIndex: @unchecked Sendable {
     /// Puts live records in depth-first order from the roots, drops removed ones and anything not reachable, and
     /// recomputes subtree sizes and the link and hour ranges.
     func compact() {
+        let (order, newRoots) = depthFirstOrder()
+        let count = records.count
+        var position = [Int32](repeating: -1, count: count)
+        for (new, old) in order.enumerated() { position[Int(old)] = Int32(new) }
+        var newRecords = [Record]()
+        newRecords.reserveCapacity(order.count)
+        var newNames = [UInt8]()
+        newNames.reserveCapacity(names.count)
+        var newLinks = [Link]()
+        newLinks.reserveCapacity(links.count)
+        var newHours = [Hour]()
+        newHours.reserveCapacity(hours.count)
+        for old in order {
+            var record = records[Int(old)]
+            record.parent = record.parent >= 0 ? position[Int(record.parent)] : -1
+            record.size = 1
+            let nameStart = Int(record.nameStart)
+            record.nameStart = UInt32(newNames.count)
+            newNames += names[nameStart..<nameStart + Int(record.nameLength)]
+            let linkStart = Int(record.linkStart)
+            record.linkStart = UInt32(newLinks.count)
+            newLinks += links[linkStart..<linkStart + Int(record.linkCount)]
+            let hourStart = Int(record.hourStart)
+            record.hourStart = UInt32(newHours.count)
+            newHours += hours[hourStart..<hourStart + Int(record.hourCount)]
+            newRecords.append(record)
+        }
+        for index in stride(from: newRecords.count - 1, through: 0, by: -1) {
+            let parent = Int(newRecords[index].parent)
+            if parent >= 0 { newRecords[parent].size += newRecords[index].size }
+        }
+        records = newRecords
+        names = newNames
+        links = newLinks
+        hours = newHours
+        rootRecords = newRoots
+        garbage = 0
+    }
+
+    /// Live records in depth-first order from the roots, and each root's new position. Its child lists are freed
+    /// before `compact` allocates the new arrays.
+    private func depthFirstOrder() -> (order: [Int32], roots: [Int32?]) {
         let count = records.count
         var childCount = [Int32](repeating: 0, count: count + 1)
         for record in records where record.parent >= 0 && !record.has(Flag.removed) {
@@ -320,41 +370,22 @@ package final class DiskIndex: @unchecked Sendable {
                 }
             }
         }
-        var position = [Int32](repeating: -1, count: count)
-        for (new, old) in order.enumerated() { position[Int(old)] = Int32(new) }
-        var newRecords = [Record]()
-        newRecords.reserveCapacity(order.count)
-        var newNames = [UInt8]()
-        newNames.reserveCapacity(names.count)
-        var newLinks = [Link]()
-        newLinks.reserveCapacity(links.count)
-        var newHours = [Hour]()
-        newHours.reserveCapacity(hours.count)
-        for old in order {
-            var record = records[Int(old)]
-            record.parent = record.parent >= 0 ? position[Int(record.parent)] : -1
-            record.size = 1
-            let nameStart = Int(record.nameStart)
-            record.nameStart = UInt32(newNames.count)
-            newNames += names[nameStart..<nameStart + Int(record.nameLength)]
-            let linkStart = Int(record.linkStart)
-            record.linkStart = UInt32(newLinks.count)
-            newLinks += links[linkStart..<linkStart + Int(record.linkCount)]
-            let hourStart = Int(record.hourStart)
-            record.hourStart = UInt32(newHours.count)
-            newHours += hours[hourStart..<hourStart + Int(record.hourCount)]
-            newRecords.append(record)
-        }
-        for index in stride(from: newRecords.count - 1, through: 0, by: -1) {
-            let parent = Int(newRecords[index].parent)
-            if parent >= 0 { newRecords[parent].size += newRecords[index].size }
-        }
-        records = newRecords
-        names = newNames
-        links = newLinks
-        hours = newHours
-        rootRecords = newRoots
+        return (order, newRoots)
     }
+
+    /// Compacts only when replaced link and hour entries are left, keeping every record where it is.
+    package func compactIfNeeded() {
+        if garbage > 0 { compact() }
+    }
+
+    /// Notes link and hour entries a folder read again no longer uses, compacting once they pile up.
+    func discard(_ count: Int) {
+        garbage += count
+        if garbage > max(65_536, (links.count + hours.count) / 4) { compact() }
+    }
+
+    /// How many records have been marked removed, to tell whether `apply` changed the index's structure.
+    var removalCount: Int { removals }
 
     /// Finds the roots' records again after loading a compacted index.
     func findRoots() {
@@ -371,6 +402,7 @@ package final class DiskIndex: @unchecked Sendable {
     /// Marks a record and everything below it removed. Only on a compacted index, before records are appended.
     func remove(_ index: Int32) {
         let start = Int(index)
+        removals += 1
         for item in start..<start + Int(records[start].size) { records[item].flags |= Flag.removed }
     }
 
@@ -426,6 +458,11 @@ package final class DiskIndex: @unchecked Sendable {
         walk.newestSeconds = Int(seconds)
         walk.newestNanoseconds = Int(newest - seconds * 1_000_000_000)
         return walk
+    }
+
+    /// Bytes and files of the folder at `path` and everything below it, as a walk would count them.
+    package func subtree(_ path: String) -> (bytes: Int64, files: Int, complete: Bool)? {
+        walk(URL(filePath: path), limit: .max).map { ($0.bytes, $0.files, $0.complete) }
     }
 
     /// A folder whose direct numbers differ between two indexes of the same roots, for checking one against a cold
