@@ -114,7 +114,7 @@ private struct LimitRow: View {
                 Spacer()
                 Text("\(Readout.percent(min(used, 999), of: 100)) used")
                     .font(.system(size: 22, weight: .semibold, design: .rounded)).monospacedDigit()
-                    .contentTransition(.numericText(value: used))
+                    .contentTransition(.opacity)
             }
             PaceBar(used: used, elapsed: limit.elapsed(at: now))
             HStack(alignment: .firstTextBaseline, spacing: 14) {

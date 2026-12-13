@@ -161,10 +161,10 @@ struct UsagePanel: View {
                 Text(metric.display(report.total))
                     .font(.system(size: 46, weight: .semibold, design: .rounded)).tracking(-1.2)
                     .monospacedDigit().lineLimit(1).minimumScaleFactor(0.5)
-                    .contentTransition(.numericText(value: wholeAmount ?? 0))
+                    .contentTransition(.opacity)
                 HStack(spacing: 5) {
                     Text("\(count.formatted()) \(count == 1 ? "session" : "sessions") ·")
-                        .contentTransition(.numericText(value: Double(count)))
+                        .contentTransition(.opacity)
                     Button {
                         explaining.toggle()
                     } label: {
@@ -208,7 +208,7 @@ struct UsagePanel: View {
                         .font(.system(size: 12)).foregroundStyle(Ink.faint)
                     Spacer(minLength: 8)
                     Text(metric.display(total)).font(.system(size: 15, weight: .medium, design: .rounded))
-                        .contentTransition(.numericText(value: metric.amount(total) ?? 0))
+                        .contentTransition(.opacity)
                 }
                 HStack(spacing: 0) {
                     if let amount = metric.amount(total), let whole {
@@ -447,13 +447,13 @@ struct UsagePanel: View {
                 .foregroundStyle(
                     row.total.estimate == nil ? Ink.faint : (metric == .cost ? Color.primary : Ink.muted)
                 )
-                .contentTransition(.numericText(value: row.total.estimate ?? 0))
+                .contentTransition(.opacity)
                 .frame(width: 110, alignment: .trailing)
             Text(amount.flatMap { a in whole.map { Readout.percent(a, of: $0) } } ?? "—")
                 .foregroundStyle(Ink.muted).frame(width: 64, alignment: .trailing)
             Text(Readout.tokens(row.total.tokens.total))
                 .foregroundStyle(metric == .tokens ? Color.primary : Ink.muted)
-                .contentTransition(.numericText(value: Double(row.total.tokens.total)))
+                .contentTransition(.opacity)
                 .frame(width: 84, alignment: .trailing).help(row.total.tokens.total.formatted())
             Image(systemName: "chevron.right").font(.system(size: 11)).frame(width: 13).foregroundStyle(
                 Ink.faint
@@ -522,7 +522,7 @@ struct UsageFigure: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(label).font(.system(size: 12.5)).foregroundStyle(Ink.muted)
             Text(text).font(.system(size: 22, weight: .semibold, design: .rounded)).tracking(-0.3)
-                .contentTransition(.numericText(value: value))
+                .contentTransition(.opacity)
             if let detail {
                 Text(detail).font(.system(size: 11.5)).foregroundStyle(Ink.faint)
             }
