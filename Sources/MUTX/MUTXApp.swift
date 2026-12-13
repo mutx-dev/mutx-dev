@@ -243,19 +243,21 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     }
 }
 
-/// SwiftUI keeps a closed `Window` scene's view graph alive (about 20 MB for Root) and sends no
-/// `onDisappear`, so the window drops its content when it closes and rebuilds it when it is shown again.
+/// SwiftUI keeps a closed `Window` scene's view graph alive (about 65 MB for the dashboard) and sends no
+/// `onDisappear`, so the window frees its content when it closes or has been out of sight for five minutes, and
+/// rebuilds it from `memory` when it can be seen again.
 private struct MainWindow: View {
     @Environment(Studio.self) private var studio
     @State private var shown = !Lifecycle.startsInMenuBar
     @State private var started = false
+    @State private var memory = WindowMemory()
 
     var body: some View {
         ZStack {
             Ink.paper
-            if shown { Root() }
+            if shown { Root().environment(memory) }
         }
-        .background(Visibility { shown = $0 })
+        .background(WindowPresence { shown = $0 })
         .onOpenURL { url in
             guard url.isFileURL, !studio.running else { return }
             studio.open(url)
@@ -267,44 +269,6 @@ private struct MainWindow: View {
                 studio.open()
             } else if !studio.opening && studio.repository == nil {
                 studio.showingWorkspace = studio.catalog.configured
-            }
-        }
-    }
-}
-
-/// Reports `false` when the hosting window closes and `true` when it is ordered in again. Minimizing or hiding
-/// keeps the content.
-private struct Visibility: NSViewRepresentable {
-    let changed: (Bool) -> Void
-
-    func makeNSView(context: Context) -> Watcher { Watcher(changed: changed) }
-    func updateNSView(_ view: Watcher, context: Context) {}
-
-    final class Watcher: NSView {
-        let changed: (Bool) -> Void
-        private var observation: NSKeyValueObservation?
-        private var closing: NSObjectProtocol?
-
-        init(changed: @escaping (Bool) -> Void) {
-            self.changed = changed
-            super.init(frame: .zero)
-        }
-
-        required init?(coder: NSCoder) { nil }
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            closing.map(NotificationCenter.default.removeObserver)
-            closing = nil
-            guard let window else { return observation = nil }
-            observation = window.observe(\.isVisible) { [weak self] window, _ in
-                guard window.isVisible else { return }
-                DispatchQueue.main.async { self?.changed(true) }
-            }
-            closing = NotificationCenter.default.addObserver(
-                forName: NSWindow.willCloseNotification, object: window, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.changed(false) }
             }
         }
     }
