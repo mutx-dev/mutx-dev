@@ -160,7 +160,10 @@ public struct InventoryProgress: Sendable {
 }
 
 public enum Inventory {
-    public static let workers = min(ProcessInfo.processInfo.activeProcessorCount, 8)
+    /// One walker per core. Directory listing is kernel-bound and mostly waits on metadata, so on a 10-core Mac
+    /// under load 10 walkers indexed a large tree about 12% faster than 8. Past about 12, kernel time climbs for
+    /// nothing, and on very wide Macs it collapses.
+    public static let workers = min(ProcessInfo.processInfo.activeProcessorCount, 12)
 
     /// Synchronous, cancellable metadata walk. Specific child roots and shallow filters take precedence.
     public static func scan(
