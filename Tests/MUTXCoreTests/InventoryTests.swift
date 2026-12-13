@@ -641,3 +641,44 @@ func storageStreamingBenchmark() throws {
             row.summary.families.prefix(5).map { "\($0.name)=\($0.bytes)/\($0.members)" })
     }
 }
+
+/// Timing only, read-only: `MUTX_BENCH=real MUTX_INDEX_FOLDER=<support folder> swift test --filter
+/// storageIndexBenchmark` sizes every storage location from the disk index kept there, warm only, then by scanning,
+/// three times each, and lists the locations whose numbers differ.
+@Test(.enabled(if: ProcessInfo.processInfo.environment["MUTX_BENCH"] == "real"))
+func storageIndexBenchmark() async throws {
+    let folder = URL(filePath: try #require(ProcessInfo.processInfo.environment["MUTX_INDEX_FOLDER"]))
+    let home = FileManager.default.homeDirectoryForCurrentUser
+    let temporary = StorageLocation.physical(FileManager.default.temporaryDirectory)
+    let shared = StorageLocation.physical(URL(filePath: "/private/tmp"))
+    let locations = StorageLocation.locations(
+        for: Set(StorageGroup.allCases), home: home, temporary: temporary, shared: shared)
+    let scope = DiskIndexScope(
+        home: home, temporary: temporary, shared: shared,
+        fullDiskAccess: CoverageReport.hasFullDiskAccess(home: home))
+    var warm = [StorageSnapshot]()
+    var cold = [StorageSnapshot]()
+    for pass in 1...3 {
+        var start = Date()
+        let (index, status) = try #require(try await DiskIndex.open(scope, in: folder, rebuild: false))
+        let opened = Date().timeIntervalSince(start)
+        warm.append(try StorageSnapshot(at: Date(), locations: locations, index: index, disk: home))
+        let indexed = Date().timeIntervalSince(start)
+        start = Date()
+        cold.append(try StorageSnapshot(at: Date(), locations: locations, disk: home))
+        print(
+            "STORAGE pass \(pass): index \(String(format: "%.3f", indexed)) s (open "
+                + "\(String(format: "%.3f", opened)) s, history \(String(format: "%.3f", status.historySeconds)) s, "
+                + "replay \(String(format: "%.3f", status.replaySeconds)) s), scan "
+                + "\(String(format: "%.2f", Date().timeIntervalSince(start))) s, \(locations.count) locations")
+    }
+    for (index, scan) in zip(warm.last!.rows, cold.last!.rows)
+    where index.bytes != scan.bytes || index.summary.fileCount != scan.summary.fileCount {
+        print(
+            "STORAGE differs", index.id, index.bytes, scan.bytes, index.summary.fileCount,
+            scan.summary.fileCount)
+    }
+    print(
+        "STORAGE totals index \(warm.last!.rows.map(\.bytes).reduce(0, +)) scan "
+            + "\(cold.last!.rows.map(\.bytes).reduce(0, +))")
+}
