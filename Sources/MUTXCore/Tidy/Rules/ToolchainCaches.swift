@@ -1,76 +1,193 @@
 import Darwin
 import Foundation
 
-/// A package manager's own maintenance command for its download cache.
+/// A tool-owned cache in home, cleared with the tool's own maintenance command when it has one that works outside a
+/// project, and moved to Trash otherwise.
 struct CacheTool: Sendable {
     let owner: String
-    /// Absolute paths; a leading `~/` means the user's home.
-    let candidates: [String]
+    let title: String
     /// Relative to home.
     let cache: String
-    let arguments: [String]
+    /// Absolute executables; a leading `~/` means the user's home. Empty when MUTX trashes the cache itself.
+    var candidates: [String] = []
+    /// A leading `~/` means the user's home. Arguments name the cache explicitly where the tool allows it, so a
+    /// location set in the tool's own configuration can't redirect the command away from the folder MUTX checked.
+    var arguments: [String] = []
+    /// Variables the command needs beyond the executor's fixed environment. A leading `~/` means the user's home.
+    var environment: [String: String] = [:]
     let detail: String
+    /// Programs that write the cache, as `Liveness.running(_:)` names them. While one runs, the cache stays.
+    var users: Set<String> = []
 
-    static let all = [
+    /// uv and npm decide themselves what is unused.
+    static let managers = [
         Self(
-            owner: "uv", candidates: ["/opt/homebrew/bin/uv", "~/.local/bin/uv"], cache: ".cache/uv",
-            arguments: ["cache", "prune"],
+            owner: "uv", title: "Prune the uv cache", cache: ".cache/uv",
+            candidates: ["/opt/homebrew/bin/uv", "~/.local/bin/uv"], arguments: ["cache", "prune"],
             detail: "uv cache prune removes entries no environment uses. uv downloads them again when needed."),
         Self(
-            owner: "npm", candidates: ["/opt/homebrew/bin/npm", "/usr/local/bin/npm"], cache: ".npm/_cacache",
-            arguments: ["cache", "verify"],
+            owner: "npm", title: "Prune the npm cache", cache: ".npm/_cacache",
+            candidates: ["/opt/homebrew/bin/npm", "/usr/local/bin/npm"], arguments: ["cache", "verify"],
             detail:
                 "npm cache verify removes unreferenced and corrupt data. npm downloads packages again when needed."
         ),
     ]
 
-    func executables(home: URL) -> [String] {
-        candidates.map { $0.hasPrefix("~/") ? home.appending(path: String($0.dropFirst(2))).path : $0 }
+    /// Download caches cleared whole. Installs download what they need again.
+    static let downloads = [
+        Self(
+            owner: "pip", title: "Purge the pip cache", cache: "Library/Caches/pip",
+            candidates: ["/opt/homebrew/bin/pip3", "/usr/local/bin/pip3"],
+            arguments: ["--cache-dir", "~/Library/Caches/pip", "cache", "purge"],
+            detail:
+                "pip cache purge empties pip’s download and wheel cache. pip downloads packages again when needed.",
+            users: ["pip"]),
+        Self(
+            owner: "Yarn", title: "Clean the Yarn cache", cache: "Library/Caches/Yarn",
+            candidates: ["/opt/homebrew/bin/yarn", "/usr/local/bin/yarn"],
+            arguments: ["cache", "clean", "--cache-folder", "~/Library/Caches/Yarn"],
+            detail:
+                "yarn cache clean empties Yarn 1’s package cache. Yarn downloads packages again when needed.",
+            users: ["yarn"]),
+        Self(
+            owner: "SwiftPM", title: "Purge SwiftPM’s cache", cache: "Library/Caches/org.swift.swiftpm",
+            candidates: ["/usr/bin/swift"],
+            arguments: ["package", "--cache-path", "~/Library/Caches/org.swift.swiftpm", "purge-cache"],
+            detail:
+                "swift package purge-cache empties SwiftPM’s shared clones and manifests. Packages resolve again from their sources.",
+            users: [
+                "swift-build", "swift-package", "swift-test", "swift-run", "sourcekit-lsp", "xcodebuild",
+                "Xcode",
+                "SWBBuildService",
+            ]),
+        // `bun pm cache rm` refuses to run outside a project, so MUTX trashes the cache itself.
+        Self(
+            owner: "Bun", title: "Bun’s install cache", cache: ".bun/install/cache",
+            detail: "Bun downloads packages again when it needs them.", users: ["bun"]),
+        // Gradle has no command that clears its caches. Its daemon runs as `java` and stays up for hours after a build.
+        Self(
+            owner: "Gradle", title: "Gradle’s caches", cache: ".gradle/caches",
+            detail: "Gradle downloads dependencies and rebuilds transforms on the next build.",
+            users: ["gradle", "GradleDaemon", "GradleWrapperMain", "GradleMain"]),
+    ]
+
+    /// Build caches that rebuild without a download.
+    static let builds = [
+        Self(
+            owner: "Go", title: "Clean Go’s build cache", cache: "Library/Caches/go-build",
+            candidates: ["/opt/homebrew/bin/go", "/usr/local/go/bin/go", "/usr/local/bin/go"],
+            arguments: ["clean", "-cache"],
+            // Go has no flag for the cache folder. GOTOOLCHAIN=local keeps a configured toolchain from downloading.
+            environment: ["GOCACHE": "~/Library/Caches/go-build", "GOTOOLCHAIN": "local"],
+            detail: "go clean -cache empties Go’s build cache. The next build compiles again.", users: ["go"]),
+        // simctl has no command for these caches.
+        Self(
+            owner: "Simulator", title: "Simulator caches", cache: "Library/Developer/CoreSimulator/Caches",
+            detail:
+                "Shared caches of Simulator runtimes. The next simulator boot builds them again, which takes a few minutes.",
+            users: ["launchd_sim", "Simulator"]),
+    ]
+
+    static let all = managers + downloads + builds
+
+    static func expand(_ text: String, home: URL) -> String {
+        text.hasPrefix("~/") ? home.appending(path: String(text.dropFirst(2))).path : text
     }
 
+    func executables(home: URL) -> [String] { candidates.map { Self.expand($0, home: home) } }
+
+    /// The first installed candidate. A Corepack shim can download a package manager before running it, and MUTX
+    /// makes no network calls, so shims don't count.
     func executable(home: URL) -> String? {
-        executables(home: home).first(where: FileManager.default.isExecutableFile)
+        executables(home: home).first {
+            FileManager.default.isExecutableFile(atPath: $0)
+                && Toolchain.physical(URL(filePath: $0))?.pathComponents.contains("corepack") != true
+        }
+    }
+
+    func command(home: URL) -> [String]? {
+        executable(home: home).map { [$0] + arguments.map { Self.expand($0, home: home) } }
+    }
+
+    /// The tool whose command is exactly `arguments`.
+    static func matching(_ arguments: [String], home: URL) -> Self? {
+        guard let executable = arguments.first else { return nil }
+        return all.first {
+            $0.executables(home: home).contains(executable)
+                && arguments.dropFirst().elementsEqual($0.arguments.map { expand($0, home: home) })
+        }
     }
 }
 
-struct PackageManagerCachesRule: TidyRule, TidyActionKinds {
-    let actions: Set<TidyAction.Kind> = [.command]
-    let id = "package-manager-caches"
-    let title = "Package manager caches"
-    let summary = "Runs uv’s and npm’s own cache maintenance, which keeps what installs still need."
+/// Tool-owned caches in home, cleared by the tool's own command or moved to Trash.
+struct CacheToolRule: TidyRule, TidyActionKinds {
+    let id: String
+    let title: String
+    let summary: String
     let group = TidyGroup.caches
-    let safety = TidySafety.recoverable
-    // The tools decide what is unused; idle time doesn't apply.
-    let defaultHours = 0
+    let safety: TidySafety
+    /// 0 when the tool decides what is unused. Otherwise nothing inside the cache may have changed for this long.
+    let defaultHours: Int
+    let tools: [CacheTool]
+    var actions: Set<TidyAction.Kind> { Set(tools.map { $0.candidates.isEmpty ? .trash : .command }) }
+
+    static let packageManagers = Self(
+        id: "package-manager-caches", title: "Package manager caches",
+        summary: "Runs uv’s and npm’s own cache maintenance, which keeps what installs still need.",
+        safety: .recoverable, defaultHours: 0, tools: CacheTool.managers)
+
+    static let downloads = Self(
+        id: "tool-download-caches", title: "Tool download caches",
+        summary:
+            "pip, Yarn, SwiftPM, Bun and Gradle caches untouched for a month, cleared with the tool’s own command where it has one.",
+        safety: .recoverable, defaultHours: 720, tools: CacheTool.downloads)
+
+    static let builds = Self(
+        id: "tool-build-caches", title: "Shared build caches",
+        summary:
+            "Go’s build cache and the Simulator’s shared caches, untouched for a week while nothing uses them.",
+        safety: .regenerable, defaultHours: 168, tools: CacheTool.builds)
 
     func territory(in context: TidyContext) -> [URL] {
-        CacheTool.all.map { context.home.appending(path: $0.cache, directoryHint: .isDirectory) }
+        tools.map { context.home.appending(path: $0.cache, directoryHint: .isDirectory) }
     }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        CacheTool.all.compactMap { try? evaluate($0, context: context, measure: true) }
+        tools.compactMap { try? evaluate($0, context: context, measure: true) }
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
-        guard finding.rule == id, let tool = CacheTool.all.first(where: { $0.owner == finding.owner }) else {
+        guard finding.rule == id, let tool = tools.first(where: { $0.owner == finding.owner }) else {
             throw Failure("This finding belongs to another rule.")
         }
         try Toolchain.confirm(try evaluate(tool, context: context, measure: false), matches: finding)
     }
 
     func evaluate(_ tool: CacheTool, context: TidyContext, measure: Bool) throws -> TidyFinding {
-        guard let executable = tool.executable(home: context.home) else {
-            throw Failure("\(tool.owner) isn’t installed.")
+        guard !context.liveness.running(tool.users) else { throw Failure("\(tool.owner) is running.") }
+        let action: TidyAction
+        if tool.candidates.isEmpty {
+            action = .trash
+        } else {
+            guard let command = tool.command(home: context.home) else {
+                throw Failure("\(tool.owner) isn’t installed.")
+            }
+            action = TidyAction(.command, command)
         }
         let cache = context.home.appending(path: tool.cache, directoryHint: .isDirectory)
         guard Toolchain.isDirectory(cache) else { throw Failure("There’s no \(tool.owner) cache.") }
+        if context.hours(for: self) > 0 {
+            let finding = try Toolchain.idleFolder(
+                cache, rule: self, context: context, title: tool.title, detail: tool.detail, owner: tool.owner,
+                action: action)
+            guard finding.bytes > 0 else { throw Failure("It’s empty.") }
+            return finding
+        }
         try Toolchain.check(cache, context)
         let stats = measure ? TreeStats.measure(cache, deadline: Date().addingTimeInterval(20)) : TreeStats()
         return TidyFinding(
-            rule: id, path: cache.path, title: "Prune the \(tool.owner) cache", detail: tool.detail,
-            bytes: stats.bytes,
-            lastActivity: stats.newest, owner: tool.owner,
-            action: TidyAction(.command, [executable] + tool.arguments),
+            rule: id, path: cache.path, title: tool.title, detail: tool.detail, bytes: stats.bytes,
+            lastActivity: stats.newest, owner: tool.owner, action: action,
             fingerprint: try Fingerprint.of(cache))
     }
 }
