@@ -12,7 +12,8 @@ extension Tidier {
             "started": stamp(stats.started), "heartbeat": stamp(stats.heartbeat), "eventID": stats.cursor,
             "publishes": stats.publishes, "partialPublishes": stats.incrementalPublishes,
             "applies": stats.applies,
-            "rebuilds": stats.rebuilds, "uncertain": stats.uncertain,
+            "rebuilds": stats.rebuilds, "uncertain": stats.uncertain, "rereads": stats.rereads,
+            "rescans": stats.rescans, "droppedEvents": stats.dropped,
             "lastApplyMilliseconds": milliseconds(stats.lastApplySeconds),
             "lastPublishMilliseconds": milliseconds(stats.lastPublishSeconds),
             "loadMilliseconds": milliseconds(stats.loadSeconds),
@@ -42,7 +43,8 @@ extension Tidier {
                 + ", history applied \(Int(stats.replaySeconds * 1000)) ms after the stream opened",
             "Changes\t\(stats.applies) applies, \(stats.publishes) publishes (\(stats.incrementalPublishes) partial)"
                 + ", last apply \(Int(stats.lastApplySeconds * 1000)) ms, last publish "
-                + "\(Int(stats.lastPublishSeconds * 1000)) ms",
+                + "\(Int(stats.lastPublishSeconds * 1000)) ms · \(stats.rereads) folders read again, "
+                + "\(stats.rescans) subtrees walked again after \(stats.dropped) dropped events",
             "Open writers\t\(stats.openWriters) files · scan \(Int(stats.writerScanSeconds * 1000)) ms",
             "Cost\t\(String(format: "%.2f", stats.cpuSeconds)) s CPU (\(String(format: "%.1f", stats.cpuSeconds / uptime * 3600)) s an hour) · "
                 + "resident \(Self.size(stats.residentBytes)) · footprint \(Self.size(stats.footprintBytes)) "

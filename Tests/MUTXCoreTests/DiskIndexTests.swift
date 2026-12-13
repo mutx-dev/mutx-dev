@@ -66,6 +66,11 @@ private func same(_ indexed: TreeWalk?, _ walked: TreeWalk) -> Bool {
         && indexed.dataless == walked.dataless
 }
 
+/// A busy Mac makes FSEvents lose history, or drop events across what a small fixture holds; either rebuilds.
+private func lostEvents(_ status: DiskIndexStatus) -> Bool {
+    ["FSEvents lost events", "FSEvents dropped events across most of the disk"].contains(status.rebuilt)
+}
+
 /// FSEvents history is shared by the whole Mac, so these run one at a time to keep replays short.
 @Suite(.serialized)
 struct DiskIndexTests {
@@ -128,7 +133,7 @@ struct DiskIndexTests {
         try f.write("volume/inner/deep/z", bytes: 9_000)
         try f.write("home/a/more", bytes: 11_000)
         let (warm, status) = try #require(try DiskIndex.openBlocking(f.scope, in: support, rebuild: true))
-        #expect(status.rebuilt == nil || status.rebuilt == "FSEvents lost events", "\(status.rebuilt ?? "")")
+        #expect(status.rebuilt == nil || lostEvents(status), "\(status.rebuilt ?? "")")
         let (fresh, _) = try #require(try DiskIndex.openBlocking(f.scope, in: nil, rebuild: true))
         #expect(warm.differences(from: fresh).isEmpty)
         #expect(warm.bytes == TreeWalk.walk(f.base, limit: .max, deadline: nil).bytes)
@@ -218,7 +223,7 @@ struct DiskIndexTests {
         // FSEvents drops events when the volume is busier than it can record; then it names subtrees to rescan, or
         // the index starts over when history itself was lost.
         let replayed = status.rebuilt == nil
-        #expect(replayed || status.rebuilt == "FSEvents lost events", "\(status.rebuilt ?? "")")
+        #expect(replayed || lostEvents(status), "\(status.rebuilt ?? "")")
         #expect(!replayed || status.applied.reread + status.applied.rescanned >= 1)
         #expect(f.indexed(index) == f.bruteForce())
         #expect(
@@ -241,7 +246,7 @@ struct DiskIndexTests {
         try FileManager.default.removeItem(at: f.url("home/gone"))
         try FileManager.default.moveItem(at: f.url("home/from/moved"), to: f.url("home/to/moved"))
         let (index, status) = try f.open()
-        #expect(status.rebuilt == nil || status.rebuilt == "FSEvents lost events", "\(status.rebuilt ?? "")")
+        #expect(status.rebuilt == nil || lostEvents(status), "\(status.rebuilt ?? "")")
         #expect(index.walk(f.url("home/gone"), limit: .max) == nil)
         #expect(index.walk(f.url("home/from/moved"), limit: .max) == nil)
         #expect(
@@ -286,14 +291,11 @@ struct DiskIndexTests {
         dropped.droppedOnly = true
         dropped.reportedScans = [f.home.appending(path: "a").path]
         #expect(try fourth.apply(dropped).rebuild == nil)
-        // A rescan of a folder above the roots walks each of them again and keeps the rest.
-        try f.write("home/b/new", bytes: 20_000)
+        // A rescan of a folder above the roots would walk every root again, which a fresh build does for less.
         var above = DiskChanges.Found()
         above.reportedScans = [f.base.path]
-        let rescanned = try fourth.apply(above)
-        #expect(rescanned.rebuild == nil && rescanned.rescanned == 3)
-        #expect(f.indexed(fourth) == f.bruteForce())
-        // And of one root alone.
+        #expect(try fourth.apply(above).rebuild == "FSEvents dropped events across most of the disk")
+        // One root is walked again and the rest kept.
         try f.write("T/more", bytes: 5_000)
         var root = DiskChanges.Found()
         root.reportedScans = [f.temporary.path]

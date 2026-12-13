@@ -10,38 +10,99 @@ package enum OpenWriters {
         package let inode: UInt64
         /// Allocated bytes, from the vnode's own stat when it was listed.
         package let bytes: Int64
-        package let path: String
+        /// Nil unless `wantsPath` asked for it.
+        package var path: String?
     }
 
     /// `FWRITE` in `fi_openflags`; the user-space headers only define it for the kernel.
     private static let write: UInt32 = 0x0002
 
-    /// Every regular file open for writing by a process of `user`. Processes that exit while they're inspected are
-    /// skipped; the list only steers which folders are read again, so a missed file just waits for its close.
-    package static func list(user: uid_t = getuid()) -> [File] {
-        var files = Set<File>()
-        for pid in processes(user: user) {
+    /// What a listing learned about one process, so the next can skip it while it writes nothing.
+    package struct Process: Sendable {
+        let started: UInt64
+        let writes: UInt64
+        let files: [File]
+    }
+
+    /// Every regular file open for writing by a process of `user`, once each. Processes that exit while they're
+    /// inspected are skipped; the list only steers which folders are read again, so a missed file just waits for its
+    /// close.
+    ///
+    /// Listing costs a system call per descriptor, tens of thousands on a busy Mac. With `previous`, a process whose
+    /// logical writes haven't moved since that listing keeps the files it had then, unasked; writes through a
+    /// mapping don't count there, so callers pass nil now and then. A path costs a name lookup too, so it's read
+    /// only for the files `wantsPath` asks about.
+    package static func list(
+        user: uid_t = getuid(), previous: [pid_t: Process]? = nil, wantsPath: (File) -> Bool = { _ in true }
+    ) -> (files: [File], processes: [pid_t: Process]) {
+        var files = [Key: File]()
+        var fresh = Set<Key>()
+        var processes = [pid_t: Process]()
+        let size = Int32(MemoryLayout<vnode_fdinfo>.size)
+        let pathSize = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+        for pid in self.processes(user: user) {
+            let usage = writes(pid)
+            if let usage, let known = previous?[pid], known.started == usage.started,
+                known.writes == usage.writes
+            {
+                processes[pid] = known
+                for file in known.files {
+                    let key = Key(device: file.device, inode: file.inode)
+                    if files[key] == nil { files[key] = file }
+                }
+                continue
+            }
             guard let descriptors = descriptors(pid) else { continue }
-            let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+            var own = [File]()
             for descriptor in descriptors where descriptor.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
-                var info = vnode_fdinfowithpath()
-                guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size,
+                var info = vnode_fdinfo()
+                guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEINFO, &info, size) == size,
                     info.pfi.fi_openflags & write != 0
                 else { continue }
-                let stat = info.pvip.vip_vi.vi_stat
+                let stat = info.pvi.vi_stat
                 guard UInt32(stat.vst_mode) & UInt32(S_IFMT) == UInt32(S_IFREG) else { continue }
-                let path = withUnsafeBytes(of: info.pvip.vip_path) {
-                    String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+                let key = Key(device: Int32(bitPattern: stat.vst_dev), inode: stat.vst_ino)
+                var file = File(device: key.device, inode: key.inode, bytes: stat.vst_blocks * 512)
+                if fresh.contains(key), let listed = files[key], listed.path != nil || !wantsPath(file) {
+                    own.append(listed)
+                    continue
                 }
-                guard path.hasPrefix("/") else { continue }
-                files.insert(
-                    File(
-                        device: Int32(bitPattern: stat.vst_dev), inode: stat.vst_ino,
-                        bytes: stat.vst_blocks * 512,
-                        path: path))
+                if wantsPath(file) {
+                    var named = vnode_fdinfowithpath()
+                    guard
+                        proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &named, pathSize)
+                            == pathSize
+                    else { continue }
+                    let path = withUnsafeBytes(of: named.pvip.vip_path) {
+                        String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+                    }
+                    guard path.hasPrefix("/") else { continue }
+                    file.path = path
+                }
+                files[key] = file
+                fresh.insert(key)
+                own.append(file)
+            }
+            if let usage { processes[pid] = Process(started: usage.started, writes: usage.writes, files: own) }
+        }
+        return (Array(files.values), processes)
+    }
+
+    /// When a process started and how many bytes it has written, through any descriptor.
+    private static func writes(_ pid: pid_t) -> (started: UInt64, writes: UInt64)? {
+        var info = rusage_info_v4()
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
             }
         }
-        return Array(files)
+        guard result == 0 else { return nil }
+        return (info.ri_proc_start_abstime, info.ri_logical_writes)
+    }
+
+    private struct Key: Hashable {
+        let device: Int32
+        let inode: UInt64
     }
 
     private static func processes(user: uid_t) -> [pid_t] {

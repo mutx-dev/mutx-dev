@@ -22,8 +22,8 @@ extension DiskIndex {
     /// Brings the index up to date with changes FSEvents reported, whether replayed from history or delivered live.
     /// A folder whose direct contents changed is read again, and its aggregates follow from the new numbers; a
     /// subfolder that appeared is walked, one that went away is dropped with everything below it. A folder FSEvents
-    /// could only say something below changed in is walked again whole. Lost history, a rescan at or above a root
-    /// or a root that was replaced can't be applied and returns a reason to rebuild.
+    /// could only say something below changed in is walked again whole, and so is a root FSEvents names. Lost
+    /// history, rescans of most of the index or a root that was replaced return a reason to rebuild instead.
     ///
     /// Must not run concurrently with reads of the index.
     package func apply(_ changes: DiskChanges.Found, stopped: @escaping @Sendable () -> Bool = { false }) throws
@@ -95,6 +95,13 @@ extension DiskIndex {
         }
         rescans = rescans.filter { !inside($0, rescans, orSelf: false) }
         rereads = rereads.filter { !inside($0, rescans, orSelf: true) }
+        // Dropped events often name every root at once. Walking most of the index again is a walk of the whole disk
+        // that a fresh build does for less, and callers space rebuilds out: the resident's apply cost several times
+        // a cold build when it rescanned every root.
+        if rescans.reduce(0, { $0 + Int(records[Int($1)].size) }) * 2 > records.count {
+            result.rebuild = "FSEvents dropped events across most of the disk"
+            return result
+        }
 
         // Cloud-only files and folders must never download while they are listed.
         let previous = getiopolicy_np(IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD)

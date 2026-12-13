@@ -68,6 +68,10 @@ package final class SharedIndex: @unchecked Sendable {
         package var incrementalPublishes = 0
         package var applies = 0
         package var rebuilds = 0
+        /// Folders read again, subtrees walked again, and events FSEvents dropped, since the start.
+        package var rereads = 0
+        package var rescans = 0
+        package var dropped = 0
         package var lastApplySeconds = 0.0
         package var lastPublishSeconds = 0.0
         package var loadSeconds = 0.0
@@ -183,6 +187,9 @@ package final class SharedIndex: @unchecked Sendable {
             result.incrementalPublishes = Int(word(.incrementalPublishes))
             result.applies = Int(word(.applies))
             result.rebuilds = Int(word(.rebuilds))
+            result.rereads = Int(word(.rereads))
+            result.rescans = Int(word(.rescans))
+            result.dropped = Int(word(.dropped))
             result.lastApplySeconds = seconds(.lastApply)
             result.lastPublishSeconds = seconds(.lastPublish)
             result.loadSeconds = seconds(.load)
@@ -379,7 +386,7 @@ enum SharedLayout {
     enum Stat: Int, CaseIterable {
         case started, cursor, directories, publishes, incrementalPublishes, applies, rebuilds, lastApply
         case lastPublish, load, replay, build, openWriters, writerScan, cpu, resident, footprint
-        case peakFootprint, saved, uncertain
+        case peakFootprint, saved, uncertain, rereads, rescans, dropped
     }
 
     // Aggregate flags, above the record's own `DiskIndex.Flag`s.

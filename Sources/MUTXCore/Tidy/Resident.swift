@@ -58,10 +58,14 @@ package final class ResidentIndexer: @unchecked Sendable {
     private var latest: UInt64 = 0
     private var urgent = false
     private var holding: Bool { !deferred.reportedFolders.isEmpty || !deferred.reportedScans.isEmpty }
-    private var writerBytes = [OpenWriterKey: Int64]()
+    private var writers = [OpenWriterKey: OpenWriter]()
+    private var writerProcesses = [pid_t: OpenWriters.Process]()
+    private var writerScans = 0
     private var structureChanges = 0
     private var applies = 0
     private var rebuilds = 0
+    private var rereads = 0
+    private var rescans = 0
     private var numbers = [SharedLayout.Stat: UInt64]()
     private var finished: (@Sendable () -> Void)?
 
@@ -223,12 +227,15 @@ package final class ResidentIndexer: @unchecked Sendable {
             kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped
                 | kFSEventStreamEventFlagKernelDropped | kFSEventStreamEventFlagMount
                 | kFSEventStreamEventFlagUnmount)
+        let drops = FSEventStreamEventFlags(
+            kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped)
         let done = FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone)
         var found = DiskChanges.Found()
         var newest: UInt64 = 0
         var replayed = false
         var probes = [String]()
         var structural = Set<String>()
+        var dropped = 0
         let folder = FSEventStreamEventFlags(kFSEventStreamEventFlagItemIsDir)
         let shape = FSEventStreamEventFlags(
             kFSEventStreamEventFlagItemCreated | kFSEventStreamEventFlagItemRemoved
@@ -242,6 +249,7 @@ package final class ResidentIndexer: @unchecked Sendable {
             if flags & lost != 0 { found.everything = true }
             if flags & whole != 0 {
                 found.reportedScans.insert(path)
+                if flags & drops != 0 { dropped += 1 }
             } else {
                 // A file event changes its folder's listing; so does a folder made, removed or renamed. Rereading
                 // the parent picks up the entry's new numbers and walks or drops subfolders.
@@ -252,7 +260,8 @@ package final class ResidentIndexer: @unchecked Sendable {
             }
         }
         let replaying = collector.add(
-            found, newest: newest, historyDone: replayed, probes: probes, structural: structural)
+            found, newest: newest, historyDone: replayed, probes: probes, structural: structural,
+            dropped: dropped)
         if replaying && !replayed { return }
         schedule()
     }
@@ -312,6 +321,8 @@ package final class ResidentIndexer: @unchecked Sendable {
         }
         if let first { numbers[.replay] = nanoseconds(Date().timeIntervalSince(first)) }
         applies += 1
+        rereads += applied.reread
+        rescans += applied.rescanned
         if let reason = applied.rebuild {
             rebuild(reason)
             return
@@ -399,20 +410,37 @@ package final class ResidentIndexer: @unchecked Sendable {
         let inode: UInt64
     }
 
-    /// Queues the folders of open files that grew or shrank since the last tick, and every one on the first.
+    private struct OpenWriter {
+        let bytes: Int64
+        let watched: Bool
+    }
+
+    /// Queues the folders of open files that grew or shrank since the last tick, and every one on the first. Only
+    /// those files' paths are read; the rest keep what the last tick learned. Processes that wrote nothing are
+    /// skipped, except on every tenth tick, which also catches writes through mappings.
     private func scanWriters() {
         let clock = Date()
-        let files = OpenWriters.list()
-        var seen = [OpenWriterKey: Int64]()
+        let known = writers
+        let (files, processes) = OpenWriters.list(previous: writerScans % 10 == 0 ? nil : writerProcesses) {
+            known[OpenWriterKey(device: $0.device, inode: $0.inode)]?.bytes != $0.bytes
+        }
+        writerProcesses = processes
+        writerScans += 1
+        var seen = [OpenWriterKey: OpenWriter]()
         var found = DiskChanges.Found()
         let roots = scope.roots.map { $0.path + "/" }
-        for file in files where roots.contains(where: file.path.hasPrefix) {
+        for file in files {
             let key = OpenWriterKey(device: file.device, inode: file.inode)
-            seen[key] = file.bytes
-            if writerBytes[key] != file.bytes { found.reportedFolders.insert(Self.parent(of: file.path)) }
+            if let path = file.path {
+                let watched = roots.contains(where: path.hasPrefix)
+                seen[key] = OpenWriter(bytes: file.bytes, watched: watched)
+                if watched { found.reportedFolders.insert(Self.parent(of: path)) }
+            } else if let old = known[key] {
+                seen[key] = old
+            }
         }
-        writerBytes = seen
-        numbers[.openWriters] = UInt64(seen.count)
+        writers = seen
+        numbers[.openWriters] = UInt64(seen.values.count { $0.watched })
         numbers[.writerScan] = nanoseconds(Date().timeIntervalSince(clock))
         guard !found.reportedFolders.isEmpty else { return }
         if collector.add(found, newest: 0, historyDone: false) { return }
@@ -441,6 +469,9 @@ package final class ResidentIndexer: @unchecked Sendable {
         numbers[.incrementalPublishes] = UInt64(writer.incrementalPublishes)
         numbers[.applies] = UInt64(applies)
         numbers[.rebuilds] = UInt64(rebuilds)
+        numbers[.rereads] = UInt64(rereads)
+        numbers[.rescans] = UInt64(rescans)
+        numbers[.dropped] = UInt64(collector.dropped)
         numbers[.saved] = nanoseconds(saved.timeIntervalSince1970)
         numbers[.uncertain] = uncertain ? 1 : 0
         let usage = ProcessUsage.current()
@@ -524,6 +555,8 @@ private final class Collector: @unchecked Sendable {
     private var probes = [String: Bool]()
     /// Folders whose subfolders FSEvents said came or went.
     private var structural = Set<String>()
+    private var droppedEvents = 0
+    var dropped: Int { lock.withLock { droppedEvents } }
 
     func reset(replaying: Bool, start: Date) {
         lock.withLock {
@@ -536,10 +569,11 @@ private final class Collector: @unchecked Sendable {
     /// Returns whether the history replay is still running, so nothing should be applied yet.
     func add(
         _ more: DiskChanges.Found, newest id: UInt64, historyDone: Bool, probes seen: [String] = [],
-        structural folders: Set<String> = []
+        structural folders: Set<String> = [], dropped: Int = 0
     ) -> Bool {
         lock.withLock {
             structural.formUnion(folders)
+            droppedEvents += dropped
             for probe in seen where probes[probe] != nil { probes[probe] = true }
             if more.everything { found.everything = true }
             found.reportedFolders.formUnion(more.reportedFolders)
