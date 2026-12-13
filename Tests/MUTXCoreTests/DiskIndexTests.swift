@@ -215,10 +215,11 @@ struct DiskIndexTests {
         try handle.close()
         try f.write("T/new/deeper/file", bytes: 20_000)
         let (index, status) = try f.open()
-        // FSEvents drops events when the volume is busier than it can record; then the index must start over.
+        // FSEvents drops events when the volume is busier than it can record; then it names subtrees to rescan, or
+        // the index starts over when history itself was lost.
         let replayed = status.rebuilt == nil
         #expect(replayed || status.rebuilt == "FSEvents lost events", "\(status.rebuilt ?? "")")
-        #expect(!replayed || status.applied.reread >= 1)
+        #expect(!replayed || status.applied.reread + status.applied.rescanned >= 1)
         #expect(f.indexed(index) == f.bruteForce())
         #expect(
             same(
@@ -279,6 +280,12 @@ struct DiskIndexTests {
         var lost = DiskChanges.Found()
         lost.everything = true
         #expect(try fourth.apply(lost).rebuild != nil)
+        // Dropped events alone name what to scan again.
+        var dropped = DiskChanges.Found()
+        dropped.everything = true
+        dropped.droppedOnly = true
+        dropped.reportedScans = [f.home.appending(path: "a").path]
+        #expect(try fourth.apply(dropped).rebuild == nil)
         // A rescan of a folder above the roots walks each of them again and keeps the rest.
         try f.write("home/b/new", bytes: 20_000)
         var above = DiskChanges.Found()

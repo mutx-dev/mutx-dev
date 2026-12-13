@@ -30,7 +30,8 @@ extension DiskIndex {
         -> Applied
     {
         var result = Applied()
-        if changes.everything {
+        // Dropped events come with rescans of what they concern, applied below.
+        if changes.everything && !changes.droppedOnly {
             result.rebuild = "FSEvents lost events"
             return result
         }
