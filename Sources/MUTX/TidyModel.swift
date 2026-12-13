@@ -192,6 +192,8 @@ final class UndoToken {
     var entries: [TidyEntry]
     /// True while the action sits on the redo stack.
     var undone = false
+    /// True from Undo until its items are back. Redo can't be checked against items still in Trash.
+    var puttingBack = false
 
     init(entries: [TidyEntry]) { self.entries = entries }
 
@@ -595,6 +597,7 @@ final class TidyModel {
                 guard let self, let manager else { return }
                 // Undo runs inside the manager's undo group, so the redo must be registered right now.
                 self.registerRedo(token, on: manager)
+                token.puttingBack = true
                 self.enqueue { model in await model.putBack(token) }
             }
         }
@@ -626,6 +629,8 @@ final class TidyModel {
     private func putBack(_ token: UndoToken) async {
         banner = nil
         await restore(token.entries.filter { $0.state == .trashed })
+        token.puttingBack = false
+        await pruneRedo()
     }
 
     /// The Redo half: moves the same items to Trash again, only while each is still the item that was put back.
@@ -649,7 +654,8 @@ final class TidyModel {
 
     /// Redo stays available only while every put-back item is unchanged; otherwise it is removed from the menu.
     private func pruneRedo() async {
-        for token in tokens where token.undone {
+        // A survey finishing between Undo and the put-back would otherwise drop the Redo it just registered.
+        for token in tokens where token.undone && !token.puttingBack {
             guard !(await actions.journal.redoable(token.entries.map(\.id))) else { continue }
             undoManager?.removeAllActions(withTarget: token)
             tokens.removeAll { $0 === token }

@@ -180,7 +180,7 @@ struct TidyModelTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(["scratch", "pytest"], forKey: "tidy.consented")
 
-        let model = TidyModel(defaults: defaults, policyFile: file)
+        let model = self.model(fixture, rules: [], defaults: defaults)
 
         #expect(model.policy.consented == ["kept", "pytest", "scratch"])
         #expect(TidyPolicy.load(from: file).consented == ["kept", "pytest", "scratch"])
@@ -196,7 +196,7 @@ struct TidyModelTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(["scratch"], forKey: "tidy.consented")
 
-        let model = TidyModel(defaults: defaults, policyFile: file)
+        let model = self.model(fixture, rules: [], defaults: defaults)
         #expect(model.policyProblem != nil)
         #expect(!model.update { $0.automatic = true })
         #expect(defaults.stringArray(forKey: "tidy.consented") == ["scratch"])
