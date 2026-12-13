@@ -270,9 +270,13 @@ final class IndexWalk: @unchecked Sendable {
                     return
                 }
             } else {
-                opened = open(unit.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+                // Written off while macOS held the open for a permission request: the pool moved on.
+                guard
+                    let (descriptor, code) = pool.open(
+                        unit.path, { open(unit.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC) })
+                else { return }
+                opened = descriptor
                 guard opened >= 0 else {
-                    let code = errno
                     if code != ENOENT && code != ENOTDIR {
                         _ = part.add(
                             name: unit.name, parent: unit.parent, inode: unit.expected?.inode ?? 0,
@@ -312,9 +316,11 @@ final class IndexWalk: @unchecked Sendable {
                 }
                 let path = folder.path + "/" + name
                 let parent = IndexRef(part: id, index: folder.record)
-                let child = openat(folder.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard
+                    let (child, code) = pool.open(
+                        path, { openat(folder.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) })
+                else { return }
                 guard child >= 0 else {
-                    let code = errno
                     if code != ENOENT {
                         _ = part.add(
                             name: name, parent: parent, inode: expected.st_ino,

@@ -173,15 +173,17 @@ package struct CoverageReport: Sendable {
         DiskAccess.current(home: home) == .granted
     }
 
-    /// Reading these asks for permission (Files and Folders, iCloud, File Provider, App Data, Contacts, Calendars)
-    /// unless the app has Full Disk Access. Mail, Messages, Safari and the like fail with EPERM without asking and
-    /// stay in the walk. Photos libraries, wherever they are, are skipped by their extension.
+    /// Reading these asks for permission (Files and Folders, iCloud, File Provider, App Data, Contacts, Calendars,
+    /// Media & Apple Music) unless the app has Full Disk Access. Mail, Messages, Safari and the like fail with EPERM
+    /// without asking and stay in the walk. Photos, Music and TV libraries, wherever they are, are skipped by their
+    /// extension. A process with no window can't show the request, so its open() waits on it indefinitely: the
+    /// resident indexer sat in the TV folder for minutes.
     static let promptingFolders = [
         "Desktop", "Documents", "Downloads", "Library/Mobile Documents", "Library/CloudStorage",
         "Library/Containers", "Library/Group Containers", "Library/Application Support/AddressBook",
-        "Library/Calendars", "Library/Reminders",
+        "Library/Calendars", "Library/Reminders", "Movies/TV", "Music/Music",
     ]
-    static let promptingExtensions = [".photoslibrary"]
+    static let promptingExtensions = [".photoslibrary", ".musiclibrary", ".tvlibrary"]
 
     /// The person's own folders in home. Everything inside counts as their files unless a rule or a checkout
     /// accounts for it first.

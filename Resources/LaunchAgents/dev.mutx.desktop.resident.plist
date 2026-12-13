@@ -5,13 +5,12 @@
     <key>BundleProgram</key><string>Contents/MacOS/MUTX</string>
     <key>KeepAlive</key><true/>
     <key>Label</key><string>dev.mutx.desktop.resident</string>
-    <key>LowPriorityIO</key><true/>
     <key>MachServices</key>
     <dict>
         <key>dev.mutx.desktop.resident</key><true/>
     </dict>
     <key>Nice</key><integer>10</integer>
-    <key>ProcessType</key><string>Background</string>
+    <key>ProcessType</key><string>Adaptive</string>
     <key>ProgramArguments</key>
     <array>
         <string>MUTX</string>

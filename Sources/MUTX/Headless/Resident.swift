@@ -12,8 +12,9 @@ enum ResidentAgent {
 
     static var service: SMAppService { .agent(plistName: plistName) }
 
-    /// Background process type and low-priority I/O put it on efficiency cores with throttled disk reads. The
-    /// Mach service is the XPC channel for requests shared memory doesn't answer.
+    /// Adaptive process type: launchd keeps it at low priority and boosts it while it answers an XPC request.
+    /// Not Background with low-priority I/O: that throttled its disk reads so hard on a busy Mac that the first
+    /// replay took minutes. The Mach service is the XPC channel for requests shared memory doesn't answer.
     static func plist(label: String = label) -> [String: Any] {
         [
             "Label": label,
@@ -21,8 +22,7 @@ enum ResidentAgent {
             "ProgramArguments": ["MUTX", "--resident"],
             "KeepAlive": true,
             "RunAtLoad": true,
-            "ProcessType": "Background",
-            "LowPriorityIO": true,
+            "ProcessType": "Adaptive",
             "Nice": 10,
             "ThrottleInterval": 60,
             "MachServices": [label: true],
@@ -37,8 +37,8 @@ enum ResidentAgent {
 /// `MUTX --resident`: runs the indexer until launchd or a signal stops it, or for `seconds` when measuring.
 enum ResidentMode {
     static func run(seconds: Double?) async -> Int32 {
-        // What launchd's Background process type does, for a run started from a terminal.
-        setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)
+        // Utility-class disk I/O: yields to interactive work without stalling behind every other process.
+        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY)
         let home = URL(filePath: NSHomeDirectory(), directoryHint: .isDirectory)
         let access = CoverageReport.hasFullDiskAccess(home: home)
         let scope = DiskIndexScope(

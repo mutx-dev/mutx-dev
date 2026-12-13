@@ -14,7 +14,8 @@ import Foundation
 /// when the process stops. Lost history, a replaced root or a rescan at a root walks the disk again, at most every
 /// five minutes, and the index is walked again once a day as on every other path.
 ///
-/// Runs on background-priority queues, so macOS keeps it on efficiency cores and throttles its disk reads.
+/// Runs on utility-priority queues: low enough to yield to interactive work, high enough that its disk reads aren't
+/// throttled behind everything else on a busy Mac.
 package final class ResidentIndexer: @unchecked Sendable {
     package struct Options: Sendable {
         package var latency: TimeInterval = 0.5
@@ -33,8 +34,10 @@ package final class ResidentIndexer: @unchecked Sendable {
     package let scope: DiskIndexScope
     package let directory: URL
     let options: Options
-    private let queue = DispatchQueue(label: "dev.mutx.resident", qos: .background)
-    private let events = DispatchQueue(label: "dev.mutx.resident.events", qos: .background)
+    // Utility, not background: background threads have their disk reads throttled behind every other process,
+    // and on a busy Mac that held the first replay for minutes before anything was published.
+    private let queue = DispatchQueue(label: "dev.mutx.resident", qos: .utility)
+    private let events = DispatchQueue(label: "dev.mutx.resident.events", qos: .utility)
     private let gate = ReadWriteGate()
     private let collector = Collector()
     private var writer: SharedIndexWriter
