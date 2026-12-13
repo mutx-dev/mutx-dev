@@ -145,11 +145,7 @@ extension Tidier {
             return .failure("Changes since a generation need the resident indexer: mutx --resident.")
         }
         // Without a resident: the disk index as every other command opens it.
-        let context = await environment.context()
-        let scope = DiskIndexScope(
-            home: context.home, temporary: context.temporary, shared: URL(filePath: "/private/tmp"),
-            fullDiskAccess: CoverageReport.hasFullDiskAccess(home: context.home))
-        guard let (index, _) = try? await DiskIndex.open(scope, in: environment.indexFolder),
+        guard let (index, _) = try? await DiskIndex.open(environment.indexScope(), in: environment.indexFolder),
             let walk = index.subtree(path)
         else { return .failure("The disk index doesn’t record \(path).", code: HeadlessReport.nothing) }
         let object: [String: Any] = [

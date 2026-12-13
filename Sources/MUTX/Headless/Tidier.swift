@@ -46,6 +46,14 @@ struct HeadlessEnvironment: Sendable {
     var sharedIndex: @Sendable () -> SharedIndex? = { nil }
     /// Where the disk index and the shared snapshot live.
     var indexFolder: URL = DiskIndex.directory(default: TidyJournal.directory)
+    /// The disk index's survey scope: home and the temporary folders. Indexing needs no process census, which
+    /// takes a third of a second with many agents running.
+    var indexScope: @Sendable () -> DiskIndexScope = {
+        let home = URL(filePath: NSHomeDirectory(), directoryHint: .isDirectory)
+        return DiskIndexScope(
+            home: home, temporary: StorageLocation.physical(FileManager.default.temporaryDirectory),
+            shared: URL(filePath: "/private/tmp"), fullDiskAccess: CoverageReport.hasFullDiskAccess(home: home))
+    }
 
     /// Whether Bollard is on and which folders the person chose. The CLI and both LaunchAgents share the app's
     /// defaults domain, so they see the same folders.
@@ -296,16 +304,13 @@ struct Tidier: Sendable {
     func index(verify: Bool = false, bench: Bool = false, scope root: String? = nil) async -> HeadlessReport {
         if bench { return await benchmark() }
         if !verify, root == nil, let shared = environment.sharedIndex() { return resident(shared) }
-        let context = await environment.context()
         let folder = environment.indexFolder
-        let access = CoverageReport.hasFullDiskAccess(home: context.home)
+        let home = environment.indexScope()
+        let access = home.fullDiskAccess
         let scope =
             root.map {
                 DiskIndexScope(root: URL(filePath: $0, directoryHint: .isDirectory), fullDiskAccess: access)
-            }
-            ?? DiskIndexScope(
-                home: context.home, temporary: context.temporary, shared: URL(filePath: "/private/tmp"),
-                fullDiskAccess: access)
+            } ?? home
         let opened: (DiskIndex, DiskIndexStatus)
         do {
             guard let result = try await DiskIndex.open(scope, in: folder) else {
