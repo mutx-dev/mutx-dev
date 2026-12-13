@@ -17,6 +17,21 @@ struct CommandTests {
         #expect(echo.out == Data("\(literal)\n".utf8))
     }
 
+    @Test func childrenRunAtTheCallersPriority() async throws {
+        func priority(_ level: TaskPriority) async throws -> Int {
+            let result = try await Task(priority: level) {
+                try await Command.run(
+                    "/bin/sh", ["-c", "/bin/ps -o pri= -p $$"], in: directory, environment: [:])
+            }.value
+            return try #require(
+                Int(String(decoding: result.out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+            )
+        }
+        let background = try await priority(.background)
+        let person = try await priority(.userInitiated)
+        #expect(background < person)
+    }
+
     @Test func drainsBothStreamsWhileWritingBinaryInput() async throws {
         let bytes = Data(repeating: 0, count: 2 * 1024 * 1024) + Data([0xff, 0, 0x80])
         let script = "/usr/bin/head -c 2097152 /dev/zero >&2; /bin/cat; exit 17"
