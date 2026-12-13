@@ -3,13 +3,14 @@
 # Builds the profile app (debug identifier, so its own data folder), opens it in the menu bar as a login launch
 # would, and measures CPU and memory each minute. Then a scripted agent commits every two seconds and adds a worktree every twenty seconds
 # in the first workspace root. Fails when a minute after the warm-up exceeds CPU percent or the footprint exceeds MB.
-# WINDOW=1 leaves the window open in the background instead; SwiftUI then holds about 95 MB, over the budget.
+# WINDOW=1 opens the window in an app launched hidden instead, and warms up for seven minutes: the window frees its
+# views after five minutes out of sight.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 cpu=${CPU:-0.5}
 mb=${MB:-40}
-warmup=${WARMUP:-2}
+warmup=${WARMUP:-$([[ -n ${WINDOW:-} ]] && echo 7 || echo 2)}
 quiet=${QUIET:-5}
 loaded=${LOADED:-3}
 id=dev.mutx.desktop.debug
@@ -26,7 +27,7 @@ clang -O2 -o "$work/measure" Tools/measure-usage.c
 app=$(Tools/build.sh profile | tail -1)
 osascript -e "tell application id \"$id\" to quit" 2>/dev/null || true
 sleep 2
-if [[ -n ${WINDOW:-} ]]; then open -g "$app"; else open -g "$app" --args -launchInMenuBar YES; fi
+if [[ -n ${WINDOW:-} ]]; then open -g -j "$app"; else open -g "$app" --args -launchInMenuBar YES; fi
 for _ in {1..20}; do
   pid=$(pgrep -f "$app/Contents/MacOS/MUTX" | head -1) && break
   sleep 0.5

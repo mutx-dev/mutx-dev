@@ -106,7 +106,7 @@ private struct TidyOverviewPanel: View {
     @Environment(Monitor.self) private var monitor
     @Environment(Permissions.self) private var permissions
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var plot = TidyPlot.reclaimed
+    @Remembered("tidy.plot") private var plot = TidyPlot.reclaimed
     @State private var reviewing: ReviewRequest?
 
     var body: some View {
@@ -930,7 +930,7 @@ extension CoveragePanel {
 
 private struct ActivityPanel: View {
     @Environment(TidyModel.self) private var tidy
-    @State private var expanded = Set<String>()
+    @Remembered("tidy.activity.expanded") private var expanded = Set<String>()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
