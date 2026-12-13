@@ -208,6 +208,80 @@ struct TidyModelTests {
         #expect(TidyPolicy.load(from: file).automatic)
     }
 
+    @Test func surveysAreDueOncePerSessionThenEachInterval() {
+        let now = Date()
+        #expect(Schedule.due(since: nil, minutes: 0, now: now))
+        #expect(!Schedule.due(since: now.addingTimeInterval(-86_400), minutes: 0, now: now))
+        #expect(!Schedule.due(since: now.addingTimeInterval(-29 * 60), minutes: 30, now: now))
+        #expect(Schedule.due(since: now.addingTimeInterval(-30 * 60), minutes: 30, now: now))
+        #expect(!Schedule.due(since: now.addingTimeInterval(-4 * 60), minutes: 1, now: now))
+        #expect(Schedule.due(since: now.addingTimeInterval(-5 * 60), minutes: 1, now: now))
+    }
+
+    @Test func scheduledSurveysWaitForSomeoneToLook() async throws {
+        let fixture = try TidyFixture()
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let surveys = SurveyCount()
+        let actions = TidyActions(
+            context: { _, _ in fixture.context() },
+            survey: {
+                await surveys.add()
+                return TidySurvey(date: $0.now, outcomes: [], liveness: $0.liveness.summary)
+            },
+            apply: { _, _ in fatalError("Nothing is applied.") }, restore: { _ in [:] },
+            redo: { _, _ in fatalError("Nothing is redone.") }, reconcile: {},
+            journal: TidyJournal(directory: fixture.support))
+        let model = TidyModel(
+            defaults: defaults, policyFile: fixture.support.appending(path: "policy.json"), actions: actions)
+        model.minutes = { 30 }
+        func settle() async throws {
+            for _ in 0..<200 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(!model.busy)
+        }
+
+        await model.tick()
+        #expect(await surveys.count == 0)
+        #expect(model.surveyed == nil)
+
+        model.attend(true)
+        try await settle()
+        let first = try #require(model.surveyed)
+        #expect(await surveys.count == 1)
+        await model.tick(now: first.addingTimeInterval(29 * 60))
+        #expect(!model.busy && model.surveyed == first)
+        await model.tick(now: first.addingTimeInterval(30 * 60))
+        try await settle()
+        #expect(await surveys.count == 2)
+
+        model.attend(false)
+        let later = try #require(model.surveyed).addingTimeInterval(90 * 60)
+        await model.tick(now: later)
+        #expect(!model.busy)
+        #expect(await surveys.count == 2)
+        // The menu bar panel can open without bringing MUTX forward; opening it still brings fresh figures.
+        model.surveyIfDue(now: later)
+        try await settle()
+        #expect(await surveys.count == 3)
+    }
+
+    @Test func freeSpaceIsSavedOnceAnHour() throws {
+        let fixture = try TidyFixture()
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = TidyModel(defaults: defaults, policyFile: fixture.support.appending(path: "policy.json"))
+
+        model.sampleSpace()
+        #expect(model.space.count == 1 && model.free != nil)
+        #expect(defaults.data(forKey: "tidy.space") != nil)
+        defaults.removeObject(forKey: "tidy.space")
+        model.sampleSpace()
+        #expect(model.space.count == 1)
+        #expect(defaults.data(forKey: "tidy.space") == nil)
+    }
+
     @Test func undoAndRedoGoThroughTheWindowsUndoManager() async throws {
         let fixture = try TidyFixture()
         let suite = "mutx-tests-\(UUID().uuidString)"
@@ -437,5 +511,50 @@ struct TidyOverviewTests {
         let values = TidyOverview.free(samples, dates: dates, range: .hours, calendar: calendar)
         #expect(values.suffix(2) == [20, 30])
         #expect(values.dropLast(2).allSatisfy { $0 == nil })
+    }
+}
+
+private actor SurveyCount {
+    private(set) var count = 0
+    func add() { count += 1 }
+}
+
+@MainActor
+struct MonitorScheduleTests {
+    private func monitor(alerts: Bool) throws -> (Monitor, Scratch, UserDefaults, String) {
+        let scratch = try Scratch()
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        var options = MonitorOptions()
+        options.groups = [.temporary]
+        options.menuBar = false
+        options.alerts = alerts
+        defaults.set(try JSONEncoder().encode(options), forKey: "monitor.options")
+        let monitor = Monitor(
+            defaults: defaults, home: scratch.url, historyFile: scratch.url.appending(path: "Storage.plist"),
+            temporary: scratch.url, shared: scratch.url)
+        return (monitor, scratch, defaults, suite)
+    }
+
+    @Test func storageWaitsForSomeoneUnlessAlertsNeedIt() throws {
+        let (quiet, quietScratch, quietDefaults, quietSuite) = try monitor(alerts: false)
+        defer {
+            quiet.stop()
+            quietDefaults.removePersistentDomain(forName: quietSuite)
+            withExtendedLifetime(quietScratch) {}
+        }
+        quiet.start()
+        #expect(quiet.scanned == nil && !quiet.active)
+        quiet.attend(true)
+        #expect(quiet.scanned != nil && quiet.active)
+
+        let (alerting, alertScratch, alertDefaults, alertSuite) = try monitor(alerts: true)
+        defer {
+            alerting.stop()
+            alertDefaults.removePersistentDomain(forName: alertSuite)
+            withExtendedLifetime(alertScratch) {}
+        }
+        alerting.start()
+        #expect(alerting.scanned != nil)
     }
 }

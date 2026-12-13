@@ -15,7 +15,7 @@ Agents can call the same engine: run `mutx --plan` then `mutx --apply <id>`, or 
 
 1. Choose **Find my projects…** on first launch or press **⌘L**. Select the folders where you keep code. MUTX groups each repository with its linked worktrees, including detached Codex checkouts and worktrees outside those folders.
 2. Optionally install [GitHub CLI](https://cli.github.com/) and run `gh auth login --hostname github.com`. Enable **Include GitHub repositories** to browse the repositories your account can access. Filter by owner, select one or many and pick a destination. Each clone goes in `owner/repository`. Existing folders stay untouched. You can switch to a local project while the batch runs. If a clone fails, it stays selected for a retry.
-3. Search by project, path or branch. Pin frequently used projects. Select worktrees in order and choose **Rehearse**. With live refresh on, new repositories and linked worktrees appear automatically. An empty project shows **Waiting for the first commit** until it has something to rehearse.
+3. Search by project, path or branch. Pin frequently used projects. Select worktrees in order and choose **Rehearse**. With live refresh on, new repositories and linked worktrees appear automatically. While MUTX is in the background it reads nothing; what changed meanwhile appears when you come back. An empty project shows **Waiting for the first commit** until it has something to rehearse.
 
 MUTX skips hidden directories, common build and dependency folders and symbolic links during discovery. You can explicitly add an individual project or a hidden worktree root. Use **File → Manage Workspace** to change folders or disconnect GitHub. Clearing the workspace leaves all files on your Mac.
 

@@ -84,7 +84,7 @@ Landed worktrees qualify after 24 idle hours and the rest after a week, or after
 
 ## Surfaces
 
-- **App:** a Tidy section that shows how much space was reclaimed and what is next, plus the rule list with per-rule modes, the worktree census, coverage, and activity with Undo.
+- **App:** a Tidy section that shows how much space was reclaimed and what is next, plus the rule list with per-rule modes, the worktree census, coverage, and activity with Undo. The app surveys when it comes to the front or the menu bar panel opens, at most once per monitoring interval. In the background it surveys nothing and only rereads the journal for notices, so a closed window costs no CPU; the LaunchAgent keeps `status.json` current.
 - **Menu bar:** free space, reclaimed today, the next run and the last run's result.
 - **Schedule:** a LaunchAgent (`SMAppService.agent`) runs `MUTX --tidy --trigger scheduled` hourly, even when the app is closed. It has no UI and makes no network calls.
 - **CLI** (bundle executable, symlinked as `mutx` by the user):

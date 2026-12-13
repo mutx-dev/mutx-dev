@@ -76,6 +76,34 @@ struct WorkspaceTests {
         #expect(catalog.stop().isEmpty)
     }
 
+    @Test func inTheBackgroundNothingIsReadUntilMUTXComesBack() async throws {
+        let scratch = try Scratch()
+        defer { withExtendedLifetime(scratch) {} }
+        let name = "dev.mutx.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let catalog = WorkspaceCatalog(defaults: defaults)
+        defer { _ = catalog.stop() }
+        let root = scratch.url.appendingPathComponent("Code", isDirectory: true)
+        let project = root.appendingPathComponent("Sound")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        try await Git(at: root).text("init", "--template=", "-q", "-b", "main", project.path)
+        let source = Git(at: project)
+        try await source.text("commit", "--allow-empty", "-qm", "Initial")
+        catalog.start(live: true)
+        catalog.configure([root], github: false)
+        try await wait { !catalog.scanning && catalog.projects.first?.worktrees.first?.branch == "main" }
+
+        catalog.setAwake(false)
+        #expect(catalog.watching)
+        try await source.text("switch", "-qc", "gain")
+        try await Task.sleep(for: .seconds(2))
+        #expect(!catalog.scanning && catalog.projects.first?.worktrees.first?.branch == "main")
+
+        catalog.setAwake(true)
+        try await wait { catalog.projects.first?.worktrees.first?.branch == "gain" }
+    }
+
     @Test func selectionOrderSurvivesOpeningAndMovedSourcesAreRejected() async throws {
         let name = "dev.mutx.test.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: name))

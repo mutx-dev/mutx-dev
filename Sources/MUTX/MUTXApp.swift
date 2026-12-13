@@ -194,6 +194,12 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
         monitor.start()
         tidy.start()
         studio.catalog.start(live: studio.monitorEnabled)
+        // Surveys and file watching are for someone looking at MUTX; in the background it should cost nothing.
+        let center = NotificationCenter.default
+        for name in [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification] {
+            center.addObserver(self, selector: #selector(activeChanged), name: name, object: nil)
+        }
+        activeChanged()
         Task { await permissions.refresh() }
         // A login launch belongs in the menu bar; a window would interrupt the person signing in.
         let event = NSAppleEventManager.shared().currentAppleEvent
@@ -205,6 +211,12 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
                 NSApp.windows.filter { $0.canBecomeMain && !($0 is NSPanel) }.forEach { $0.close() }
             }
         }
+    }
+
+    @objc private func activeChanged() {
+        studio.setAwake(NSApp.isActive)
+        monitor.attend(NSApp.isActive)
+        tidy.attend(NSApp.isActive)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {

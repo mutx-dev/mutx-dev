@@ -11,15 +11,26 @@ final class Watch {
 
     private let stream: FSEventStreamRef
 
-    convenience init?(files: WatchedFiles, changed: @escaping @Sendable () -> Void) {
-        self.init(paths: files.paths) { paths, _ in
+    convenience init?(
+        files: WatchedFiles, since: FSEventStreamEventId = now, changed: @escaping @Sendable () -> Void
+    ) {
+        self.init(paths: files.paths, since: since) { paths, _ in
             Task {
                 if await files.affectsPreview(paths) { changed() }
             }
         }
     }
 
-    init?(paths: [String], onEvents: @escaping @Sendable ([String], [String]) -> Void) {
+    /// Events from this moment on.
+    static let now = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+
+    /// The marker to pass as `since` later to hear, all at once, what changed while nothing was watching.
+    static var mark: FSEventStreamEventId { FSEventsGetCurrentEventId() }
+
+    init?(
+        paths: [String], since: FSEventStreamEventId = now,
+        onEvents: @escaping @Sendable ([String], [String]) -> Void
+    ) {
         guard !paths.isEmpty else { return nil }
         let handler = Handler(onEvents)
         var context = FSEventStreamContext(
@@ -46,7 +57,8 @@ final class Watch {
                     if (0..<count).contains(where: {
                         eventFlags[$0]
                             & UInt32(
-                                kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged)
+                                kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagRootChanged
+                                    | kFSEventStreamEventFlagEventIdsWrapped)
                             != 0
                     }) {
                         handler.callback([], [])
@@ -61,7 +73,7 @@ final class Watch {
                         handler.callback(names, moves)
                     }
                 },
-                &context, paths as CFArray, FSEventStreamEventId(kFSEventStreamEventIdSinceNow), 0.7,
+                &context, paths as CFArray, since, 0.7,
                 FSEventStreamCreateFlags(flags)
             )
         }
