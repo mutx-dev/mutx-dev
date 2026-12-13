@@ -130,9 +130,12 @@ struct StatusPanel: View {
                 Button {
                     Task { await tidy.tidyNow(report: false) }
                 } label: {
-                    Text(overview.automatic > 0 ? "Tidy \(Readout.size(overview.automatic))" : "Tidy Now")
+                    Text(
+                        tidy.applying
+                            ? "Tidying…"
+                            : overview.automatic > 0 ? "Tidy \(Readout.size(overview.automatic))" : "Tidy Now")
                 }
-                .buttonStyle(PrimaryAction(emphasized: true)).disabled(overview.automatic == 0 || tidy.busy)
+                .buttonStyle(PrimaryAction(emphasized: true)).disabled(overview.automatic == 0 || tidy.applying)
                 .help("Apply automatic findings now. Each item is re-checked first.")
                 Button("Open MUTX") { show(.overview) }.buttonStyle(PrimaryAction()).keyboardShortcut(.return)
                 Spacer()

@@ -338,6 +338,39 @@ struct TidyModelTests {
         #expect(try String(contentsOf: second, encoding: .utf8) == "someone else's")
     }
 
+    @Test func aTidyShowsAtOnceWithoutWaitingForTheNextCheck() async throws {
+        let fixture = try TidyFixture()
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let item = try fixture.file("home/scratch/a.log", "a")
+        let kept = try fixture.file("home/scratch/b.log", "b")
+        let findings = [try fixture.finding(item, rule: "scratch"), try fixture.finding(kept, rule: "scratch")]
+        let executor = fixture.executor([StubRule(id: "scratch")])
+        let actions = TidyActions(
+            context: { _, _ in fixture.context() },
+            survey: { context in
+                let present = findings.filter { FileManager.default.fileExists(atPath: $0.path ?? "") }
+                return TidySurvey(
+                    date: context.now,
+                    outcomes: [.init(rule: "scratch", findings: present, problem: nil, seconds: 0)],
+                    liveness: context.liveness.summary)
+            },
+            apply: { await executor.apply($0, trigger: .manual, context: $1) },
+            restore: { await executor.restore($0) }, redo: { await executor.redo($0, context: $1) },
+            reconcile: { await executor.reconcile() }, journal: TidyJournal(directory: fixture.support))
+        let model = TidyModel(
+            defaults: defaults, policyFile: fixture.support.appending(path: "policy.json"), actions: actions)
+        model.refresh(projectFolders: [])
+        for _ in 0..<200 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(model.survey?.findings.count == 2)
+
+        let run = try #require(await model.apply([findings[0]], report: true))
+        // Before the check that follows has had a chance to run.
+        #expect(model.survey?.findings.map(\.path) == [kept.path])
+        #expect(model.lastRun?.id == run.id && model.report?.id == run.id)
+    }
+
     @Test func theBannersUndoPutsEverythingBack() async throws {
         let fixture = try TidyFixture()
         let suite = "mutx-tests-\(UUID().uuidString)"
