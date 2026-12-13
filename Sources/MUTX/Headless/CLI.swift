@@ -23,6 +23,8 @@ enum HeadlessCommand: Equatable {
     case usage(json: Bool, range: TimeRange)
     case hookSnippet(HookHarness)
     case mcp
+    /// Benchmarks only: asks the system helper to empty the page cache, so a timed scan starts cold.
+    case purgePageCache
 }
 
 enum HookHarness: String, Equatable, CaseIterable {
@@ -85,6 +87,14 @@ enum Headless {
         case .mcp:
             await MCPServer.serve(environment: environment)
             return HeadlessReport.done
+        case .purgePageCache:
+            do {
+                try await SystemHelperClient.live.purgePageCache()
+                return HeadlessReport.done
+            } catch {
+                FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+                return HeadlessReport.error
+            }
         case .hookSnippet(let harness):
             let executable =
                 Bundle.main.executableURL?.resolvingSymlinksInPath().path
@@ -175,6 +185,7 @@ enum Headless {
         case "--help", "-h": command = .help
         case "--version": command = .version
         case "--mcp": command = .mcp
+        case "--purge-page-cache": command = .purgePageCache
         case "--status":
             allowed = ["--json", "--fresh"]
             command = .status(json: false, fresh: false)

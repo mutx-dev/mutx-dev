@@ -201,6 +201,7 @@ struct HeadlessTests {
         #expect(
             try Headless.parse(["--resident", "--disable", "--json"])
                 == .resident(seconds: nil, enable: false, json: true))
+        #expect(try Headless.parse(["--purge-page-cache"]) == .purgePageCache)
         #expect(try Headless.parse(["--forget-corrections"]) == .forgetCorrections(nil, json: false))
         #expect(try Headless.parse(["--forget-corrections", "--json"]) == .forgetCorrections(nil, json: true))
         #expect(
@@ -215,6 +216,7 @@ struct HeadlessTests {
             ["open", "--status"], ["--plan", "--rule"], ["--forget-corrections", "a", "b"],
             ["--size"], ["--size", "/p", "--since", "x"], ["--resident", "--enable", "--disable"],
             ["--resident", "--seconds", "0"], ["--status", "--bench"],
+            ["--purge-page-cache", "--json"],
         ] {
             #expect(throws: (any Error).self, "\(invalid)") { try Headless.parse(invalid) }
         }

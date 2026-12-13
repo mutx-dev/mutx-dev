@@ -1,5 +1,5 @@
 import Foundation
-import Security
+import MUTXSystem
 
 /// Requests to the resident indexer for what shared memory doesn't hold. Payloads are property lists.
 @objc package protocol ResidentRequests {
@@ -15,31 +15,13 @@ import Security
     func synchronize(reply: @escaping (UInt64) -> Void)
 }
 
-/// The Mach service the resident LaunchAgent declares: the bundle identifier plus `.resident`.
+/// The Mach service the resident LaunchAgent declares: the app's bundle identifier plus `.resident`.
 package enum ResidentService {
-    package static var name: String { (Bundle.main.bundleIdentifier ?? "dev.mutx.desktop.debug") + ".resident" }
+    package static var name: String { SystemNames.app + ".resident" }
 
-    /// Only the same app may connect: its bundle identifier, and in a Developer ID build its team. An ad hoc
-    /// development build has no team to pin, so it is pinned to the identifier alone.
-    package static var requirement: String? {
-        var code: SecCode?
-        guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }
-        var staticCode: SecStaticCode?
-        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else { return nil }
-        var information: CFDictionary?
-        guard
-            SecCodeCopySigningInformation(
-                staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &information)
-                == errSecSuccess,
-            let info = information as? [String: Any],
-            let identifier = info[kSecCodeInfoIdentifier as String] as? String
-        else { return nil }
-        if let team = info[kSecCodeInfoTeamIdentifier as String] as? String, !team.isEmpty {
-            return
-                "identifier \"\(identifier)\" and anchor apple generic and certificate leaf[subject.OU] = \"\(team)\""
-        }
-        return "identifier \"\(identifier)\""
-    }
+    /// Only the same app may connect, on either side: in a release build its identifier signed by MUTX's team, the
+    /// same pin the root helper uses; in a debug build, ad hoc signed, its identifier alone.
+    package static var requirement: String { SystemNames.clientRequirement() }
 }
 
 /// The resident's side: accepts connections from the same app and answers with the handlers it was given.
@@ -72,9 +54,7 @@ package final class ResidentListener: NSObject, NSXPCListenerDelegate, @unchecke
         listener = NSXPCListener(machServiceName: name)
         self.handlers = handlers
         super.init()
-        if let requirement = ResidentService.requirement {
-            listener.setConnectionCodeSigningRequirement(requirement)
-        }
+        listener.setConnectionCodeSigningRequirement(ResidentService.requirement)
         listener.delegate = self
     }
 
@@ -140,7 +120,7 @@ package enum ResidentClient {
     ) async -> T? {
         let connection = NSXPCConnection(machServiceName: ResidentService.name, options: [])
         connection.remoteObjectInterface = NSXPCInterface(with: ResidentRequests.self)
-        if let requirement = ResidentService.requirement { connection.setCodeSigningRequirement(requirement) }
+        connection.setCodeSigningRequirement(ResidentService.requirement)
         connection.resume()
         defer { connection.invalidate() }
         let once = Once<T?>()

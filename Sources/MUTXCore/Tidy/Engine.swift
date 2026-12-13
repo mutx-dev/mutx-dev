@@ -3,7 +3,9 @@ import Foundation
 /// Runs rules and applies plans. Surveys only read; acting goes through `TidyExecutor`.
 package enum TidyEngine {
     /// Every rule MUTX ships, in display order.
-    package static var rules: [any TidyRule] { agentRules + worktreeRules + toolchainRules + areaRules }
+    package static var rules: [any TidyRule] {
+        agentRules + worktreeRules + toolchainRules + areaRules + systemRules
+    }
 
     package static func rule(_ id: String) -> (any TidyRule)? { rules.first { $0.id == id } }
 
