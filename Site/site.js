@@ -33,34 +33,40 @@ revealAnswer()
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)')
 
 function horizon() {
-  const film = document.querySelector('.art video')
+  const art = document.querySelector('.horizon')
+  const canvas = art.querySelector('canvas')
   const toggle = document.querySelector('.motion')
+  // Leave the network and GPU to the still and the page until everything else has loaded.
+  const loaded = document.readyState === 'complete' ? Promise.resolve() : new Promise(done => addEventListener('load', done, { once: true }))
+  let hole
   let paused = false
   let visible = false
 
-  function update() {
-    const still = reduceMotion.matches || navigator.connection?.saveData
-    toggle.hidden = still
-    if (still || paused || !visible || document.hidden) {
-      film.pause()
-      if (still && film.hasAttribute('src')) {
-        film.removeAttribute('src')
-        film.load()
-      }
+  const still = () => reduceMotion.matches || navigator.connection?.saveData
+  const wanted = () => !still() && !paused && visible && !document.hidden
+
+  async function update() {
+    toggle.hidden = still() || hole === null
+    if (hole === null) return
+    if (!wanted()) return hole?.pause?.()
+    hole ??= loaded.then(() => import('/horizon.js')).then(({ blackHole }) =>
+      blackHole(canvas, { onReady: () => art.classList.add('live') }))
+    const ready = await hole
+    if (!ready) {
+      // No WebGL 2 with float targets: keep the still.
+      hole = null
+      toggle.hidden = true
       return
     }
-    if (!film.hasAttribute('src')) film.src = '/horizon.mp4'
-    film.play().catch(error => {
-      if (error.name !== 'AbortError') {
-        paused = true
-        showState()
-      }
-    })
+    hole = ready
+    if (wanted()) ready.play()
+    else ready.pause()
   }
   function showState() {
     toggle.classList.toggle('paused', paused)
     toggle.setAttribute('aria-label', paused ? 'Play animation' : 'Pause animation')
   }
+  canvas.addEventListener('horizonlost', () => art.classList.remove('live'))
   toggle.addEventListener('click', () => {
     paused = !paused
     showState()
@@ -71,7 +77,7 @@ function horizon() {
   new IntersectionObserver(([entry]) => {
     visible = entry.isIntersecting
     update()
-  }).observe(film)
+  }).observe(art)
 }
 
 const easing = 'cubic-bezier(.2,.8,.2,1)'

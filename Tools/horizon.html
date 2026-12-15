@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Horizon still</title>
+<style>html, body { margin: 0; background: #000 } canvas { display: block; width: 100vw; height: 100vh }</style>
+<canvas></canvas>
+<script type="module">
+// Draws one frame of the hero shader without the page fade, for Tools/horizon.sh.
+import { blackHole } from '/Site/horizon.js'
+const time = Number(new URLSearchParams(location.search).get('t') ?? 0)
+const hole = blackHole(document.querySelector('canvas'), { time, fade: false, onReady: () => {
+  hole.pause()
+  document.body.dataset.ready = ''
+} })
+hole.play()
+</script>
