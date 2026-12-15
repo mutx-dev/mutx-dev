@@ -7,39 +7,19 @@
 <style>
   @font-face { font-family: Geist; src: url(../Site/fonts/Geist.woff2) format("woff2"); font-weight: 100 900 }
   html, body { margin: 0; width: 1200px; height: 630px; overflow: hidden; color-scheme: dark }
-  body { position: relative; background: #111112; color: #fcfbf8; font: 16px/1.5 Geist, sans-serif; -webkit-font-smoothing: antialiased }
-  .weave { position: absolute; inset: 0; width: 1200px; height: 630px; fill: none }
-  .brand { position: absolute; left: 63px; top: 56px; width: 175px }
-  h1 { position: absolute; left: 60px; top: 167px; margin: 0; font-size: 112px; font-weight: 595; letter-spacing: -.055em; line-height: .98 }
-  h1 span { color: #ff4d00 }
-  p { position: absolute; left: 65px; top: 415px; margin: 0; font-size: 32px; font-weight: 430; letter-spacing: -.046em; color: #d3d2d0 }
-  .icon { position: absolute; left: 701px; top: 104px; width: 402px }
+  body { position: relative; background: #030303; color: #fcfbf8; font: 16px/1.5 Geist, sans-serif; -webkit-font-smoothing: antialiased }
+  .horizon { position: absolute; width: 1456px; height: 520px; left: -128px; top: -30px; mix-blend-mode: screen }
+  .brand { position: absolute; left: 50px; top: 42px; width: 151px }
+  h1, p { position: absolute; margin: 0; width: 100%; text-align: center }
+  h1 { top: 395px; font-size: 107px; font-weight: 575; letter-spacing: -.064em; line-height: 1.08 }
+  h1 span { color: #ff601e }
+  p { top: 530px; font-size: 31px; font-weight: 430; letter-spacing: -.039em; color: #c9c6c3 }
 </style>
 </head>
 <body>
-  <svg class="weave" viewBox="0 0 1200 630" aria-hidden="true"></svg>
+  <img class="horizon" src="../Site/horizon.webp" alt="">
   <img class="brand" src="../Site/wordmark.svg" alt="MUTX">
-  <h1>Make room<br>to build<span>.</span></h1>
+  <h1>Make room to build<span>.</span></h1>
   <p>Storage and cleanup for Mac.</p>
-  <img class="icon" src="../Site/icon.png" alt="">
-  <script>
-    const art = document.querySelector('.weave')
-    for (const [layer, color] of ['#a69a82', '#ff620d', '#ff9853'].entries()) {
-      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
-      const strands = []
-      for (let i = 0; i < 21; i++) {
-        const t = i / 20
-        const start = 526 + layer * 51 + 83 * t
-        const middle = 333 + layer * 18 + 30 * t
-        const end = 16 + 121 * t + layer * 122
-        strands.push('M-10 ' + start + ' C 330 ' + (598 + layer * 54 - 134 * t) + ' 620 ' +
-          (580 - 32 * layer - 112 * t) + ' 884 ' + middle + ' S 1150 ' + (70 + 225 * t + layer * 60) + ' 1230 ' + end)
-      }
-      path.setAttribute('stroke', color)
-      path.setAttribute('stroke-width', [1.15, 1.75, 1.25][layer])
-      path.setAttribute('d', strands.join(' '))
-      art.append(path)
-    }
-  </script>
 </body>
 </html>
