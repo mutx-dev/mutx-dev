@@ -80,6 +80,18 @@ private final class InventoryFixture {
     }
 }
 
+@Test func inventoryReviewRespectsProtectedNamesAndRechecksNewMarkers() throws {
+    let f = try InventoryFixture()
+    try f.file("Screenshots/UNREAD-notes.png")
+    let plain = try f.file("Screenshots/image.png")
+    let candidates = try f.scan("Screenshots", review: .captures).candidates
+    #expect(candidates.map(\.url) == [plain])
+    let candidate = try #require(candidates.first)
+    try f.file(".mutx-keep")
+    #expect(try f.scan("Screenshots", review: .captures).candidates.isEmpty)
+    #expect(throws: POSIXError.self) { try Inventory.validate(candidate, now: f.now) }
+}
+
 @Test func inventoryCountsOnlySurvivingRegularFilesAndAllocatedBlocks() throws {
     let f = try InventoryFixture()
     let item = try f.file("Screenshots/a.png", size: 12_345)

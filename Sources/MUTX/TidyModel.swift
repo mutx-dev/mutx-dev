@@ -13,10 +13,12 @@ struct SpaceSample: Codable, Equatable, Sendable {
     static func record(_ sample: SpaceSample, in samples: [SpaceSample], calendar: Calendar = .current)
         -> [SpaceSample]
     {
-        let hour = calendar.dateInterval(of: .hour, for: sample.date)?.start ?? sample.date
+        let hour = calendar.dateInterval(of: .hour, for: sample.date)
         let cutoff = sample.date.addingTimeInterval(-91 * 86_400)
-        var kept = samples.filter {
-            $0.date >= cutoff && (calendar.dateInterval(of: .hour, for: $0.date)?.start ?? $0.date) != hour
+        var kept = samples.filter { previous in
+            guard previous.date >= cutoff else { return false }
+            guard let hour else { return previous.date != sample.date }
+            return previous.date < hour.start || previous.date >= hour.end
         }
         kept.append(sample)
         return kept.sorted { $0.date < $1.date }
@@ -28,6 +30,7 @@ struct RuleStatus: Identifiable {
     let rule: any TidyRule
     let mode: TidyMode
     let findings: [TidyFinding]
+    let reports: [TidyFinding]
     let problem: String?
     var id: String { rule.id }
     var bytes: Int64 { findings.reduce(0) { $0 &+ $1.bytes } }
@@ -36,6 +39,8 @@ struct RuleStatus: Identifiable {
 /// The overview's numbers, derived from rules, policy, the latest survey and the journal. Pure, so it is tested.
 struct TidyOverview {
     let rules: [RuleStatus]
+    let automaticFindings: [TidyFinding]
+    let reviewFindings: [TidyFinding]
     let automatic: Int64
     let review: Int64
     /// Findings of automatic rules that the person's corrections hold for review, with why, by finding id.
@@ -47,22 +52,33 @@ struct TidyOverview {
         self.rules = rules.map { rule in
             let mode = policy.mode(for: rule)
             let outcome = mode == .off ? nil : outcomes[rule.id]
+            let items = (outcome?.findings ?? []).sorted {
+                $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes
+            }
             return RuleStatus(
-                rule: rule, mode: mode, findings: (outcome?.findings ?? []).sorted { $0.bytes > $1.bytes },
-                problem: outcome?.problem)
+                rule: rule, mode: mode, findings: items.filter(\.actionable),
+                reports: items.filter { !$0.actionable }, problem: outcome?.problem)
         }
-        let held = Dictionary(
-            self.rules.filter { $0.mode == .automatic }.flatMap(\.findings).compactMap { finding in
-                policy.held(finding).map { (finding.id, $0) }
-            }, uniquingKeysWith: { first, _ in first })
+        var held = [String: String]()
+        var ready = [TidyFinding]()
+        var review = [TidyFinding]()
+        for status in self.rules {
+            for item in status.findings {
+                if status.mode == .automatic {
+                    guard let reason = policy.held(item) else {
+                        ready.append(item)
+                        continue
+                    }
+                    held[item.id] = reason
+                }
+                review.append(item)
+            }
+        }
         self.held = held
-        let active = self.rules.filter { $0.mode != .off }.flatMap(\.findings)
-        automatic = Self.automatic(self.rules, held).reduce(0) { $0 &+ $1.bytes }
-        review = active.reduce(0) { $0 &+ $1.bytes } &- automatic
-    }
-
-    private static func automatic(_ rules: [RuleStatus], _ held: [String: String]) -> [TidyFinding] {
-        rules.filter { $0.mode == .automatic }.flatMap(\.findings).filter { held[$0.id] == nil }
+        automaticFindings = ready
+        reviewFindings = review
+        automatic = ready.reduce(0) { $0 &+ $1.bytes }
+        self.review = review.reduce(0) { $0 &+ $1.bytes }
     }
 
     /// Rules that would run unattended by default but the person has never seen as automatic. Pinned to review
@@ -100,19 +116,14 @@ struct TidyOverview {
 
     var total: Int64 { automatic &+ review }
     var findings: [TidyFinding] { rules.flatMap(\.findings) }
-    var automaticFindings: [TidyFinding] { Self.automatic(rules, held) }
-    /// What a person decides on: findings of review rules and those corrections hold back.
-    var reviewFindings: [TidyFinding] {
-        rules.flatMap { status in
-            status.findings.filter { status.mode == .review || held[$0.id] != nil }
-        }
-    }
+    var reports: [TidyFinding] { rules.flatMap(\.reports) }
+    var problems: [RuleStatus] { rules.filter { $0.problem != nil } }
 
     func group(_ group: TidyGroup) -> [RuleStatus] { rules.filter { $0.rule.group == group } }
 
     /// Bytes each run promised to free, measured at plan time: restored entries no longer count.
     static func reclaimed(_ run: TidyRun) -> Int64 {
-        run.entries.filter { $0.state != .restored }.reduce(0) { $0 &+ $1.promised }
+        run.entries.reduce(0) { $1.state == .restored ? $0 : $0 &+ $1.promised }
     }
 
     /// Bytes reclaimed per bin, split into unattended runs and runs a person started.
@@ -142,18 +153,47 @@ struct TidyOverview {
     {
         let unit: Calendar.Component = range == .hours ? .hour : .day
         var latest = [Date: SpaceSample]()
+        var interval: DateInterval?
         for sample in samples {
-            guard let bin = calendar.dateInterval(of: unit, for: sample.date)?.start else { continue }
+            // Adjacent hourly samples usually share a local day, including on DST changes.
+            if interval.map({ sample.date < $0.start || sample.date >= $0.end }) ?? true {
+                interval = calendar.dateInterval(of: unit, for: sample.date)
+            }
+            guard let bin = interval?.start else { continue }
             if latest[bin].map({ sample.date > $0.date }) ?? true { latest[bin] = sample }
         }
         return dates.map { latest[$0].map { Double($0.free) } }
     }
 }
 
+/// Only the Rules view asks for every rule. A narrower result can never drive a broader review.
+enum SurveyScope: Sendable {
+    case sweep, deep, worktrees, all
+
+    var rules: [any TidyRule] {
+        switch self {
+        case .sweep:
+            TidyEngine.rules.filter { NukeLevel.sweep.includes($0.id) }
+        case .deep:
+            TidyEngine.rules.filter {
+                NukeLevel.deep.includes($0.id) || $0.id == "idle-build-outputs" || $0.id == "idle-dependencies"
+            }
+        case .worktrees:
+            TidyEngine.rules.filter { $0.group == .worktrees }
+        case .all:
+            TidyEngine.rules
+        }
+    }
+
+    func covers(_ request: Self) -> Bool {
+        self == .all || self == request || (self == .deep && request == .sweep)
+    }
+}
+
 /// The engine calls the model makes. Tests substitute an executor that uses a stand-in Trash and journal.
 struct TidyActions: Sendable {
     var context: @Sendable (_ bollard: Bool, _ folders: [URL]) async -> TidyContext
-    var survey: @Sendable (TidyContext) async -> TidySurvey
+    var survey: @Sendable (TidyContext, SurveyScope, @escaping SurveyProgress.Observer) async -> TidySurvey
     var apply: @Sendable (TidyPlan, TidyContext) async -> TidyRun
     /// Why each entry couldn't be put back, by entry id.
     var restore: @Sendable ([TidyEntry]) async -> [String: String]
@@ -165,7 +205,7 @@ struct TidyActions: Sendable {
 
     static let live = TidyActions(
         context: { await TidyEngine.context(bollard: $0, projectFolders: $1) },
-        survey: { await TidyEngine.survey($0) },
+        survey: { await TidyEngine.survey($0, rules: $1.rules, progress: $2) },
         apply: { await TidyEngine.apply($0, trigger: .manual, context: $1) },
         restore: { await TidyEngine.restore($0) },
         redo: { await TidyEngine.redo($0, context: $1) },
@@ -211,24 +251,40 @@ struct UndoBanner: Identifiable {
 /// LaunchAgent's job, so the app only acts when a person asks.
 @Observable @MainActor
 final class TidyModel {
-    private(set) var policy: TidyPolicy
+    private(set) var policy: TidyPolicy {
+        didSet { if oldValue != policy { rebuildOverview() } }
+    }
     /// Why the saved policy can't be read. While set, the defaults apply and nothing is saved until a reset.
     private(set) var policyProblem: String?
-    private(set) var survey: TidySurvey?
+    private(set) var survey: TidySurvey? {
+        didSet { rebuildOverview() }
+    }
+    private(set) var overview: TidyOverview
     private(set) var coverage: CoverageReport?
     private(set) var runs: [TidyRun] = []
-    private(set) var reclaimedWeek: Int64 = 0
     private(set) var space: [SpaceSample]
     private(set) var free: Int64?
     private(set) var capacity: Int64?
     private(set) var phase: String?
+    private(set) var progress: SurveyProgress?
+    private(set) var surveyScope: SurveyScope?
+    @ObservationIgnored private var runningScope: SurveyScope?
+    @ObservationIgnored private var surveyRoots = [URL]()
+    private(set) var moabRefresh: UInt64 = 0
     private(set) var measuringCoverage = false
     private(set) var applying = false
+    private(set) var moveCount: (completed: Int, total: Int)?
+    private(set) var stopping = false
+    @ObservationIgnored private var currentMove: Task<TidyRun, Never>?
     private(set) var banner: UndoBanner?
     var report: CleanupReport?
+    private(set) var cleanupRun: CleanupRunState?
     var notice: String?
     var tab = TidyTab.overview
+    var intensity = NukeLevel.sweep
+    private(set) var revision: UInt64 = 0
 
+    @ObservationIgnored var inCleanup: @MainActor () -> Bool = { true }
     @ObservationIgnored var projectFolders: @MainActor () -> [URL] = { [] }
     @ObservationIgnored var bollard: @MainActor () -> Bool = { false }
     @ObservationIgnored var minutes: @MainActor () -> Int = { 30 }
@@ -261,7 +317,9 @@ final class TidyModel {
         self.defaults = defaults
         self.policyFile = policyFile
         self.actions = actions
-        (policy, policyProblem) = TidyPolicy.read(from: policyFile)
+        let loaded = TidyPolicy.read(from: policyFile)
+        (policy, policyProblem) = loaded
+        overview = TidyOverview(rules: TidyEngine.rules, policy: loaded.0, survey: nil)
         space =
             defaults.data(forKey: "tidy.space").flatMap {
                 try? JSONDecoder().decode([SpaceSample].self, from: $0)
@@ -274,8 +332,41 @@ final class TidyModel {
         "Move \(count) \(count == 1 ? "Item" : "Items") to Trash"
     }
 
-    var overview: TidyOverview { TidyOverview(rules: TidyEngine.rules, policy: policy, survey: survey) }
+    private func rebuildOverview() {
+        revision &+= 1
+        overview = TidyOverview(rules: TidyEngine.rules, policy: policy, survey: survey)
+    }
+
     var busy: Bool { phase != nil || applying }
+
+    var requestedScope: SurveyScope? {
+        guard inCleanup() else { return nil }
+        switch tab {
+        case .overview:
+            guard cleanupRun == nil else { return nil }
+            switch intensity {
+            case .sweep: return .sweep
+            case .deep: return .deep
+            case .moab: return nil
+            }
+        case .worktrees: return .worktrees
+        case .rules: return .all
+        case .coverage, .activity: return nil
+        }
+    }
+
+    var hasCurrentScope: Bool {
+        guard let requestedScope else { return false }
+        return surveyScope?.covers(requestedScope) == true && surveyRoots == projectFolders()
+    }
+
+    var canReviewSurvey: Bool {
+        guard hasCurrentScope, let survey, survey.liveness.complete, policyProblem == nil, !applying else {
+            return false
+        }
+        let age = Date.now.timeIntervalSince(survey.date)
+        return age >= -60 && age <= 4 * 3600
+    }
     var lastRun: TidyRun? { runs.first { $0.finished != nil } }
     /// The schedule runs hourly, so the next run is an hour after the last scheduled one.
     var nextScheduled: Date? {
@@ -293,11 +384,16 @@ final class TidyModel {
     func start() {
         guard timer == nil else { return }
         // The last survey's figures right away, marked by its date; a fresh survey replaces them shortly.
-        if survey == nil { survey = actions.saved() }
+        if survey == nil, let saved = actions.saved() {
+            surveyRoots = projectFolders()
+            surveyScope = .all
+            survey = saved
+        }
         installNotificationActions()
         timer = Task(priority: .background) { [weak self] in
             await self?.actions.reconcile()
             // Show history right away; the first survey can take a while on a large home folder.
+            self?.checked = .now
             await self?.reloadJournal()
             while !Task.isCancelled {
                 guard let self else { return }
@@ -315,9 +411,19 @@ final class TidyModel {
         if present { surveyIfDue() }
     }
 
-    /// Also called by the menu bar panel, which can open without bringing the app forward.
+    /// The menu can open without bringing the main window forward.
     func surveyIfDue(now: Date = .now) {
-        if !busy, Schedule.due(since: surveyed, minutes: minutes(), now: now) { refresh() }
+        guard !applying, let scope = requestedScope else { return }
+        guard runningScope != scope || surveyRoots != projectFolders() else { return }
+        if runningScope != nil { pauseStandardSurvey() }
+        if !hasCurrentScope || Schedule.due(since: surveyed, minutes: minutes(), now: now) {
+            refresh()
+        }
+    }
+
+    func scopeChanged() {
+        guard requestedScope != nil else { pauseStandardSurvey(); return }
+        if attended { surveyIfDue() }
     }
 
     /// A survey is a minute of full CPU and a few hundred megabytes on a large home folder, so the schedule only
@@ -341,30 +447,81 @@ final class TidyModel {
         bannerTask?.cancel()
         ticket += 1
         phase = nil
+        progress = nil
+        runningScope = nil
     }
 
-    /// Survey every enabled rule and reload the journal. A newer request replaces an older one. Onboarding passes
-    /// the folders it suggests so the first survey can include them before anything is saved.
+    /// Changing the foreground view cancels its predecessor. Only completed surveys can drive actions.
     func refresh(projectFolders override: [URL]? = nil) {
         guard !applying else { return }
+        guard let scope = requestedScope else {
+            pauseStandardSurvey()
+            surveyed = nil
+            return
+        }
+        let folders = override ?? projectFolders()
         ticket += 1
         let id = ticket
         task?.cancel()
+        runningScope = scope
+        if survey != nil, surveyScope?.covers(scope) != true || surveyRoots != folders {
+            surveyScope = nil
+            survey = nil
+        }
+        surveyRoots = folders
         surveyed = .now
         checked = surveyed
-        phase = "Checking rules"
-        let folders = override ?? projectFolders()
+        phase = "Checking active processes"
+        progress = nil
         let bollard = bollard()
         task = Task(priority: .utility) {
             let context = await actions.context(bollard, folders)
-            let result = await actions.survey(context)
             guard !Task.isCancelled, id == ticket else { return }
+            phase = "Reading file metadata"
+            let result = await actions.survey(context, scope) { update in
+                guard !Task.isCancelled else { return }
+                await self.receive(update, for: id)
+            }
+            guard !Task.isCancelled, id == ticket else { return }
+            surveyScope = scope
             survey = result
             (policy, policyProblem) = TidyPolicy.read(from: policyFile)
             holdNewRules()
             await reloadJournal()
-            if id == ticket { phase = nil }
+            if id == ticket { phase = nil; progress = nil; runningScope = nil }
             relieveMemory()
+        }
+    }
+
+    private func receive(_ update: SurveyProgress, for id: Int) {
+        guard id == ticket, !Task.isCancelled else { return }
+        progress = update
+        phase = update.checking
+    }
+
+    private func pauseStandardSurvey() {
+        guard !applying, phase != nil else { return }
+        ticket += 1
+        task?.cancel()
+        phase = nil
+        progress = nil
+        runningScope = nil
+        surveyed = nil
+    }
+
+    func refreshTab() {
+        if tab == .overview, cleanupRun?.report != nil { dismissResult() }
+        if tab == .overview && intensity == .moab {
+            sampleSpace()
+            moabRefresh &+= 1
+        } else if tab == .coverage {
+            measureCoverage()
+        } else if tab == .activity {
+            sampleSpace()
+            Task { await reloadJournal() }
+        } else {
+            sampleSpace()
+            refresh()
         }
     }
 
@@ -527,8 +684,9 @@ final class TidyModel {
         let before = policy
         let findings = survey?.findings ?? []
         let saved = update { policy in
-            guard !policy.protects(URL(filePath: path)) else { return }
-            policy.protected.append(path)
+            let previous = policy.protected
+            policy.protect(URL(filePath: path))
+            guard previous != policy.protected else { return }
             policy.correct(protecting: path, findings: findings, date: .now)
         }
         if saved {
@@ -558,27 +716,89 @@ final class TidyModel {
 
     // MARK: Acting
 
+    func stopMoving() {
+        guard let currentMove else { return }
+        stopping = true
+        currentMove.cancel()
+    }
+
+    private func recordProgress(_ completed: Int, _ total: Int) {
+        moveCount = (completed, total)
+    }
+
     /// Apply exactly these findings, which a person chose. The engine re-checks each one first. With `report`, the
     /// cleanup report opens afterwards. Moves to Trash can be undone with ⌘Z and from the banner.
     @discardableResult
-    func apply(_ findings: [TidyFinding], report: Bool = true) async -> TidyRun? {
-        guard !applying, !findings.isEmpty else { return nil }
+    func apply(
+        _ findings: [TidyFinding], report: Bool = true, nuke: NukePlan? = nil, personal: SpaceReview? = nil,
+        created: Date? = nil
+    ) async -> TidyRun? {
+        guard !applying, !findings.isEmpty, findings.allSatisfy(\.actionable) else { return nil }
+        dismissResult()
+        if let nuke { cleanupRun = CleanupRunState(level: nuke.level, count: findings.count) }
         applying = true
         ticket += 1
         task?.cancel()
         phase = nil
-        let context = await actions.context(bollard(), projectFolders())
-        let run = await actions.apply(TidyPlan(findings: findings, created: context.now), context)
-        applying = false
+        progress = nil
+        runningScope = nil
+        let update: MoveProgress = { completed, total in
+            await self.recordProgress(completed, total)
+        }
+        let operation = Task {
+            let context = await actions.context(bollard(), projectFolders())
+            if let personal {
+                return await personal.apply(
+                    Set(findings.map(\.id)), created: created ?? context.now, in: context, progress: update)
+            } else if let nuke {
+                return await nuke.apply(
+                    Set(findings.map(\.id)), measured: findings, in: context, progress: update)
+            } else {
+                return await actions.apply(
+                    TidyPlan(findings: findings, created: created ?? context.now), context)
+            }
+        }
+        currentMove = operation
+        let run = await withTaskCancellationHandler {
+            await operation.value
+        } onCancel: {
+            operation.cancel()
+        }
+        currentMove = nil
+        moveCount = nil
+        stopping = false
         forget(run)
         await reloadJournal()
+        if nuke != nil {
+            let receipt = await makeReport(run)
+            cleanupRun?.complete(receipt)
+        } else if report {
+            await show(run)
+        }
+        applying = false
         registerUndo(run.entries)
-        if report { await show(run) }
+        if cleanupRun != nil {
+            surveyed = nil
+            sampleSpace()
+            return run
+        }
         if run.entries.isEmpty, let skip = run.skipped.first {
             notice = "Nothing was changed. \(skip.reason)"
         }
         refresh()
         return run
+    }
+
+    func closeResult() {
+        guard cleanupRun?.report != nil else { return }
+        dismissResult()
+        refreshTab()
+    }
+
+    private func dismissResult() {
+        guard cleanupRun != nil else { return }
+        cleanupRun = nil
+        banner = nil
     }
 
     /// Drops what `run` moved from the survey on screen, so the totals change now rather than after the next check.
@@ -595,14 +815,13 @@ final class TidyModel {
             }, liveness: current.liveness)
     }
 
-    /// "Tidy now": apply every automatic finding from the latest survey.
-    func tidyNow(report: Bool = true) async {
-        await apply(overview.automaticFindings, report: report)
+    /// Opens the cleanup report for `run`.
+    func makeReport(_ run: TidyRun) async -> CleanupReport {
+        CleanupReport(run: run, failed: await actions.journal.failures(of: run.id))
     }
 
-    /// Opens the cleanup report for `run`.
     func show(_ run: TidyRun) async {
-        report = CleanupReport(run: run, failed: await actions.journal.failures(of: run.id))
+        report = await makeReport(run)
     }
 
     func undo(_ run: TidyRun) async {
@@ -612,6 +831,7 @@ final class TidyModel {
     /// Put entries back. Whatever was put back can be moved to Trash again with Redo.
     func restore(_ entries: [TidyEntry]) async {
         guard !applying, !entries.isEmpty else { return }
+        dismissResult()
         applying = true
         let before = policy
         let failures = await actions.restore(entries)
@@ -715,6 +935,7 @@ final class TidyModel {
         let count = token.entries.count
         banner = UndoBanner(text: "Moved \(count) \(count == 1 ? "item" : "items") to Trash", token: token)
         bannerTask?.cancel()
+        guard cleanupRun == nil else { return }
         bannerTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(Self.bannerSeconds))
             guard !Task.isCancelled else { return }
@@ -738,17 +959,19 @@ final class TidyModel {
 
     func dismissBanner() { banner = nil }
 
-    /// Waits for queued undo and redo work to finish.
-    func settled() async { await queue?.value }
+    /// Waits for queued Undo and Redo and the resulting survey to finish.
+    func settled() async { await queue?.value; await task?.value }
 
     func reloadJournal() async {
         let journal = actions.journal
-        runs = await journal.runs().sorted { $0.started > $1.started }
-        reclaimedWeek = await journal.reclaimed(since: .now.addingTimeInterval(-7 * 86_400))
+        let latest = await journal.runs().sorted { $0.started > $1.started }
+        guard !Task.isCancelled else { return }
+        runs = latest
         if let open = report, let run = runs.first(where: { $0.id == open.id }) {
             report = CleanupReport(run: run, failed: open.failed)
         }
         await pruneRedo()
+        guard !Task.isCancelled else { return }
         await announce()
     }
 
@@ -791,8 +1014,9 @@ final class TidyModel {
         defaults.set(news.latest, forKey: "tidy.announced")
         guard news.bytes > 0, alerts() else { return }
         let content = UNMutableNotificationContent()
-        content.title = "Tidy reclaimed \(Readout.size(news.bytes))"
-        content.body = "Scheduled tidying moved \(news.items) \(news.items == 1 ? "item" : "items") to Trash."
+        content.title = "Cleanup estimate · \(Readout.size(news.bytes))"
+        content.body =
+            "\(news.items) \(news.items == 1 ? "item" : "items") processed. Open Activity for details and Undo."
         content.categoryIdentifier = Self.cleanupCategory
         content.userInfo = ["runs": news.runs]
         try? await UNUserNotificationCenter.current().add(

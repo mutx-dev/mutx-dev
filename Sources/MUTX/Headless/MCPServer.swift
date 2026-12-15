@@ -53,6 +53,27 @@ enum MCPServer {
                 "inputSchema": schema(["plan_id": ["type": "string"]]),
             ],
             [
+                "name": "recovery",
+                "description":
+                    "List cleanup receipts, checked Undo availability and recorded Git revisions. Supply a run_id to inspect one run. Reads local metadata only.",
+                "annotations": reading,
+                "inputSchema": schema(["run_id": ["type": "string", "minLength": 1]]),
+            ],
+            [
+                "name": "tidy_undo",
+                "description":
+                    "Put back one trashed item from a run. Use recovery to find its entry_id, required when more than one item remains in Trash. MUTX checks identity and never overwrites an existing path.",
+                "annotations": [
+                    "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true,
+                    "openWorldHint": false,
+                ],
+                "inputSchema": schema(
+                    [
+                        "run_id": ["type": "string", "minLength": 1],
+                        "entry_id": ["type": "string", "minLength": 1],
+                    ], required: ["run_id"]),
+            ],
+            [
                 "name": "explain_path",
                 "description":
                     "Explain an absolute path: which rules cover it, whether it is protected or held by a process, any finding for it, and what the user corrected there (items they put back or protected, and where a rule now asks first).",
@@ -104,7 +125,7 @@ enum MCPServer {
             [
                 "name": "worktrees",
                 "description":
-                    "Worktree findings: linked worktrees and their admin data that rules found removable.",
+                    "Linked worktrees kept or ready for review, the reasons, and any incomplete survey results.",
                 "annotations": reading,
                 "inputSchema": schema([:]),
             ],
@@ -228,6 +249,18 @@ enum MCPServer {
             }
             guard let id = id as? String else { return text("plan_id must be text.", error: true) }
             return result(await tidier.apply(id, by: .agent))
+        case "recovery", "tidy_undo":
+            let run = arguments["run_id"] as? String
+            let entry = arguments["entry_id"] as? String
+            if arguments["run_id"] != nil && run?.isEmpty != false {
+                return text("run_id must be nonempty text.", error: true)
+            }
+            if name == "recovery" { return result(await tidier.recovery(run)) }
+            guard let run else { return text("Give a run_id.", error: true) }
+            if arguments["entry_id"] != nil && entry?.isEmpty != false {
+                return text("entry_id must be nonempty text.", error: true)
+            }
+            return result(await tidier.undo(run, entry: entry, single: true))
         case "explain_path":
             guard let target = path("path") else { return text("path must be absolute.", error: true) }
             return result(await tidier.explain(target))

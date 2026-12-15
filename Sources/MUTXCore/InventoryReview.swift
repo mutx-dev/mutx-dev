@@ -42,7 +42,7 @@ public struct InventoryCandidate: Identifiable, Hashable, Sendable {
             info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o111 == 0,
             info.st_flags & protected == 0,
             modifiedDate(info) <= now.addingTimeInterval(-14 * 86_400),
-            !name.hasPrefix("."), !name.contains("/"), !name.utf8.contains(0),
+            !name.hasPrefix("."), !name.contains("/"), !name.utf8.contains(0), !TidyPolicy.keeps(name),
             let evidence = root.evidence(for: name)
         else { return nil }
         self.root = root
@@ -103,7 +103,8 @@ extension Inventory {
         let (fd, key) = try openRoot(candidate.root.url)
         defer { close(fd) }
         var info = stat()
-        guard key == candidate.parent, fstatat(fd, candidate.name, &info, AT_SYMLINK_NOFOLLOW) == 0,
+        guard key == candidate.parent, TidyPolicy.permitsReview(of: candidate.url),
+            fstatat(fd, candidate.name, &info, AT_SYMLINK_NOFOLLOW) == 0,
             InventoryCandidate(root: candidate.root, key: key, name: candidate.name, info: info, now: now)
                 == candidate
         else { throw POSIXError(.ESTALE) }

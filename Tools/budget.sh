@@ -2,7 +2,7 @@
 # Checks that MUTX stays within its share of the MUTX and Bollard budget while nobody is looking at it.
 # Builds the profile app (debug identifier, so its own data folder), opens it in the menu bar as a login launch
 # would, and measures CPU and memory each minute. Then a scripted agent commits every two seconds and adds a worktree every twenty seconds
-# in the first workspace root. Fails when a minute after the warm-up exceeds CPU percent or the footprint exceeds MB.
+# in an isolated temporary workspace. Fails when a minute after the warm-up exceeds CPU percent or the footprint exceeds MB.
 # WINDOW=1 opens the window in an app launched hidden instead, and warms up for seven minutes: the window frees its
 # views after five minutes out of sight.
 set -euo pipefail
@@ -13,23 +13,32 @@ mb=${MB:-40}
 warmup=${WARMUP:-$([[ -n ${WINDOW:-} ]] && echo 7 || echo 2)}
 quiet=${QUIET:-5}
 loaded=${LOADED:-3}
-id=dev.mutx.desktop.debug
 work=$(mktemp -d)
 pid=
+writer=
 cleanup() {
-  [[ -n $pid ]] && kill "$pid" 2>/dev/null
-  [[ -n ${load:-} ]] && rm -rf "$load" "$load-trees"
+  if [[ -n $writer ]]; then kill "$writer" 2>/dev/null || true; fi
+  if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
   rm -rf "$work"
 }
 trap cleanup EXIT
 
 clang -O2 -o "$work/measure" Tools/measure-usage.c
 app=$(Tools/build.sh profile | tail -1)
-osascript -e "tell application id \"$id\" to quit" 2>/dev/null || true
-sleep 2
-if [[ -n ${WINDOW:-} ]]; then open -g -j "$app"; else open -g "$app" --args -launchInMenuBar YES; fi
+root="$work/projects"
+mkdir "$root"
+# Argument-domain defaults are private to this process. Never run the benchmark on a real workspace,
+# read agent sessions or quit an unrelated debug build.
+options='{"groups":["codex","claude","captures","temporary","builds"],"folders":[],"usage":false,"menuBar":true,"minutes":30,"bollard":false,"alerts":false,"freeGB":20,"growthGB":5}'
+hex=$(printf '%s' "$options" | xxd -p | tr -d '\n')
+args=(-workspace.roots "(\"$root\")" -workspace.pins '()' -monitor.options "<$hex>" -tidy.onboarded YES)
+if [[ -n ${WINDOW:-} ]]; then
+  open -n -g -j "$app" --args "${args[@]}"
+else
+  open -n -g "$app" --args "${args[@]}" -launchInMenuBar YES
+fi
 for _ in {1..20}; do
-  pid=$(pgrep -f "$app/Contents/MacOS/MUTX" | head -1) && break
+  pid=$(pgrep -f "$app/Contents/MacOS/MUTX .*$root" | head -1) && break
   sleep 0.5
 done
 [[ -n $pid ]] || { echo "MUTX didn't start." >&2; exit 1; }
@@ -47,22 +56,22 @@ minute() {
 
 for _ in $(seq "$warmup"); do minute warm-up; done
 for _ in $(seq "$quiet"); do minute quiet; done
-root=$(defaults read "$id" workspace.roots 2>/dev/null | sed -n 2p | sed -E 's/^ *"?([^",]*)"?,?$/\1/')
-if [[ -d $root ]]; then
-  load="$root/mutx-budget-$$"
-  git init -q -b main "$load"
-  (
-    cd "$load"
-    for ((i = 1; i <= loaded * 30; i++)); do
-      echo "$i" >f && git add f && git commit -qm "$i"
-      ((i % 10)) || git worktree add -q -b "w$i" "$load-trees/w$i"
-      sleep 2
-    done
-  ) &
-  for _ in $(seq "$loaded"); do minute loaded; done
-  wait
-else
-  echo "No workspace root under $id; skipped the loaded minutes."
-fi
+load="$root/agent"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+git init -q --template= -b main "$load"
+(
+  cd "$load"
+  for ((i = 1; i <= loaded * 30; i++)); do
+    echo "$i" >f
+    git add f
+    git -c user.name="Budget fixture" -c user.email=fixture@example.invalid commit -qm "$i"
+    ((i % 10)) || git worktree add -q -b "w$i" "$load-trees/w$i"
+    sleep 2
+  done
+) &
+writer=$!
+for _ in $(seq "$loaded"); do minute loaded; done
+wait "$writer"
+writer=
 ((failed == 0)) || { echo "Over budget: ${cpu}% CPU, ${mb} MB." >&2; exit 1; }
 echo "Within budget: ${cpu}% CPU, ${mb} MB."

@@ -28,6 +28,23 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     /// `.mutx-keep` lookups, shared by copies of this policy. Not stored; `fresh()` starts a new one.
     private var markers = Markers()
 
+    /// One-time reviews can add protections or adjust waits without changing the saved file.
+    /// Keep its identity across those copies. A policy supplied entirely in memory has no revision.
+    private(set) var revision: Revision?
+
+    enum Revision: Equatable, Sendable {
+        case missing, unreadable, file(String)
+
+        init(_ file: URL) {
+            var info = stat()
+            guard lstat(file.path, &info) == 0 else {
+                self = errno == ENOENT ? .missing : .unreadable
+                return
+            }
+            self = info.st_mode & S_IFMT == S_IFREG ? .file(SystemFingerprint.of(info)) : .unreadable
+        }
+    }
+
     package static let hourRange = 1...(24 * 365)
     package static let graceRange = 0...(24 * 30)
     static let defaultGraceHours = 72
@@ -86,7 +103,7 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     package func mode(for rule: some TidyRule) -> TidyMode {
         // A mode this build can't read never widens what the rule may do.
         let chosen = modes[rule.id] ?? (unknownModes[rule.id] == nil ? rule.defaultMode : .review)
-        return chosen == .automatic && rule.safety.ceiling != .automatic ? .review : chosen
+        return chosen == .automatic && !rule.permitsAutomatic ? .review : chosen
     }
 
     /// The mode unattended runs use. A rule that is automatic only by default needs the person's consent first.
@@ -106,7 +123,16 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     /// Never touch `url`, anything inside it, or anything containing it. Symbolic links in `url` are resolved first,
     /// because MUTX compares physical paths: protecting `~/Documents/Development/x` must protect `~/Developer/x`.
     package mutating func protect(_ url: URL) {
-        guard let path = Self.resolved(url.path), !protects(URL(filePath: path)) else { return }
+        // An existing keep below this folder prevents trashing the parent as a unit, but does not
+        // protect siblings. A pin on the parent needs to cover all of them.
+        guard let path = Self.resolved(url.path) else { return }
+        let folded = path.lowercased()
+        guard
+            !protected.contains(where: {
+                let existing = $0.lowercased()
+                return folded == existing || folded.hasPrefix(existing + "/")
+            })
+        else { return }
         protected.append(path)
         protected.sort()
     }
@@ -131,9 +157,15 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
         return checkingMarkers && markers.kept(path)
     }
 
-    /// True for a file or folder name that protects whatever contains it: a `.mutx-keep` marker, a research holdout
-    /// (`UNREAD…`, in capitals), an offline archive or a Time Machine store. `TreeStats` reports these below a target.
+    /// Markers, research holdouts, credentials, personal files and backups protect whatever contains them.
+    /// `TreeStats` reports these below a target without reading file contents.
     package static func keeps(_ name: String) -> Bool { SystemKeep.keeps(name) }
+
+    /// Storage's manual review has no tidy context. Read the current protections before offering or moving an item.
+    static func permitsReview(of url: URL) -> Bool {
+        let current = read()
+        return current.problem == nil && !current.policy.protects(url)
+    }
 
     /// Relative to home. Synced, secret or personal places that no rule should ever reach.
     private static let builtIn = [
@@ -183,11 +215,17 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     /// The saved policy, or the defaults with a reason when the file exists but can't be read. Never rewrites the
     /// file: while it can't be read, `update` and `save` refuse, so the person's protections can't be overwritten.
     package static func read(from url: URL = file) -> (policy: TidyPolicy, problem: String?) {
+        let revision = Revision(url)
         switch decode(url) {
-        case .success(let policy): (policy ?? TidyPolicy(), nil)
+        case .success(let policy):
+            var result = policy ?? TidyPolicy()
+            result.revision = (policy == nil) == (revision == .missing) ? revision : .unreadable
+            return (result, nil)
         case .failure(let error):
-            (
-                TidyPolicy(),
+            var result = TidyPolicy()
+            result.revision = .unreadable
+            return (
+                result,
                 "\(url.lastPathComponent) couldn’t be read, so MUTX uses the defaults and won’t save changes until "
                     + "you fix the file or reset it. \(error.localizedDescription)"
             )
@@ -244,6 +282,7 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
                 encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
                 try encoder.encode(policy).write(to: url, options: .atomic)
             }
+            policy.revision = Revision(url)
             return policy
         }
     }

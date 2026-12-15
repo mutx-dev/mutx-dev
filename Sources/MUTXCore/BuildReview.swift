@@ -28,10 +28,15 @@ public struct BuildReview: Identifiable, Equatable, Sendable {
 
         let project = rule.parts.reduce(url) { parent, _ in parent.deletingLastPathComponent() }
         let excluded = [".git", "node_modules", ".build", ".swiftpm"]
-        guard !project.pathComponents.contains(where: { excluded.contains($0.lowercased()) }) else {
+        guard
+            !project.pathComponents.contains(where: {
+                excluded.contains($0.lowercased()) || PythonEnvironment.isNamed($0)
+            })
+        else {
             throw Failure("A dependency or Git metadata folder cannot be reviewed as a project.")
         }
         let original = try rule.context(url, project: project)
+        guard TidyPolicy.permitsReview(of: url) else { throw Failure("This cache is protected.") }
         try await rule.verifyGit(at: project)
 
         var tree = CacheTree(rule: rule)
@@ -204,7 +209,7 @@ private struct CacheTree {
 
     mutating func record(_ info: stat, name: String, depth: Int) throws {
         let protected = UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND | SF_DATALESS)
-        guard info.st_uid == geteuid(), info.st_flags & protected == 0 else {
+        guard info.st_uid == geteuid(), info.st_flags & protected == 0, !TidyPolicy.keeps(name) else {
             throw Failure("The cache includes protected or unavailable items.")
         }
         let modified = modifiedDate(info)

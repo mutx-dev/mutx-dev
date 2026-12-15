@@ -86,6 +86,20 @@ private final class BuildFixture: Sendable {
     #expect(try Data(contentsOf: f.url(".git/index")) == index)
 }
 
+@Test func buildReviewRechecksProtectedAncestorsAndChildNames() async throws {
+    let f = try await BuildFixture()
+    try f.write(f.product)
+    let review = try await BuildReview.evaluate(f.cache)
+    try f.write(".mutx-keep")
+    await #expect(throws: Failure.self) { try await review.revalidate() }
+    try FileManager.default.removeItem(at: f.url(".mutx-keep"))
+    try await review.revalidate()
+    try f.write(".build/out/ModuleCache.noindex/UNREAD-Archive.pcm")
+    await #expect(throws: Failure.self) {
+        try await BuildReview.evaluate(f.url(".build/out/ModuleCache.noindex"))
+    }
+}
+
 @Test func buildReviewAllowsLinkedWorktreesAndRejectsDependencyCheckouts() async throws {
     let f = try await BuildFixture()
     try await f.git("worktree", "add", "--detach", "linked", "HEAD")

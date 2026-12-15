@@ -104,6 +104,9 @@ package struct TidyFinding: Identifiable, Sendable, Codable, Hashable {
         self.freeable = freeable
     }
 
+    /// Reports explain disk use, including data deliberately kept. They never enter a cleanup plan.
+    package var actionable: Bool { action.kind != .report }
+
     /// The bytes acting promises to free: the measured freeable bytes, or the apparent size without them.
     package var promised: Int64 { freeable?.bytes ?? bytes }
     /// True when it frees noticeably less than it shows, or that couldn't be measured: more than 1 % and 1 MiB.
@@ -167,6 +170,11 @@ package protocol TidyRule: Sendable {
 }
 
 extension TidyRule {
+    /// Approval to run the system helper never grants permission to choose what it removes.
+    package var permitsAutomatic: Bool {
+        safety.ceiling == .automatic && (self as? any TidyActionKinds)?.actions.contains(.system) != true
+    }
+
     package var defaultMode: TidyMode { safety == .regenerable ? .automatic : .review }
     package var graceHours: Int? { nil }
 }
@@ -190,14 +198,19 @@ package struct TidySurvey: Sendable, Codable {
     package let date: Date
     package let outcomes: [Outcome]
     package let liveness: Liveness.Summary
+    // Never present a saved preview made before the current file protections.
+    private static let currentVersion = 2
+    private let version: Int
 
     package init(date: Date, outcomes: [Outcome], liveness: Liveness.Summary) {
         self.date = date
         self.outcomes = outcomes
         self.liveness = liveness
+        version = Self.currentVersion
     }
 
     package var findings: [TidyFinding] { outcomes.flatMap(\.findings) }
+    package var candidates: [TidyFinding] { findings.filter(\.actionable) }
     package var bytes: Int64 { findings.reduce(0) { $0 &+ $1.bytes } }
 
     static let fileName = "survey.json"
@@ -205,8 +218,10 @@ package struct TidySurvey: Sendable, Codable {
     /// The last survey of every rule that the engine published, to show while a new one runs. Its findings are
     /// what was true then: acting re-checks each one.
     package static func saved(in directory: URL = TidyJournal.directory) -> TidySurvey? {
-        guard let data = try? Data(contentsOf: directory.appending(path: fileName)) else { return nil }
-        return try? JSONDecoder().decode(Self.self, from: data)
+        guard let data = try? Data(contentsOf: directory.appending(path: fileName)),
+            let survey = try? JSONDecoder().decode(Self.self, from: data), survey.version == currentVersion
+        else { return nil }
+        return survey
     }
 
     /// Dates keep full precision, so revalidation compares a saved finding's activity exactly.
@@ -245,6 +260,34 @@ package struct TidyPlan: Codable, Sendable, Identifiable {
 
 /// One acted-on item, persisted in the journal so Undo survives a restart.
 package struct TidyEntry: Codable, Sendable, Identifiable, Hashable {
+    /// The local Git state at removal. A branch can move, so keep the full commit as well.
+    package struct Worktree: Codable, Sendable, Hashable {
+        package let common: String
+        package let head: String
+        package let branch: String?
+
+        package init(common: String, head: String, branch: String?) {
+            self.common = common
+            self.head = head
+            self.branch = branch
+        }
+    }
+
+    /// The verified GitHub identity and revision. Never store a remote URL or credentials.
+    package struct Repository: Codable, Sendable, Hashable {
+        package let owner: String
+        package let name: String
+        package let branch: String
+        package let head: String
+
+        package init(owner: String, name: String, branch: String, head: String) {
+            self.owner = owner
+            self.name = name
+            self.branch = branch
+            self.head = head
+        }
+    }
+
     package enum State: String, Codable, Sendable {
         /// In Finder Trash, restorable.
         case trashed
@@ -266,12 +309,16 @@ package struct TidyEntry: Codable, Sendable, Identifiable, Hashable {
     package var state: State
     /// Human-readable recovery instruction for non-trash actions, for example a `git worktree add` line.
     package let restore: String?
+    /// Absent on older receipts and actions other than checkout removal.
+    package let worktree: Worktree?
+    package let repository: Repository?
     /// Bytes acting promised to free (`TidyFinding.promised`). Absent in entries from older versions.
     package var freeable: Int64?
 
     package init(
         id: String, run: String, rule: String, original: String, trashed: String?, bytes: Int64, date: Date,
-        state: State, restore: String?, freeable: Int64? = nil
+        state: State, restore: String?, freeable: Int64? = nil, worktree: Worktree? = nil,
+        repository: Repository? = nil
     ) {
         self.id = id
         self.run = run
@@ -282,6 +329,8 @@ package struct TidyEntry: Codable, Sendable, Identifiable, Hashable {
         self.date = date
         self.state = state
         self.restore = restore
+        self.worktree = worktree
+        self.repository = repository
         self.freeable = freeable
     }
 

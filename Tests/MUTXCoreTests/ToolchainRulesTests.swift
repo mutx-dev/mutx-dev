@@ -40,6 +40,12 @@ private final class ToolchainFixture: Sendable {
         try FileManager.default.createSymbolicLink(at: url(path), withDestinationURL: url(target))
     }
 
+    func environment(_ path: String) throws {
+        try write(path + "/pyvenv.cfg")
+        try write(path + "/bin/activate")
+        try write(path + "/lib/python3.13/site-packages/package.py")
+    }
+
     func executable(_ path: String, _ script: String = "#!/bin/sh\nexit 1\n") throws {
         try write(path, script)
         try #require(chmod(url(path).path, 0o755) == 0)
@@ -143,6 +149,82 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         await #expect(throws: Failure.self) { try await dependencies.revalidate(finding, in: context) }
     }
 
+    @Test(arguments: [
+        "projects/app", "projects/app/node_modules", "projects/app/node_modules/.vite/deps",
+        "projects/app/package.json", "projects/app/package-lock.json",
+    ])
+    func recentDependencyEvidenceIsRejectedBeforeGit(_ path: String) async throws {
+        // No Git checkout. Reaching rev-parse would return the wrong reason.
+        let f = try ToolchainFixture()
+        try f.write("projects/app/package.json")
+        try f.write("projects/app/package-lock.json")
+        try f.write("projects/app/node_modules/.vite/deps/cache.js")
+        try f.touch(path)
+        do {
+            _ = try await dependencies.evaluate(
+                f.repo.appending(path: "node_modules"), context: f.context(), discovery: DependencyDiscovery())
+            Issue.record("The recent install was offered.")
+        } catch let failure as Failure {
+            #expect(failure.errorDescription == "The checkout changed in the last 336 hours.")
+        }
+    }
+
+    @Test func aRecentCheckoutIndexPrecedesIgnoreAndTreeChecks() async throws {
+        let f = try ToolchainFixture()
+        // A nested marker requires a tree walk. A marker on node_modules itself is an immediate veto.
+        try await f.checkout(ignore: "")
+        try f.write("projects/app/node_modules/lib/.mutx-keep")
+        try f.touch("projects/app/.git/index")
+        do {
+            _ = try await dependencies.evaluate(
+                f.repo.appending(path: "node_modules"), context: f.context(), discovery: DependencyDiscovery())
+            Issue.record("The active checkout was offered.")
+        } catch let failure as Failure {
+            #expect(failure.errorDescription == "The checkout changed in the last 336 hours.")
+        }
+    }
+
+    @Test func aKeepMarkerOnTheDependencyFolderIsAnImmediateVeto() async throws {
+        let f = try ToolchainFixture()
+        try await f.checkout(ignore: "")
+        try f.write("projects/app/node_modules/.mutx-keep")
+        try f.touch("projects/app/.git/index")
+        do {
+            _ = try await dependencies.evaluate(
+                f.repo.appending(path: "node_modules"), context: f.context(), discovery: DependencyDiscovery())
+            Issue.record("A protected dependency folder was offered.")
+        } catch let failure as Failure {
+            #expect(failure.errorDescription == "It’s protected.")
+        }
+    }
+
+    @Test func onlyOneDependencySurveyCanReuseTheCheckoutEditList() async throws {
+        let f = try ToolchainFixture()
+        try await f.checkout(files: [
+            "package-lock.json": "{}", "packages/a/package.json": "{}", "packages/b/package.json": "{}",
+            "src/main.js": "initial",
+        ])
+        for package in ["a", "b"] {
+            try f.write("projects/app/packages/\(package)/node_modules/lib/index.js")
+        }
+        let context = f.context()
+        let findings = try await dependencies.findings(in: context)
+        try #require(findings.count == 2)
+
+        let edits = CheckoutEdits()
+        let first = try await Checkout(containing: f.repo.appending(path: "packages/a"))
+        let second = try await Checkout(containing: f.repo.appending(path: "packages/b"))
+        #expect(try await edits.date(in: first) == nil)
+        // Neither the root, Git index nor an install changes when an editor saves a tracked file in place.
+        try f.write("projects/app/src/main.js", "changed by an editor")
+        try f.touch("projects/app/src/main.js")
+        #expect(try await edits.date(in: second) == nil)
+        #expect(try await dependencies.findings(in: context).isEmpty)
+        for finding in findings {
+            await #expect(throws: Failure.self) { try await dependencies.revalidate(finding, in: context) }
+        }
+    }
+
     @Test func trackedFileInsideKeepsNodeModules() async throws {
         let f = try ToolchainFixture()
         try await f.checkout()
@@ -225,7 +307,10 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         var files = [manifest: ""]
         if !lock.isEmpty { files[lock] = "" }
         try await f.checkout(ignore: folder + "/\n", files: files)
-        try f.write("projects/app/\(folder)/inner/file")
+        let root = "projects/app/\(folder)"
+        if folder == ".venv" || folder == "venv" { try f.environment(root) }
+        let file = root + "/lib/file"
+        try f.write(file)
         let kind = try #require(DependencyKind.named(folder))
         let (rule, other): (any DependencyFolderRule, any DependencyFolderRule) =
             kind.builds ? (outputs, dependencies) : (dependencies, outputs)
@@ -238,16 +323,32 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         #expect(other.territory(in: f.context()).isEmpty)
 
         // Build output counts its own newest write; installed packages don't.
-        try f.write("projects/app/\(folder)/inner/file", "new")
-        try f.touch("projects/app/\(folder)/inner/file")
+        try f.write(file, "new")
+        try f.touch(file)
         #expect(try await rule.findings(in: f.context()).isEmpty == kind.builds)
+    }
+
+    @Test func ignoredBuildFolderKeepsAnIndependentCheckoutOnScanAndRevalidation() async throws {
+        let f = try ToolchainFixture()
+        try await f.checkout(ignore: ".build/\n", files: ["Package.swift": ""])
+        try f.write("projects/app/.build/checkouts/package/source.swift")
+        try f.age()
+        let finding = try #require(try await outputs.findings(in: f.context()).first)
+        let package = f.url("projects/app/.build/checkouts/package")
+        _ = try await Git(at: package).run(["init", "-q"])
+        try f.age()
+        #expect(try await outputs.findings(in: f.context()).isEmpty)
+        await #expect(throws: Failure.self) {
+            try await outputs.revalidate(finding, in: f.context())
+        }
+        #expect(FileManager.default.fileExists(atPath: package.appending(path: "source.swift").path))
     }
 
     @Test func buildOutputIsRegenerableAndGoesAfterThreeIdleDays() async throws {
         #expect(
             outputs.safety == .regenerable && outputs.defaultMode == .automatic && outputs.defaultHours == 72)
         #expect(dependencies.safety == .recoverable && dependencies.defaultMode == .review)
-        #expect(outputs.graceHours == 0 && dependencies.graceHours == nil)
+        #expect(outputs.graceHours == nil && dependencies.graceHours == nil)
         #expect(
             DependencyKind.all.filter(\.builds).map(\.name).sorted() == [
                 ".angular", ".build", ".dart_tool", ".gradle", ".mypy_cache", ".next", ".nox", ".nuxt",
@@ -301,8 +402,113 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
     @Test func virtualEnvironmentNeedsALockfile() async throws {
         let f = try ToolchainFixture()
         try await f.checkout(ignore: ".venv/\n", files: ["pyproject.toml": ""])
-        try f.write("projects/app/.venv/pyvenv.cfg")
+        try f.environment("projects/app/.venv")
         #expect(try await dependencies.findings(in: f.context()).isEmpty)
+    }
+
+    @Test func protectsHiddenPersonalFilesInsideRebuildableTreesEvenAfterPlanning() async throws {
+        let f = try ToolchainFixture()
+        try await f.checkout(
+            ignore: "node_modules/\n.build/\n.venv/\n",
+            files: [
+                "package.json": "{}", "package-lock.json": "{}", "Package.swift": "",
+                "pyproject.toml": "", "uv.lock": "",
+            ])
+        try f.write("projects/app/node_modules/lib/.hidden/.env.example")
+        try f.write("projects/app/.build/debug/build.db")
+        try f.environment("projects/app/.venv")
+        let context = f.context()
+        let installs = try await dependencies.findings(in: context)
+        try #require(installs.count == 2)
+        let build = try #require(try await outputs.findings(in: context).first)
+
+        try f.write("projects/app/node_modules/lib/.hidden/.env.production")
+        try f.write("projects/app/.build/debug/signing.p12")
+        try f.write("projects/app/.venv/lib/python3.13/site-packages/.envrc")
+        for finding in installs {
+            try Fingerprint.verify(try #require(finding.url), finding.fingerprint)
+            await #expect(throws: Failure.self) { try await dependencies.revalidate(finding, in: context) }
+        }
+        await #expect(throws: Failure.self) { try await outputs.revalidate(build, in: context) }
+        #expect(try await dependencies.findings(in: f.context()).isEmpty)
+        #expect(try await outputs.findings(in: f.context()).isEmpty)
+    }
+
+    @Test func aToolOwnedCacheIsRecheckedEvenWithoutAnIdleCutoff() async throws {
+        let f = try ToolchainFixture()
+        try f.executable("home/.local/bin/uv")
+        try f.write("home/.cache/uv/archive/cache.data")
+        let rule = CacheToolRule.packageManagers
+        let finding = try #require(try await rule.findings(in: f.context()).first)
+        #expect(finding.action.kind == .command)
+        try await rule.revalidate(finding, in: f.context())
+        try f.write("home/.cache/uv/archive/credentials.json")
+        try Fingerprint.verify(try #require(finding.url), finding.fingerprint)
+        await #expect(throws: Failure.self) { try await rule.revalidate(finding, in: f.context()) }
+        #expect(try await rule.findings(in: f.context()).isEmpty)
+    }
+
+    @Test(arguments: [".venv", "venv"])
+    func keepsEvidenceBesideInstalledPythonPackages(_ name: String) async throws {
+        let f = try ToolchainFixture()
+        try await f.checkout(ignore: "\(name)/\n", files: ["platform/pyproject.toml": "", "uv.lock": ""])
+        let root = "projects/app/platform/\(name)"
+        try f.environment(root)
+        for file in [".gitignore", ".lock", "CACHEDIR.TAG", "include/header.h", "share/man/tool.1"] {
+            try f.write(root + "/" + file)
+        }
+        try f.link(root + "/lib64", to: root + "/lib")
+        let context = f.context()
+        let finding = try #require(try await dependencies.findings(in: context).first)
+        try await dependencies.revalidate(finding, in: context)
+
+        try f.write(root + "/ui-evidence/screen.png")
+        #expect(try await dependencies.findings(in: context).isEmpty)
+        await #expect(throws: Failure.self) { try await dependencies.revalidate(finding, in: context) }
+
+        // Even a plan from an earlier version with the current fingerprint must be refused.
+        let legacy = TidyFinding(
+            rule: finding.rule, path: finding.path, title: finding.title, detail: finding.detail,
+            bytes: finding.bytes, lastActivity: finding.lastActivity, owner: finding.owner,
+            action: finding.action, fingerprint: try Fingerprint.of(f.url(root)))
+        await #expect(throws: Failure.self) { try await dependencies.revalidate(legacy, in: context) }
+    }
+
+    @Test func virtualEnvironmentRequiresAnUnambiguousLayout() throws {
+        let f = try ToolchainFixture()
+        try f.environment("venv")
+        let folder = f.url("venv")
+        #expect(PythonEnvironment.isStandard(folder))
+        try f.link(".venv", to: "venv")
+        #expect(!PythonEnvironment.isStandard(f.url(".venv")))
+        for extra in ["replay/result.json", ".private", "notes.md", "CACHEDIR.TAG/notes"] {
+            try f.write("venv/" + extra)
+            #expect(!PythonEnvironment.isStandard(folder), "\(extra)")
+            let first = try #require(extra.split(separator: "/").first)
+            try FileManager.default.removeItem(at: folder.appending(path: String(first)))
+        }
+        try FileManager.default.removeItem(at: folder.appending(path: "pyvenv.cfg"))
+        #expect(!PythonEnvironment.isStandard(folder))
+        try f.link("venv/pyvenv.cfg", to: "venv/bin/activate")
+        #expect(!PythonEnvironment.isStandard(folder))
+    }
+
+    @Test func mixedCaseEnvironmentAlsoProtectsNestedBuildsAndCaches() async throws {
+        let f = try ToolchainFixture()
+        try await f.checkout(ignore: ".next/\n", files: [".Venv/replay/package.json": "{}"])
+        let project = "projects/app/.Venv/replay"
+        let cache = project + "/.next/cache/webpack"
+        try f.write(cache + "/client-production/index.pack.gz")
+        try f.age(to: Date().addingTimeInterval(-60 * 86_400))
+        #expect(DependencyScan.walk([f.projects]).folders.isEmpty)
+        #expect(DependencyScan.walk([f.url(project)]).folders.isEmpty)
+        await #expect(throws: Failure.self) {
+            try await outputs.evaluate(
+                f.url(project + "/.next"), context: f.context(), discovery: DependencyDiscovery())
+        }
+        await #expect(throws: Failure.self) {
+            try await BuildCachesRule().evaluate(f.url(cache), context: f.context())
+        }
     }
 
     @Test func linkedWorktreesAreSearchedAndLinkedFoldersCountTheirUsers() async throws {
@@ -356,6 +562,26 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         #expect(findings.map(\.path) == [f.repo.appending(path: ".next/cache/webpack").path])
         #expect(findings.first?.detail.contains("60 days") == true)
         try await rule.revalidate(try #require(findings.first), in: f.context(now: now))
+
+        let sandbox = try TidyFixture()
+        let context = f.context()
+        let plan = TidyPlan(findings: findings, created: context.now)
+        var elsewhere = rule
+        elsewhere.roots = { _ in [sandbox.home] }
+        var excluded = sandbox.executor([elsewhere])
+        excluded.clock = { context.now }
+        let refused = await excluded.apply(plan, trigger: .manual, context: context)
+        #expect(refused.entries.isEmpty && refused.skipped.first?.reason.contains("outside") == true)
+
+        var executor = sandbox.executor([rule])
+        executor.clock = { context.now }
+        let run = await executor.apply(plan, trigger: .manual, context: context)
+        #expect(run.skipped.isEmpty && run.entries.map(\.state) == [.trashed])
+        let target = try #require(run.entries.first?.trashed)
+        #expect(target.hasPrefix(sandbox.trash.path + "/"))
+        #expect(FileManager.default.fileExists(atPath: target + "/client-production/index.pack.gz"))
+        #expect(!FileManager.default.fileExists(atPath: f.repo.appending(path: ".next/cache/webpack").path))
+        #expect(FileManager.default.fileExists(atPath: f.repo.appending(path: "package.json").path))
     }
 
     @Test func playwrightKeepsReferencedAndNewestRevisions() async throws {
@@ -494,6 +720,14 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         let context = f.context()
         let found = try await unused.findings(in: context)
         #expect(found.map(\.title).sorted() == ["Fresh iPad (iOS-27-0)", "Old (iOS-27-0)"])
+        var policy = TidyPolicy()
+        policy.automatic = true
+        for rule in [unused, unavailable] {
+            policy.modes[rule.id] = .automatic
+            policy.consented.append(rule.id)
+            #expect(rule.safety == .irreplaceable)
+            #expect(policy.unattendedMode(for: rule) == .review)
+        }
         let orphan = try await unavailable.findings(in: context)
         #expect(
             orphan.map(\.action.arguments) == [
@@ -534,7 +768,13 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         let home = URL(filePath: "/Users/me", directoryHint: .isDirectory)
         for tool in CacheTool.all {
             let cache = CacheTool.expand("~/" + tool.cache, home: home)
-            for argument in tool.arguments + Array(tool.environment.values) where argument.hasPrefix("~/") {
+            var environment = tool.environment
+            if tool.owner == "npm" {
+                let base = environment.removeValue(forKey: "npm_config_cache") ?? ""
+                #expect(CacheTool.expand(base, home: home) + "/_cacache" == cache)
+            }
+            if tool.owner == "uv" { #expect(environment["UV_CACHE_DIR"] == "~/" + tool.cache) }
+            for argument in tool.arguments + Array(environment.values) where argument.hasPrefix("~/") {
                 #expect(CacheTool.expand(argument, home: home) == cache, "\(tool.owner)")
             }
             #expect(tool.candidates.isEmpty == tool.arguments.isEmpty, "\(tool.owner)")

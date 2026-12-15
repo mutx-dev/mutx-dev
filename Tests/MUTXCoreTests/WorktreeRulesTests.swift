@@ -58,11 +58,14 @@ struct WorktreeRulesTests {
             return url
         }
 
-        func context(days: Double = 30, liveness: Liveness? = nil) -> TidyContext {
+        func context(
+            days: Double = 30, liveness: Liveness? = nil, policy: TidyPolicy = TidyPolicy(),
+            projectFolders: [URL]? = nil
+        ) -> TidyContext {
             TidyContext(
                 home: home, temporary: root.appending(path: "T"), now: Date().addingTimeInterval(days * 86_400),
-                liveness: liveness ?? Liveness(holders: [], programs: [], complete: true), policy: TidyPolicy(),
-                projectFolders: [projects])
+                liveness: liveness ?? Liveness(holders: [], programs: [], complete: true), policy: policy,
+                projectFolders: projectFolders ?? [projects])
         }
 
         func findings(_ rule: some TidyRule, _ context: TidyContext) async throws -> [TidyFinding] {
@@ -92,9 +95,34 @@ struct WorktreeRulesTests {
             rule.shared = shared
             return rule
         }
+        var dot: AgentWorktreeRule {
+            var rule = AgentWorktreeRule(.dot)
+            rule.shared = shared
+            return rule
+        }
+        var developer: DeveloperWorktreeRule {
+            var rule = DeveloperWorktreeRule()
+            rule.shared = shared
+            return rule
+        }
         var report: WorktreeReportRule { WorktreeReportRule(shared: shared) }
         var prune: PrunableWorktreesRule { PrunableWorktreesRule(shared: shared) }
         var orphans: OrphanWorktreeFoldersRule { OrphanWorktreeFoldersRule(shared: shared) }
+    }
+
+    @Test func aCancelledScanCannotSupplyAnotherCallerWithAPartialCensus() async throws {
+        let memo = WorktreeCensus.Memo()
+        let first = try await memo.value(for: "project") {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return WorktreeSurvey(records: [], orphans: [], prunable: [], skipped: 1, repositories: [])
+        }
+        #expect(first.skipped == 1)
+        let retry = try await memo.value(for: "project") {
+            WorktreeSurvey(records: [], orphans: [], prunable: [], skipped: 0, repositories: [])
+        }
+        #expect(retry.skipped == 0)
+        let reused = try await memo.value(for: "project") { throw Failure("Expected the complete census.") }
+        #expect(reused.skipped == 0)
     }
 
     @Test func fastForwardedAgentWorktreeLandsAndMainNeverQualifies() async throws {
@@ -184,12 +212,265 @@ struct WorktreeRulesTests {
         #expect(abandoned.map(\.path) == [unique.path])
         #expect(abandoned.first?.detail.contains("1 unpushed commit stays on cursor/one") == true)
         let report = try await fixture.findings(fixture.report, context)
-        #expect(Set(report.compactMap(\.path)) == [dirty.path, locked.path])
+        #expect(Set(report.compactMap(\.path)) == [dirty.path, locked.path, human.path])
+        #expect(report.first { $0.path == human.path }?.action.arguments == ["unattributed"])
         #expect(report.allSatisfy { $0.action.kind == .report })
         #expect(report.first { $0.path == locked.path }?.detail.contains("Locked (agent running)") == true)
         #expect(report.first { $0.path == locked.path }?.action.arguments == ["locked"])
         #expect(report.first { $0.path == dirty.path }?.detail.hasPrefix("Kept: 1 uncommitted file.") == true)
         await #expect(throws: Failure.self) { try await fixture.report.revalidate(report[0], in: context) }
+    }
+
+    @Test func dotOwnershipNeedsALinkedSiblingAndBothNamesInAChosenFolder() async throws {
+        let fixture = try await Fixture()
+        let dot = try await fixture.worktree(
+            "projects/studio-dot-ui-gate", branch: "developer/dot-browser-checks")
+        let folderOnly = try await fixture.worktree("projects/app-dot-paint", branch: "feature/paint")
+        let branchOnly = try await fixture.worktree("projects/app-layout", branch: "developer/dot-layout")
+        let otherParent = try await fixture.worktree(
+            "projects/nested/app-dot-other", branch: "developer/dot-other")
+        let detached = fixture.projects.appending(path: "app-dot-detached", directoryHint: .isDirectory)
+        try await fixture.repo.text("worktree", "add", "-q", "--detach", detached.path, "main")
+        let context = fixture.context()
+        let records = try await WorktreeCensus.survey(context, shared: fixture.shared).records
+        #expect(records.filter { $0.harness == .dot }.map(\.path) == [dot])
+        let ambiguous: Set = [folderOnly.path, branchOnly.path, otherParent.path, detached.path]
+        #expect(Set(records.filter { $0.harness == .human }.map(\.path.path)) == ambiguous)
+        let kept = try await fixture.findings(fixture.report, context)
+        #expect(Set(kept.compactMap(\.path)) == ambiguous)
+        #expect(kept.allSatisfy { $0.owner == nil && $0.action == TidyAction(.report, ["unattributed"]) })
+        #expect(kept.first { $0.path == detached.path }?.detail.contains("Detached HEAD") == true)
+        #expect(fixture.dot.territory(in: context).map(\.path) == [dot.path])
+        #expect(try await fixture.findings(fixture.landed, context).isEmpty)
+        #expect(try await fixture.findings(fixture.abandoned, context).isEmpty)
+        let proposed = try await fixture.findings(fixture.dot, context)
+        #expect(proposed.map(\.path) == [dot.path])
+        let finding = try #require(proposed.first)
+        #expect(finding.owner == "Dot" && finding.action.kind == .removeWorktree)
+        try await fixture.dot.revalidate(finding, in: context)
+        let narrower = fixture.context(projectFolders: [fixture.main])
+        #expect(try await fixture.findings(fixture.dot, narrower).isEmpty)
+        #expect(try await fixture.findings(fixture.report, narrower).isEmpty)
+        await #expect(throws: Failure.self) { try await fixture.dot.revalidate(finding, in: narrower) }
+        try await fixture.git(dot).text("branch", "-m", "human/review")
+        await #expect(throws: Failure.self) { try await fixture.dot.revalidate(finding, in: context) }
+        #expect(try await fixture.findings(fixture.dot, fixture.context()).isEmpty)
+    }
+
+    @Test func onlyMOABOffersDeepLinkedCheckoutsAndKeepsLocalAndDetachedCommits() async throws {
+        let fixture = try await Fixture()
+        let branch = "design/experiment"
+        let attached = try await fixture.worktree("projects/team/mobile/archive/ux/Version A", branch: branch)
+        try fixture.write("local edit", to: "notes", in: attached)
+        try await fixture.commit(attached, "Local changes")
+        let first = try await fixture.git(attached).text("rev-parse", "HEAD")
+        let detached = fixture.projects.appending(path: "team/mobile/archive/ux/Version B")
+        try await fixture.repo.text("worktree", "add", "-q", "--detach", detached.path, "main")
+        try fixture.write("detached edit", to: "notes", in: detached)
+        try await fixture.commit(detached, "Detached changes")
+        let second = try await fixture.git(detached).text("rev-parse", "HEAD")
+        let context = fixture.context(days: 0.1)
+        let rule = fixture.developer
+        #expect(TidyEngine.rule(rule.id) == nil && rule.defaultMode == .review)
+        #expect(rule.safety == .irreplaceable && rule.defaultHours == 1)
+        let regular = await TidyEngine.survey(
+            context, rules: [fixture.landed, fixture.abandoned, fixture.dot, fixture.report])
+        #expect(regular.candidates.isEmpty)
+        #expect(Set(regular.findings.compactMap(\.path)) == [attached.path, detached.path])
+        let survey = await TidyEngine.survey(context, rules: [rule])
+        #expect(Set(survey.candidates.compactMap(\.path)) == [attached.path, detached.path])
+        #expect(survey.candidates.allSatisfy { $0.owner == nil && WorktreeState.planned($0) != nil })
+        let preview = NukePlan(level: .moab, survey: survey, policy: context.policy)
+        #expect(preview.findings.count == 2)
+        #expect(NukePlan(level: .deep, survey: survey, policy: context.policy).findings.isEmpty)
+        let disposable = try TidyFixture()
+        var executor = disposable.executor([rule])
+        executor.clock = { context.now }
+        let run = await preview.apply(Set(preview.findings.map(\.id)), in: context, executor: executor)
+        #expect(run.skipped.isEmpty && run.entries.count == 2)
+        let linked = try #require(run.entries.first { $0.original == attached.path })
+        let pinned = try #require(run.entries.first { $0.original == detached.path })
+        #expect(linked.worktree?.head == first && linked.worktree?.branch == branch)
+        #expect(pinned.worktree?.head == second && pinned.worktree?.branch == nil)
+        #expect(try await fixture.repo.text("rev-parse", branch) == first)
+        #expect(try await fixture.repo.text("rev-parse", "refs/mutx/" + pinned.id) == second)
+        #expect(FileManager.default.fileExists(atPath: fixture.main.appending(path: "notes").path))
+        #expect(await executor.restore(run.entries).isEmpty)
+        #expect(await executor.journal.redoable([linked.id]) == false)
+        let redo = await executor.redo([linked, pinned], context: context)
+        #expect(redo.entries.isEmpty && redo.skipped.count == 2)
+        #expect(try await fixture.git(attached).text("rev-parse", "HEAD") == first)
+        #expect(try await fixture.git(detached).text("rev-parse", "HEAD") == second)
+    }
+
+    @Test func developerWorktreesReportSkippedRepositoriesWithoutMakingThemSelectable() async throws {
+        let fixture = try await Fixture()
+        let valid = try await fixture.worktree("projects/Review", branch: "review")
+        for name in ["unfinished", "broken"] {
+            try FileManager.default.createDirectory(
+                at: fixture.projects.appending(path: name + "/.git"), withIntermediateDirectories: true)
+        }
+        let context = fixture.context()
+        let rule = fixture.developer
+        let findings = try await fixture.findings(rule, context)
+        #expect(findings.filter(\.actionable).compactMap(\.path) == [valid.path])
+        let warnings = findings.filter { !$0.actionable }
+        #expect(warnings.count == 1)
+        let warning = try #require(warnings.first)
+        #expect(warning.rule == rule.id && warning.path == nil && warning.action.kind == .report)
+        #expect(warning.detail == "MUTX couldn’t inspect 2 checkouts or repositories.")
+        #expect(!NukeLevel.moab.accepts(warning, rule: rule, policy: context.policy))
+        let normal = try await fixture.findings(fixture.report, context).filter { $0.path == nil }
+        #expect(normal.map(\.detail) == warnings.map(\.detail))
+    }
+
+    @Test func developerWorktreeRequiresFullEvidenceAndCurrentScope() async throws {
+        let fixture = try await Fixture()
+        try fixture.write("proof/\n", to: ".gitignore", in: fixture.main)
+        try await fixture.commit(fixture.main, "Ignore proof")
+        let candidate = try await fixture.worktree("projects/Review", branch: "review")
+        let dirty = try await fixture.worktree("projects/dirty", branch: "dirty")
+        try fixture.write("work", to: "notes", in: dirty)
+        let proof = try await fixture.worktree("projects/evidence", branch: "proof")
+        let folder = proof.appending(path: "proof")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        try fixture.write("evidence", to: "recording", in: folder)
+        let busy = try await fixture.worktree("projects/live", branch: "busy")
+        let locked = try await fixture.worktree("projects/locked", branch: "locked")
+        try await fixture.repo.text("worktree", "lock", locked.path)
+        let protected = try await fixture.worktree("projects/keep", branch: "keep")
+        let held = try await fixture.worktree("projects/local-notes", branch: "private")
+        let admin = try #require(TidyExecutor.admin(of: held, common: fixture.common))
+        try Data().write(to: admin.appending(path: "logs/.mutx-keep"))
+        _ = try await fixture.worktree("projects-other/outside", branch: "outside")
+        _ = try await fixture.worktree("tmp/temporary", branch: "temporary")
+        var policy = TidyPolicy()
+        policy.protect(protected)
+        policy.modes[fixture.developer.id] = .automatic
+        #expect(policy.unattendedMode(for: fixture.developer) == .review)
+        let live = Liveness(
+            holders: [.init(pid: 40, name: "IDE", path: busy.appending(path: "notes").path)],
+            programs: [], complete: true)
+        let context = fixture.context(
+            days: 0.1, liveness: live, policy: policy, projectFolders: [fixture.projects, fixture.shared])
+        let rule = fixture.developer
+        let findings = try await fixture.findings(rule, context)
+        #expect(findings.compactMap(\.path) == [candidate.path])
+        let item = try #require(findings.first)
+        try await rule.revalidate(item, in: context)
+        let narrow = fixture.context(projectFolders: [fixture.main])
+        await #expect(throws: Failure.self) { try await rule.revalidate(item, in: narrow) }
+        let recent = fixture.context(days: 0.01)
+        #expect(try await fixture.findings(rule, recent).isEmpty)
+        policy.hours[rule.id] = 24
+        #expect(try await fixture.findings(rule, fixture.context(days: 0.1, policy: policy)).isEmpty)
+        try fixture.write("new work", to: "notes", in: candidate)
+        await #expect(throws: Failure.self) { try await rule.revalidate(item, in: context) }
+    }
+
+    @Test func recentDotCheckoutIsInspectableAndOnlyAReviewedPlanCanRemoveIt() async throws {
+        let fixture = try await Fixture()
+        try fixture.write(".context\nnode_modules\n", to: ".gitignore", in: fixture.main)
+        try await fixture.commit(fixture.main, "Ignore shared folders")
+        let tree = try await fixture.worktree("projects/app-dot-links", branch: "developer/dot-links")
+        for name in [".context", "node_modules"] {
+            let source = fixture.main.appending(path: name, directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            try fixture.write("keep", to: "original", in: source)
+            try FileManager.default.createSymbolicLink(
+                at: tree.appending(path: name), withDestinationURL: source)
+        }
+        let rules: [any TidyRule] = [fixture.dot, fixture.landed, fixture.abandoned, fixture.report]
+        let recent = await TidyEngine.survey(fixture.context(days: 0.25), rules: rules)
+        #expect(recent.findings.map(\.action) == [TidyAction(.report, ["recent"])])
+        #expect(recent.findings.first?.owner == "Dot")
+        #expect(recent.findings.first?.detail.contains("24 hours") == true)
+        var policy = TidyPolicy()
+        policy.automatic = true
+        for rule in rules { policy.modes[rule.id] = .automatic }
+        #expect(policy.unattendedMode(for: fixture.dot) == .review)
+        let context = fixture.context(days: 2, policy: policy)
+        let survey = await TidyEngine.survey(context, rules: rules)
+        #expect(survey.findings.map(\.rule) == ["dot-worktrees"])
+        let finding = try #require(survey.findings.first)
+        #expect(WorktreeState.planned(finding) != nil)
+        let plan = TidyPlan(findings: [finding], created: context.now)
+        let disposable = try TidyFixture()
+        var executor = disposable.executor(rules)
+        executor.clock = { context.now }
+        let refused = await executor.apply(plan, trigger: .cli, context: context)
+        #expect(refused.entries.isEmpty && refused.skipped.first?.reason.contains("review") == true)
+        #expect(FileManager.default.fileExists(atPath: tree.path))
+        let approved = await executor.apply(plan, trigger: .manual, context: context)
+        #expect(approved.entries.map(\.original) == [tree.path])
+        #expect(approved.skipped.isEmpty)
+        let entry = try #require(approved.entries.first)
+        let revision = try await fixture.repo.text("rev-parse", "developer/dot-links")
+        #expect(
+            entry.worktree
+                == TidyEntry.Worktree(
+                    common: fixture.common.path, head: revision, branch: "developer/dot-links"))
+        let journal = TidyJournal(directory: disposable.support)
+        // The journal records whole seconds. A refusal and an approval can have the same timestamp.
+        let runs = await journal.runs()
+        let recorded = try #require(runs.first { $0.id == approved.id })
+        #expect(recorded.entries.map(\.id) == [entry.id])
+        #expect(recorded.entries.first?.worktree == entry.worktree)
+        #expect(runs.first { $0.id == refused.id }?.entries.isEmpty == true)
+        #expect(await journal.undoable([entry]) == [entry.id])
+        #expect(!FileManager.default.fileExists(atPath: tree.path))
+        for name in [".context", "node_modules"] {
+            #expect(try Data(contentsOf: fixture.main.appending(path: "\(name)/original")) == Data("keep".utf8))
+        }
+        let main = try await fixture.repo.text("rev-parse", "main")
+        #expect(try await fixture.repo.text("rev-parse", "developer/dot-links") == main)
+        let admin = try #require(
+            try FileManager.default.contentsOfDirectory(
+                at: disposable.trash, includingPropertiesForKeys: nil
+            ).first { $0.path != entry.trashed })
+        try FileManager.default.moveItem(at: admin, to: disposable.trash.appending(path: "moved-admin"))
+        #expect(await journal.undoable([entry]).isEmpty)
+    }
+
+    @Test func dotWorktreesKeepTheirGitLivenessProtectionAndAgeChecks() async throws {
+        let fixture = try await Fixture()
+        let dirty = try await fixture.worktree("projects/app-dot-dirty", branch: "dev/dot-dirty")
+        try fixture.write("edit\n", to: "notes", in: dirty)
+        let locked = try await fixture.worktree("projects/app-dot-locked", branch: "dev/dot-locked")
+        try await fixture.repo.text("worktree", "lock", locked.path)
+        let live = try await fixture.worktree("projects/app-dot-live", branch: "dev/dot-live")
+        let protected = try await fixture.worktree("projects/app-dot-keep", branch: "dev/dot-keep")
+        let unmerged = try await fixture.worktree("projects/app-dot-progress", branch: "dev/dot-progress")
+        try fixture.write("work", to: "notes", in: unmerged)
+        try await fixture.commit(unmerged, "Unmerged work")
+        var policy = TidyPolicy()
+        policy.protect(protected)
+        let holder = Liveness.Holder(pid: 57, name: "Dot", path: live.appending(path: "notes").path)
+        let busy = Liveness(holders: [holder], programs: ["Dot"], complete: true)
+        let context = fixture.context(days: 2, liveness: busy, policy: policy)
+        #expect(try await fixture.findings(fixture.dot, context).isEmpty)
+        let reports = try await fixture.findings(fixture.report, context)
+        let reasons = Dictionary(uniqueKeysWithValues: reports.map { ($0.path, $0.action.arguments) })
+        #expect(reasons[dirty.path] == ["dirty"])
+        #expect(reasons[locked.path] == ["locked"])
+        #expect(reasons[live.path] == ["in-use"])
+        #expect(reasons[protected.path] == ["protected"])
+        #expect(reasons[unmerged.path] == ["recent"])
+        let later = fixture.context(days: 8, liveness: busy, policy: policy)
+        let review = try await fixture.findings(fixture.dot, later)
+        #expect(review.map(\.path) == [unmerged.path])
+        #expect(review.first?.detail.contains("1 unpushed commit stays on dev/dot-progress") == true)
+        #expect(try await fixture.findings(fixture.abandoned, later).isEmpty)
+        let unknown = Liveness(holders: [], programs: [], complete: false)
+        #expect(try await fixture.findings(fixture.dot, fixture.context(liveness: unknown)).isEmpty)
+        policy.hours[fixture.abandoned.id] = 240
+        #expect(
+            try await fixture.findings(fixture.dot, fixture.context(days: 8, liveness: busy, policy: policy))
+                .isEmpty)
+        policy.modes[fixture.dot.id] = .off
+        let off = fixture.context(liveness: busy, policy: policy)
+        let disabled = try await fixture.findings(fixture.report, off)
+        #expect(disabled.first { $0.path == unmerged.path }?.action.arguments == ["rule-off"])
     }
 
     @Test func worktreesInTemporaryFoldersAreAbandonedAfterTwoDays() async throws {
@@ -235,42 +516,191 @@ struct WorktreeRulesTests {
         #expect(finding.bytes == 0 && finding.title.hasPrefix("1 missing worktree"))
         #expect(fixture.prune.defaultMode == .automatic)
         try await fixture.prune.revalidate(finding, in: context)
-        try await fixture.repo.text("worktree", "prune")
+        try await WorktreeCensus.verifyPrune(fixture.common, expected: ["app"], hours: 0)
+        let files = try TidyFixture()
+        var executor = files.executor([fixture.prune])
+        executor.clock = { context.now }
+        let run = await executor.apply(
+            TidyPlan(findings: [finding], created: context.now), trigger: .manual, context: context)
+        #expect(run.entries.count == 1 && run.skipped.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: fixture.common.appending(path: "worktrees/app").path))
+        #expect(
+            FileManager.default.fileExists(atPath: fixture.common.appending(path: "worktrees/app1/locked").path)
+        )
         await #expect(throws: (any Error).self) { try await fixture.prune.revalidate(finding, in: context) }
     }
 
-    @Test func pruneSkipsUnmountedVolumesAndRefusesWhenTheMissingSetGrows() async throws {
+    @Test func pruneProtectsNestedGitRecordsAddedAfterReview() async throws {
+        let fixture = try await Fixture()
+        let gone = try await fixture.worktree("tmp/gone/app", branch: "gone")
+        let admin = try #require(TidyExecutor.admin(of: gone, common: fixture.common))
+        try FileManager.default.removeItem(at: gone)
+        let context = fixture.context()
+        let finding = try #require(try await fixture.findings(fixture.prune, context).first)
+        let marker = admin.appending(path: "logs/.mutx-keep")
+        try Data().write(to: marker)
+        let files = try TidyFixture()
+        var executor = files.executor([fixture.prune])
+        executor.clock = { context.now }
+        let run = await executor.apply(
+            TidyPlan(findings: [finding], created: context.now), trigger: .manual, context: context)
+        #expect(run.entries.isEmpty && run.skipped.first?.reason.contains("protected") == true)
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+    }
+
+    @Test func worktreeAdminStaysPutIfProtectedDuringTheMoveAndDuringRedo() async throws {
+        let fixture = try await Fixture()
+        let tree = try await fixture.worktree("projects/app-dot-keep", branch: "dev/dot-keep")
+        let admin = try #require(TidyExecutor.admin(of: tree, common: fixture.common))
+        let context = fixture.context()
+        let survey = await TidyEngine.survey(context, rules: [fixture.dot])
+        let finding = try #require(survey.candidates.first)
+        let marker = admin.appending(path: "logs/.mutx-keep")
+        let files = try TidyFixture()
+        var executor = files.executor([fixture.dot])
+        executor.clock = { context.now }
+        let move = executor.trash
+        executor.trash = { url in
+            let target = try move(url)
+            if url.path == tree.path { try Data().write(to: marker) }
+            return target
+        }
+        let run = await executor.apply(
+            TidyPlan(findings: [finding], created: context.now), trigger: .manual, context: context)
+        let entry = try #require(run.entries.first)
+        #expect(FileManager.default.fileExists(atPath: marker.path))
+        #expect(await executor.restore([entry]).isEmpty)
+        let protected = await executor.redo([entry], context: context)
+        #expect(protected.entries.isEmpty && protected.skipped.first?.reason.contains("protected") == true)
+        try FileManager.default.removeItem(at: marker)
+        try await fixture.git(tree).text("commit", "-qm", "New local work", "--allow-empty")
+        let changed = await executor.redo([entry], context: context)
+        #expect(changed.entries.isEmpty && changed.skipped.first?.reason.contains("commit changed") == true)
+        #expect(FileManager.default.fileExists(atPath: tree.path))
+    }
+
+    @Test func unreachableRegistrationBlocksTheWholePruneEvenAfterReview() async throws {
         let fixture = try await Fixture()
         let external = try await fixture.worktree("tmp/external/app", branch: "external")
         let gone = try await fixture.worktree("tmp/gone/app", branch: "gone")
-        let later = try await fixture.worktree("tmp/later/app", branch: "later")
-        // Point one entry at a volume that isn't mounted, as if its drive were unplugged.
-        let link = fixture.common.appending(path: "worktrees/app/gitdir")
-        try Data("/Volumes/MUTX-absent-\(UUID().uuidString)/app/.git\n".utf8).write(to: link)
-        try FileManager.default.removeItem(at: external)
         try FileManager.default.removeItem(at: gone)
-
         let context = fixture.context()
         let finding = try #require(try await fixture.findings(fixture.prune, context).first)
         #expect(finding.action.arguments == [fixture.common.path, "app1"])
         try await fixture.prune.revalidate(finding, in: context)
+        // Point one entry at a volume that isn't mounted, as if its drive were unplugged.
+        let link = fixture.common.appending(path: "worktrees/app/gitdir")
+        let destination = Data("/Volumes/MUTX-absent-\(UUID().uuidString)/app/.git\n".utf8)
+        try destination.write(to: link)
+        try FileManager.default.removeItem(at: external)
+        #expect(try await fixture.findings(fixture.prune, fixture.context()).isEmpty)
+        await #expect(throws: Failure.self) { try await fixture.prune.revalidate(finding, in: context) }
+        await #expect(throws: Failure.self) {
+            try await WorktreeCensus.verifyPrune(fixture.common, expected: ["app1"], hours: 0)
+        }
+        let files = try TidyFixture()
+        var executor = files.executor([fixture.prune])
+        executor.clock = { context.now }
+        let run = await executor.apply(
+            TidyPlan(findings: [finding], created: context.now), trigger: .manual, context: context)
+        #expect(run.entries.isEmpty && run.skipped.count == 1)
+        #expect(try Data(contentsOf: link) == destination)
+        #expect(
+            FileManager.default.fileExists(atPath: fixture.common.appending(path: "worktrees/app1/index").path))
+    }
+
+    @Test func pruneRefusesWhenTheMissingSetGrows() async throws {
+        let fixture = try await Fixture()
+        let gone = try await fixture.worktree("tmp/gone/app", branch: "gone")
+        let later = try await fixture.worktree("tmp/later/app", branch: "later")
+        try FileManager.default.removeItem(at: gone)
+        let context = fixture.context()
+        let finding = try #require(try await fixture.findings(fixture.prune, context).first)
+        try await fixture.prune.revalidate(finding, in: context)
         try FileManager.default.removeItem(at: later)
         await #expect(throws: Failure.self) { try await fixture.prune.revalidate(finding, in: context) }
+        await #expect(throws: Failure.self) {
+            try await WorktreeCensus.verifyPrune(fixture.common, expected: ["app"], hours: 0)
+        }
+    }
+
+    @Test func missingDetachedWorktreeNeedsADurableReferenceBeforePruning() async throws {
+        let fixture = try await Fixture()
+        let tree = fixture.shared.appending(path: "detached")
+        try await fixture.repo.text("worktree", "add", "-q", "--detach", tree.path, "main")
+        try await fixture.git(tree).text("commit", "-qm", "Only here", "--allow-empty")
+        let head = try await fixture.git(tree).text("rev-parse", "HEAD")
+        let admin = try #require(TidyExecutor.admin(of: tree, common: fixture.common))
+        try FileManager.default.removeItem(at: tree)
+        #expect(try await fixture.findings(fixture.prune, fixture.context()).isEmpty)
+        await #expect(throws: Failure.self) {
+            try await WorktreeCensus.verifyPrune(fixture.common, expected: ["detached"], hours: 0)
+        }
+        #expect(try String(contentsOf: admin.appending(path: "HEAD"), encoding: .utf8) == head + "\n")
+        try await fixture.repo.text("update-ref", "refs/mutx/recovery", head)
+        let context = fixture.context()
+        let finding = try #require(try await fixture.findings(fixture.prune, context).first)
+        try await fixture.prune.revalidate(finding, in: context)
+        try await WorktreeCensus.verifyPrune(fixture.common, expected: ["detached"], hours: 0)
+        try await fixture.repo.text("update-ref", "-d", "refs/mutx/recovery")
+        await #expect(throws: Failure.self) { try await fixture.prune.revalidate(finding, in: context) }
+    }
+
+    @Test func missingWorktreeWithStagedWorkBlocksPruningOtherRegistrations() async throws {
+        let fixture = try await Fixture()
+        let staged = try await fixture.worktree("tmp/staged", branch: "staged")
+        let clean = try await fixture.worktree("tmp/clean", branch: "clean")
+        try fixture.write("only in the index", to: "notes", in: staged)
+        try await fixture.git(staged).text("add", "notes")
+        let index = fixture.common.appending(path: "worktrees/staged/index")
+        let before = try Data(contentsOf: index)
+        for tree in [staged, clean] { try FileManager.default.removeItem(at: tree) }
+        #expect(try await fixture.findings(fixture.prune, fixture.context()).isEmpty)
+        await #expect(throws: Failure.self) {
+            try await WorktreeCensus.verifyPrune(fixture.common, expected: ["clean"], hours: 0)
+        }
+        #expect(try Data(contentsOf: index) == before)
+    }
+
+    @Test func pruneKeepsPausedOperationsAndUnrecognizedRegistrations() async throws {
+        let fixture = try await Fixture()
+        let tree = try await fixture.worktree("tmp/gone", branch: "gone")
+        let admin = try #require(TidyExecutor.admin(of: tree, common: fixture.common))
+        try FileManager.default.removeItem(at: tree)
+        let context = fixture.context()
+        let finding = try #require(try await fixture.findings(fixture.prune, context).first)
+        for extra in [
+            admin.appending(path: "rebase-apply"), admin.deletingLastPathComponent().appending(path: "unknown"),
+        ] {
+            try FileManager.default.createDirectory(at: extra, withIntermediateDirectories: false)
+            #expect(try await fixture.findings(fixture.prune, fixture.context()).isEmpty)
+            await #expect(throws: Failure.self) {
+                try await WorktreeCensus.verifyPrune(fixture.common, expected: ["gone"], hours: 0)
+            }
+            #expect(FileManager.default.fileExists(atPath: extra.path))
+            try FileManager.default.removeItem(at: extra)
+        }
+        #expect(finding.action.arguments == [fixture.common.path, "gone"])
     }
 
     @Test func ignoredFilesGitWouldDeleteKeepTheWorktree() async throws {
         let fixture = try await Fixture()
         try fixture.write(".claude/\n.env\nnode_modules/\n.build/\n", to: ".gitignore", in: fixture.main)
+        try fixture.write("{}", to: "package.json", in: fixture.main)
+        try fixture.write("{}", to: "package-lock.json", in: fixture.main)
+        try fixture.write("package", to: "Package.swift", in: fixture.main)
         try await fixture.commit(fixture.main, "Ignore")
         try await fixture.repo.text("push", "-q", "origin", "main")
         let tree = try await fixture.worktree("home/.codex/worktrees/outer/app", branch: "codex/outer")
         let package = tree.appending(path: "node_modules/left-pad", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
         try fixture.write("module.exports = 1\n", to: "index.js", in: package)
-        let clone = tree.appending(path: ".build/checkouts/dependency/.git", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: clone, withIntermediateDirectories: true)
+        try fixture.write("{}", to: "package.json", in: package)
+        try fixture.write("{}", to: "node_modules/.package-lock.json", in: tree)
+        try swiftBuild(at: tree.appending(path: ".build"))
 
         let context = fixture.context()
+        #expect(Set(try await fixture.record(tree, context).rebuildable) == [".build/", "node_modules/"])
         #expect(try await fixture.findings(fixture.landed, context).map(\.path) == [tree.path])
 
         // A nested Claude worktree inside an ignored folder: `git status` in the outer tree is empty.
@@ -296,12 +726,14 @@ struct WorktreeRulesTests {
         let secret = fixture.context(days: 32)
         #expect(try await fixture.findings(fixture.landed, secret).isEmpty)
 
-        // A linked worktree hidden in build output is refused too, but SwiftPM's own clones are not.
+        // A nested Git marker is never a rebuild receipt, even at a conventional SwiftPM path.
         try FileManager.default.removeItem(at: tree.appending(path: ".env"))
         try fixture.write("gitdir: /elsewhere\n", to: ".git", in: package)
+        let clone = tree.appending(path: ".build/checkouts/dependency/.git", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: clone, withIntermediateDirectories: true)
         #expect(
             IgnoredFiles.precious(["node_modules/", ".build/"], in: tree, deadline: .distantFuture)
-                == ["node_modules/"])
+                == ["node_modules/", ".build/"])
     }
 
     /// Agents link a worktree's `.context` to the main checkout's. Removal deletes only links, never their targets.
@@ -426,9 +858,126 @@ struct WorktreeRulesTests {
         }
     }
 
+    @Test func orphanSurveyAndRevalidationBothHonorNestedKeepMarkers() async throws {
+        let fixture = try await Fixture()
+        let folder = fixture.home.appending(path: ".claude/worktrees/lost", directoryHint: .isDirectory)
+        let nested = folder.appending(path: "notes", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try fixture.write("gitdir: \(fixture.root.path)/gone/.git/worktrees/lost\n", to: ".git", in: folder)
+        let context = fixture.context()
+        let finding = try #require(try await fixture.findings(fixture.orphans, context).first)
+        try fixture.write("", to: ".mutx-keep", in: nested)
+        #expect(try await fixture.findings(fixture.orphans, fixture.context()).isEmpty)
+        await #expect(throws: Failure.self) {
+            try await fixture.orphans.revalidate(finding, in: context)
+        }
+    }
+
     // MARK: - Ignored files
 
-    @Test func ignoredFileTableSplitsRebuildableFromPrecious() throws {
+    private func swiftBuild(at folder: URL) throws {
+        try FileManager.default.createDirectory(
+            at: folder.appending(path: "debug"), withIntermediateDirectories: true)
+        for path in ["build.db", "debug.yaml", "debug/module.o"] {
+            try Data("build".utf8).write(to: folder.appending(path: path))
+        }
+    }
+
+    @Test func aLocalSwiftPMCheckoutInsideAnIgnoredBuildInvalidatesTheReviewedWorktree() async throws {
+        let fixture = try await Fixture()
+        try fixture.write(".build/\n", to: ".gitignore", in: fixture.main)
+        try fixture.write("package", to: "Package.swift", in: fixture.main)
+        try await fixture.commit(fixture.main, "Package")
+        let tree = try await fixture.worktree("projects/Review", branch: "review")
+        try swiftBuild(at: tree.appending(path: ".build"))
+        let rule = fixture.developer
+        let context = fixture.context()
+        let proposed = try #require(try await fixture.findings(rule, context).first)
+        let reviewed = await WorktreeState.attached(proposed)
+        try await rule.revalidate(proposed, in: context)
+        let clone = tree.appending(path: ".build/checkouts/sample", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: clone, withIntermediateDirectories: true)
+        try await fixture.git(clone).text("init", "-q", "--template=", "-b", "local-only")
+        try fixture.write("local commit", to: "Source.swift", in: clone)
+        try await fixture.commit(clone, "Not on a remote")
+        let local = try await fixture.git(clone).text("rev-parse", "HEAD")
+        #expect(IgnoredFiles.precious([".build/"], in: tree, deadline: .distantFuture) == [".build/"])
+        try fixture.write("local edits", to: "Source.swift", in: clone)
+        try fixture.write("irreproducible", to: "research.txt", in: clone)
+        #expect(try await WorktreeState.capture(tree) == WorktreeState.planned(reviewed))
+        #expect(try Fingerprint.of(tree) == reviewed.fingerprint)
+        await #expect(throws: Failure.self) { try await rule.revalidate(proposed, in: context) }
+        let current = fixture.context(days: 31)
+        let record = try await fixture.record(tree, current)
+        #expect(!record.dirty && record.precious == [".build/"])
+        #expect(try await fixture.findings(rule, current).isEmpty)
+
+        let sandbox = try TidyFixture()
+        var executor = sandbox.executor([rule])
+        executor.clock = { current.now }
+        let result = await executor.apply(
+            TidyPlan(findings: [reviewed], created: current.now), trigger: .manual, context: current)
+        #expect(result.entries.isEmpty && result.skipped.count == 1)
+        #expect(try await fixture.git(clone).text("rev-parse", "HEAD") == local)
+        #expect(try String(contentsOf: clone.appending(path: "Source.swift"), encoding: .utf8) == "local edits")
+        #expect(FileManager.default.fileExists(atPath: clone.appending(path: "research.txt").path))
+    }
+
+    private func pythonEnvironment(at folder: URL) throws {
+        let site = "lib/python3.13/site-packages"
+        for name in ["bin", site + "/sample", site + "/sample-1.0.dist-info"] {
+            try FileManager.default.createDirectory(
+                at: folder.appending(path: name), withIntermediateDirectories: true)
+        }
+        for name in [
+            "pyvenv.cfg", "bin/python", site + "/sample/__init__.py", site + "/sample-1.0.dist-info/RECORD",
+        ] {
+            try Data("example".utf8).write(to: folder.appending(path: name))
+        }
+    }
+
+    @Test func ignoredEvidenceInsideAnInstallKeepsTheWholeWorktreeEvenAfterReview() async throws {
+        let fixture = try await Fixture()
+        try FileManager.default.createDirectory(
+            at: fixture.main.appending(path: "platform"), withIntermediateDirectories: true)
+        try fixture.write(".venv/\n", to: ".gitignore", in: fixture.main)
+        try fixture.write("package", to: "platform/pyproject.toml", in: fixture.main)
+        try fixture.write("locked", to: "platform/uv.lock", in: fixture.main)
+        try await fixture.commit(fixture.main, "Python project")
+        let tree = try await fixture.worktree("projects/app-dot-proof", branch: "developer/dot-proof")
+        let folder = tree.appending(path: "platform/.venv", directoryHint: .isDirectory)
+        try pythonEnvironment(at: folder)
+        let context = fixture.context()
+        let finding = try #require(try await fixture.findings(fixture.dot, context).first)
+        try await fixture.dot.revalidate(finding, in: context)
+        for name in ["dot-ui-evidence", "dot-release-checks"] {
+            let proof = folder.appending(path: name, directoryHint: .isDirectory)
+            try FileManager.default.createDirectory(at: proof, withIntermediateDirectories: true)
+            try fixture.write("proof", to: "result.json", in: proof)
+        }
+        #expect(try await fixture.git(tree).text("status", "--porcelain").isEmpty)
+        #expect(try Fingerprint.of(tree) == finding.fingerprint)
+        await #expect(throws: Failure.self) { try await fixture.dot.revalidate(finding, in: context) }
+        let later = fixture.context(days: 31)
+        let record = try await fixture.record(tree, later)
+        #expect(!record.dirty && record.precious == ["platform/.venv/"])
+        #expect(try await fixture.findings(fixture.dot, later).isEmpty)
+        #expect(
+            try await fixture.findings(fixture.report, later).first?.action.arguments == ["precious-ignored"])
+        let individual = ["platform/.venv/dot-ui-evidence/result.json", "platform/.venv/dot-release-checks/"]
+        #expect(IgnoredFiles.precious(individual, in: tree, deadline: .distantFuture) == individual)
+        let build = tree.appending(path: "build/reports/venv", directoryHint: .isDirectory)
+        try pythonEnvironment(at: build)
+        try fixture.write("package", to: "build/reports/pyproject.toml", in: tree)
+        try fixture.write("locked", to: "build/reports/uv.lock", in: tree)
+        let parentAndChild = ["build/", "build/reports/venv/"]
+        #expect(IgnoredFiles.precious(parentAndChild, in: tree, deadline: .distantFuture) == ["build/"])
+        try fixture.write("keep", to: "my-report.md", in: build)
+        let nested = parentAndChild + ["build/reports/venv/my-report.md"]
+        #expect(IgnoredFiles.precious(nested, in: tree, deadline: .distantFuture) == nested)
+    }
+
+    @Test func ignoredNamesAloneDoNotProveAnythingIsRebuildable() throws {
         let root = StorageLocation.physical(URL.temporaryDirectory).appending(
             path: "MUTX-ignored-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -439,8 +988,18 @@ struct WorktreeRulesTests {
         try Data().write(to: root.appending(path: "gen/project.yml"))
         try Data().write(to: root.appending(path: "tuist/Project.swift"))
         try Data().write(to: root.appending(path: "Apps/Studio/project.json"))
+        for name in ["pyproject.toml", "uv.lock", "Package.swift", ".DS_Store", "Apps/Studio/.DS_Store"] {
+            try Data("fixture".utf8).write(to: root.appending(path: name))
+        }
+        for name in [".venv", "venv"] {
+            try pythonEnvironment(at: root.appending(path: name, directoryHint: .isDirectory))
+        }
+        try swiftBuild(at: root.appending(path: ".build"))
         let rebuildable = [
-            "node_modules/", ".venv/", "venv/", ".build/", "target/", "dist/", "build/", "out/", ".next/",
+            ".venv/", "venv/", ".build/", ".build/debug/module.o", ".DS_Store", "Apps/Studio/.DS_Store",
+        ]
+        let unproven = [
+            "node_modules/", "target/", "dist/", "build/", "out/", ".next/",
             ".nuxt/",
             ".turbo/", ".svelte-kit/", "site/.astro/", ".parcel-cache/", ".vite/", "coverage/", ".nyc_output/",
             "pkg/__pycache__/", "pkg/module.pyc", "platform/archon.egg-info/", ".eggs/", ".mypy_cache/",
@@ -448,28 +1007,42 @@ struct WorktreeRulesTests {
             ".hypothesis/",
             ".gradle/", "DerivedData/", ".swiftpm/", "ios/Pods/", ".dart_tool/", ".cache/",
             "tsconfig.tsbuildinfo",
-            ".eslintcache", ".DS_Store", "docs/.DS_Store", "gen/Radura.xcodeproj/", "tuist/App.xcworkspace/",
+            ".eslintcache", "gen/Radura.xcodeproj/", "tuist/App.xcworkspace/",
             "Apps/Studio/Studio.xcodeproj/project.xcworkspace/xcuserdata/", "platform/tests/ui/node_modules",
-            ".venv",
         ]
-        let precious = [
-            ".env", ".env.local", "web/.env.production", "config.local", ".context", ".context/",
-            "certs/server.pem",
-            "deploy.key", "id_ed25519", "data.sqlite", "app.db", "notes.md", "NOTES/", "unknown.bin",
-            ".claude/settings.local.json", ".codex/hooks.json", "Radura.xcodeproj/", "Apps/Other.xcodeproj/",
-        ]
+        for path in unproven {
+            let file = root.appending(path: path + (path.hasSuffix("/") ? "personal-notes.txt" : ""))
+            try FileManager.default.createDirectory(
+                at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("local".utf8).write(to: file)
+        }
+        let precious =
+            unproven + [
+                ".env", ".env.local", "web/.env.production", "config.local", ".context", ".context/",
+                "certs/server.pem",
+                "deploy.key", "id_ed25519", "data.sqlite", "app.db", "notes.md", "NOTES/", "unknown.bin",
+                ".claude/settings.local.json", ".codex/hooks.json", "Radura.xcodeproj/",
+                "Apps/Other.xcodeproj/",
+                "missing/.DS_Store", "no-inputs/.build/", "build/personal-notes.txt", "../.build/", "/.build/",
+            ]
         let sorted = IgnoredFiles.classify(rebuildable + precious, in: root, deadline: .distantFuture)
         #expect(sorted.rebuildable == rebuildable)
         #expect(sorted.precious == precious)
+        #expect(IgnoredFiles.precious(rebuildable, in: root, deadline: .distantPast) == rebuildable)
     }
 
     @Test func preciousIgnoredFilesKeepAWorktreeAndRebuildableOnesAreReported() async throws {
         let fixture = try await Fixture()
-        try fixture.write(".context/\n*.egg-info/\n.astro/\n.ruff_cache/\n", to: ".gitignore", in: fixture.main)
+        try fixture.write(
+            ".context/\n*.egg-info/\n.astro/\n.ruff_cache/\n__pycache__/\n", to: ".gitignore", in: fixture.main)
+        try fixture.write("[tool.ruff]", to: "pyproject.toml", in: fixture.main)
+        try fixture.write("value = 1", to: "module.py", in: fixture.main)
         try await fixture.commit(fixture.main, "Ignore")
         try await fixture.repo.text("push", "-q", "origin", "main")
         let tree = try await fixture.worktree("home/.codex/worktrees/research/app", branch: "codex/research")
-        for folder in [".context", "platform/archon.egg-info", "site/.astro", ".ruff_cache/0.15.22"] {
+        for folder in [
+            ".context", "platform/archon.egg-info", "site/.astro", ".ruff_cache/0.15.22", "__pycache__",
+        ] {
             try FileManager.default.createDirectory(
                 at: tree.appending(path: folder), withIntermediateDirectories: true)
         }
@@ -478,20 +1051,30 @@ struct WorktreeRulesTests {
             "Name: archon\n", to: "PKG-INFO", in: tree.appending(path: "platform/archon.egg-info"))
         try fixture.write("{}\n", to: "types.json", in: tree.appending(path: "site/.astro"))
         try fixture.write("*\n", to: ".gitignore", in: tree.appending(path: ".ruff_cache"))
+        try fixture.write("tag", to: ".ruff_cache/CACHEDIR.TAG", in: tree)
+        try fixture.write("cache", to: ".ruff_cache/0.15.22/1234", in: tree)
+        try fixture.write("cache", to: "__pycache__/module.cpython-313.pyc", in: tree)
 
         let context = fixture.context()
         let record = try await fixture.record(tree, context)
-        #expect(record.precious == [".context/"])
-        #expect(Set(record.rebuildable) == [".ruff_cache/", "platform/archon.egg-info/", "site/.astro/"])
+        #expect(Set(record.precious) == [".context/", "platform/archon.egg-info/", "site/.astro/"])
+        #expect(Set(record.rebuildable) == [".ruff_cache/", "__pycache__/"])
         #expect(try await fixture.findings(fixture.landed, context).isEmpty)
         let report = try #require(try await fixture.findings(fixture.report, context).first)
-        #expect(report.detail == "Kept: Ignored files: .context/. Created by Codex.")
+        #expect(
+            report.detail
+                == "Kept: Ignored files: .context/, platform/archon.egg-info/, site/.astro/. Created by Codex.")
         #expect(report.action.arguments == ["precious-ignored"])
 
+        try FileManager.default.removeItem(at: tree.appending(path: "platform/archon.egg-info"))
+        try FileManager.default.removeItem(at: tree.appending(path: "site/.astro"))
+        let research = fixture.context(days: 30.5)
+        #expect(try await fixture.record(tree, research).precious == [".context/"])
+        #expect(try await fixture.findings(fixture.landed, research).isEmpty)
         try FileManager.default.removeItem(at: tree.appending(path: ".context"))
         let later = fixture.context(days: 31)
         let finding = try #require(try await fixture.findings(fixture.landed, later).first)
-        #expect(finding.detail.contains("also deletes rebuildable .ruff_cache/, platform/archon.egg-info/"))
+        #expect(finding.detail.contains("also deletes rebuildable .ruff_cache/, __pycache__/"))
         #expect(try await fixture.findings(fixture.report, later).isEmpty)
     }
 

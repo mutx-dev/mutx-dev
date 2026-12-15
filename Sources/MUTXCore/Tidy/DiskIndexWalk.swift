@@ -73,9 +73,14 @@ final class IndexLister {
         var hours = [(Int64, Int64)]()
         var manyHours = [Int64: Int64]()
         var visited = 0
+        var environment = PythonEnvironment.Layout(path: path)
         let failure = try reader.read(fd) { entry in
             visited += 1
             if visited & 4_095 == 0 && stop() { throw CancellationError() }
+            if environment?.include(entry, on: root.device) == false {
+                record.flags |= Flag.keep
+                environment = nil
+            }
             guard let name = entry.name else {
                 record.flags |= Flag.unnamed
                 return
@@ -95,7 +100,7 @@ final class IndexLister {
             case "refs" where type == S_IFDIR: record.flags |= Flag.markerRefs
             default: break
             }
-            if TidyPolicy.keeps(name) { record.flags |= Flag.keep }
+            if TidyPolicy.keeps(name) || (type == S_IFREG && entry.isDataless) { record.flags |= Flag.keep }
             let info = entry.info
             let identity = PathIdentity(info)
             record.newest = max(record.newest, identity.modified, identity.changed)
@@ -156,6 +161,7 @@ final class IndexLister {
                 return
             }
         }
+        if environment?.complete == false { record.flags |= Flag.keep }
         if failure != 0 && failure != ENOENT {
             record.flags |= Flag.unreadable
             record.error = UInt16(clamping: failure)

@@ -78,6 +78,36 @@ struct Discovery: Sendable, Equatable {
         return "\(st.st_dev):\(st.st_ino)"
     }
 
+    static func canAdd(_ url: URL) -> Bool {
+        canScan(url.standardizedFileURL.resolvingSymlinksInPath())
+    }
+
+    private static func canScan(_ folder: URL) -> Bool {
+        let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
+        let components = folder.pathComponents
+        return folder.isFileURL && components.count > 2
+            && !home.pathComponents.starts(with: components)
+            && !(components.count == 3 && components[1] == "Volumes")
+    }
+
+    /// The app, CLI and scheduler share this exact scope. Monitoring locations only measure storage.
+    static func savedFolders(in defaults: UserDefaults) -> [URL] {
+        let paths = defaults.stringArray(forKey: "workspace.roots") ?? []
+        return cleanupFolders(
+            paths.filter { $0.hasPrefix("/") }.map {
+                URL(filePath: $0, directoryHint: .isDirectory)
+            })
+    }
+
+    static func cleanupFolders(_ urls: [URL]) -> [URL] {
+        var seen = Set<String>()
+        return urls.compactMap { url in
+            let folder = url.standardizedFileURL.resolvingSymlinksInPath()
+            guard canScan(folder), seen.insert(identity(folder)).inserted else { return nil }
+            return folder
+        }
+    }
+
     static func contains(_ folders: [URL], _ url: URL) -> Bool {
         let id = identity(url)
         return folders.contains { identity($0) == id }

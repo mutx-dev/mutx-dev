@@ -11,8 +11,19 @@ enum Schedule {
     }
 }
 
-/// A survey or a storage scan frees most of what it allocated, but malloc keeps the freed pages and the app's
-/// footprint stays near the peak until macOS needs the memory. Handing them back keeps the resting footprint small.
+/// A storage scan and a survey often finish together. Merge requests while a pass is queued or running.
+@MainActor private let memoryRelief: any DispatchSourceUserDataOr = {
+    let queue = DispatchQueue(label: "dev.mutx.memory-relief", qos: .background)
+    let source = DispatchSource.makeUserDataOrSource(queue: queue)
+    source.setEventHandler { @Sendable in
+        malloc_zone_pressure_relief(nil, 0)
+    }
+    source.activate()
+    return source
+}()
+
+/// Return freed pages to macOS without walking malloc zones on the main thread.
+@MainActor
 func relieveMemory() {
-    malloc_zone_pressure_relief(nil, 0)
+    memoryRelief.or(data: 1)
 }

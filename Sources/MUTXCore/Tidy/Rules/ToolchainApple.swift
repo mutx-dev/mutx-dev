@@ -257,8 +257,8 @@ struct OldXcodeAppsRule: TidyRule {
         try Toolchain.check(app.url, context)
         let fingerprint = try Fingerprint.of(app.url)
         // Xcode holds hundreds of thousands of files, so it gets longer than other folders.
-        let stats = TreeStats.measure(app.url, deadline: Date().addingTimeInterval(120))
-        guard stats.complete, let newest = stats.newest else {
+        let stats = try TreeStats.forRemoval(app.url, seconds: 120)
+        guard let newest = stats.newest else {
             throw Failure("MUTX couldn’t read everything inside it.")
         }
         guard newest <= Toolchain.cutoff(self, context) else {

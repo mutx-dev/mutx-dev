@@ -31,7 +31,8 @@ package struct DiskIndexStatus: Sendable {
 /// with their identities, the four array lengths and a checksum of everything after the header.
 extension DiskIndex {
     static let magic = Array("MUTXDIDX".utf8)
-    static let version: UInt32 = 1
+    // Rebuild indexes whose keep flags predate nested personal-file protections.
+    static let version: UInt32 = 2
     static let cursorOffset = 24
 
     // MARK: Saving
@@ -272,22 +273,28 @@ extension DiskIndex {
     /// file, one written before an event id it can't have seen, or one built more than a day ago. Without
     /// `directory` it always walks and keeps nothing. With `rebuild` false it returns nil rather than walk.
     ///
-    /// Blocking; one open at a time across processes, so a second waits for the first and then only replays.
+    /// Builders serialize across processes. A survey using the index only as an optimization falls back
+    /// to its normal checks immediately if another process is building or replaying it.
     static func openBlocking(
         _ scope: DiskIndexScope, in directory: URL?, rebuild: Bool, now: Date = Date(),
         timeout: TimeInterval = 20,
         stopped: @escaping @Sendable () -> Bool = { false }
     ) throws -> (DiskIndex, DiskIndexStatus)? {
-        let directory = directory.map { Self.directory(default: $0) }
+        var directory = directory.map { Self.directory(default: $0) }
         var status = DiskIndexStatus()
         var lock: Int32 = -1
-        if let directory {
+        if let folder = directory {
             try? FileManager.default.createDirectory(
-                at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             lock = Darwin.open(
-                directory.appending(path: "disk-index-\(scope.key).lock").path, O_RDWR | O_CREAT | O_CLOEXEC,
+                folder.appending(path: "disk-index-\(scope.key).lock").path, O_RDWR | O_CREAT | O_CLOEXEC,
                 0o600)
-            if lock >= 0 { flock(lock, LOCK_EX) }
+            if lock < 0 || flock(lock, rebuild ? LOCK_EX : LOCK_EX | LOCK_NB) != 0 {
+                if lock >= 0 { close(lock); lock = -1 }
+                guard rebuild else { return nil }
+                // A requested build can still run in memory without touching the shared file.
+                directory = nil
+            }
         }
         defer {
             if lock >= 0 {

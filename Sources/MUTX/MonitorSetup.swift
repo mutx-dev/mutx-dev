@@ -47,9 +47,9 @@ private struct UsagePermission: View {
     var body: some View {
         Toggle(isOn: $enabled) {
             VStack(alignment: .leading, spacing: 3) {
-                Text("Show token usage and API estimates").fontWeight(.medium)
+                Text("Token usage and API estimates").fontWeight(.medium)
                 Text(
-                    "Reads usage records in local Codex and Claude Code session files. Messages are never saved or sent by MUTX."
+                    "Read local Codex and Claude Code usage. MUTX never saves or sends messages."
                 )
                 .font(.system(size: 12)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
             }
@@ -64,6 +64,7 @@ struct MonitorPreferences: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft = MonitorOptions()
     @State private var confirmingReset = false
+    @State private var choosingStorage = false
     @State private var failure: String?
     @AppStorage("app.dock") private var dock = true
     @AppStorage("menubar.free") private var freeInMenuBar = true
@@ -74,28 +75,50 @@ struct MonitorPreferences: View {
     var body: some View {
         VStack(spacing: 0) {
             Form {
-                Section("Storage") {
-                    SourceSelection(options: $draft).padding(.vertical, 5)
-                    ForEach(draft.folders, id: \.self) { folder in
-                        HStack {
-                            Text(folder.shortPath).lineLimit(1).truncationMode(.middle).help(folder.path)
-                            Spacer()
-                            Button {
-                                draft.folders.removeAll { $0 == folder }
-                            } label: {
-                                Image(systemName: "minus.circle")
+                Section("Sources") {
+                    DisclosureGroup(isExpanded: $choosingStorage) {
+                        SourceSelection(options: $draft).padding(.vertical, 5)
+                        ForEach(draft.folders, id: \.self) { folder in
+                            HStack {
+                                Text(folder.shortPath).lineLimit(1).truncationMode(.middle).help(folder.path)
+                                Spacer()
+                                Button {
+                                    draft.folders.removeAll { $0 == folder }
+                                } label: {
+                                    Image(systemName: "minus.circle")
+                                }
+                                .buttonStyle(.plain).accessibilityLabel("Remove \(folder.lastPathComponent)")
                             }
-                            .buttonStyle(.plain).accessibilityLabel("Remove \(folder.lastPathComponent)")
+                        }
+                        Button("Add folders…") { chooseFolders() }
+                        Text(
+                            "For measurement only. Changing these locations restarts storage history."
+                        )
+                        .font(.callout).foregroundStyle(.secondary)
+                    } label: {
+                        HStack {
+                            Text("Storage locations")
+                            Spacer()
+                            let count = draft.groups.count + draft.folders.count
+                            Text(count == 0 ? "None" : "\(count) selected")
+                                .foregroundStyle(Ink.muted).monospacedDigit()
                         }
                     }
-                    Button("Add folders…") { chooseFolders() }
-                    Text(
-                        "Add code folders to measure their build products, or a Screenshots folder to review old images. Changing the folder list restarts storage history."
-                    )
-                    .font(.callout).foregroundStyle(.secondary)
+                    UsagePermission(enabled: $draft.usage)
+                    Toggle(isOn: $draft.bollard) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Protect active folders with Bollard").fontWeight(.medium)
+                            Text("Bollard shows what’s running. MUTX skips the folders it reports as active.")
+                                .font(.system(size: 12)).foregroundStyle(Ink.muted)
+                            Link(
+                                "About Bollard",
+                                destination: URL(string: "https://github.com/fortunexbt/bollard")!
+                            )
+                            .buttonStyle(.plain).foregroundStyle(Ink.orange).font(.system(size: 12))
+                        }
+                    }.toggleStyle(.checkbox)
                 }
-                Section("Usage") { UsagePermission(enabled: $draft.usage) }
-                Section("Menu bar and Dock") {
+                Section("Display and alerts") {
                     Toggle("Stay in the menu bar when the window closes", isOn: $draft.menuBar)
                     Toggle("Show free space in the menu bar", isOn: $freeInMenuBar).disabled(!draft.menuBar)
                     Toggle("Show MUTX in the Dock", isOn: $dock).disabled(!draft.menuBar)
@@ -120,21 +143,13 @@ struct MonitorPreferences: View {
                         .font(.callout).foregroundStyle(.secondary)
                     }
                 }
-                Section("Bollard") {
-                    Toggle("Flag active project folders", isOn: $draft.bollard)
-                    Text(
-                        "Uses the signed Bollard app in Applications. MUTX reads working directories to flag running projects and exclude them from cleanup."
-                    )
-                    .font(.callout).foregroundStyle(.secondary)
-                    Link("About Bollard", destination: URL(string: "https://github.com/fortunexbt/bollard")!)
-                }
                 if monitor.options != nil {
                     Section {
                         Button("Stop MUTX and clear local history…") { confirmingReset = true }
                             .disabled(monitor.moving)
                     }
                 }
-            }.formStyle(.grouped)
+            }.formStyle(.grouped).tint(Ink.accent)
             Divider()
             HStack {
                 if let failure {
@@ -142,6 +157,7 @@ struct MonitorPreferences: View {
                 }
                 Spacer()
                 Button("Save & Scan") { Task { await save() } }
+                    .buttonStyle(PrimaryAction(emphasized: true))
                     .disabled(!draft.canScan || monitor.moving || saving).keyboardShortcut(.defaultAction)
             }.padding(16)
         }
@@ -169,7 +185,7 @@ struct MonitorPreferences: View {
             }
         } message: {
             Text(
-                "Turns off automatic and scheduled tidying and Open at Login, and deletes MUTX’s local storage measurements, folder list and custom rates. Your files, protected folders, tidy history with Undo, agent history and Git workspace stay."
+                "Turns off automatic and scheduled tidying and Open at Login, and clears local storage measurements, monitored locations and custom rates. Your files, developer folders, protections, cleanup history and Undo stay in place."
             )
         }
     }
@@ -231,26 +247,26 @@ struct AccessPreferences: View {
                 ) { FullDiskAccess.openSettings() }
                 PermissionRow(
                     icon: "bell.badge", title: "Notifications",
-                    detail: "Low disk warnings and what a scheduled tidy reclaimed.",
+                    detail: "See low-space alerts and scheduled cleanup results.",
                     without: "Without them, check the menu bar.",
                     state: permissions.notificationsAllowed
                         ? .done("Allowed")
                         : .action(permissions.notifications == .denied ? "Open Settings" : "Allow")
                 ) { Task { await permissions.requestNotifications() } }
                 PermissionRow(
-                    icon: "clock.arrow.circlepath", title: "Tidy every hour",
+                    icon: "clock.arrow.circlepath", title: "Hourly cleanup",
                     detail: "Runs the rules in the background, even when MUTX is closed.",
-                    without: "Without it, nothing is tidied unless you click Tidy Now.",
+                    without: "Leave this off to skip scheduled runs.",
                     state: serviceState(permissions.background) { await permissions.setBackground($0) }
                 ) { SMAppService.openSystemSettingsLoginItems() }
                 PermissionRow(
                     icon: "power", title: "Open at login",
-                    detail: "Keeps free space and the last tidy in your menu bar.",
+                    detail: "Show free space and recent cleanups in the menu bar.",
                     without: "Without it, open MUTX yourself after a restart.",
                     state: serviceState(permissions.login) { await permissions.setLogin($0) }
                 ) { SMAppService.openSystemSettingsLoginItems() }
             } footer: {
-                Text(permissions.problem ?? "MUTX never asks for Desktop, Documents or Downloads.")
+                Text(permissions.problem ?? "You can change these permissions at any time.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             Section { SystemAccessRows() }

@@ -46,7 +46,7 @@ struct SimulatorDevice: Sendable, Hashable {
     }
 }
 
-/// Shut-down simulators. Unavailable ones (their runtime is gone) are regenerable; unused ones are a review.
+/// Recreating a simulator does not restore its apps and data. Always ask before simctl deletes it.
 struct SimulatorRule: TidyRule, TidyActionKinds {
     let actions: Set<TidyAction.Kind> = [.command]
     let unavailable: Bool
@@ -60,7 +60,7 @@ struct SimulatorRule: TidyRule, TidyActionKinds {
             : "Shut-down simulators not booted for a month, including ones never booted."
     }
     let group = TidyGroup.simulators
-    var safety: TidySafety { unavailable ? .regenerable : .recoverable }
+    let safety = TidySafety.irreplaceable
     var defaultHours: Int { unavailable ? 24 : 720 }
 
     static func devices(_ home: URL) -> URL {

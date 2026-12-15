@@ -446,8 +446,12 @@ struct TidyEngineTests {
         let git = Git(at: repository)
         _ = try await git.run(["init", "-q", "-b", "main"], timeout: 10)
         try Data("hello".utf8).write(to: repository.appending(path: "README"))
-        try Data("node_modules/\nsecret.env\n".utf8).write(to: repository.appending(path: ".gitignore"))
-        _ = try await git.run(["add", "README", ".gitignore"], timeout: 10)
+        try Data("node_modules/\nsecret.env\nmanual.export\n".utf8).write(
+            to: repository.appending(path: ".gitignore"))
+        _ = try fixture.file("home/repo/package.json", "{}")
+        _ = try fixture.file("home/repo/package-lock.json", "{}")
+        _ = try await git.run(
+            ["add", "README", ".gitignore", "package.json", "package-lock.json"], timeout: 10)
         _ = try await git.run(["commit", "-qm", "Fixture"], timeout: 10)
         func worktree(_ name: String, _ options: [String]) async throws -> URL {
             let url = fixture.root.appending(path: "home/" + name)
@@ -459,8 +463,12 @@ struct TidyEngineTests {
         try Data("work in progress".utf8).write(to: dirty.appending(path: "draft.txt"))
         let secret = try await worktree("secret", ["-b", "agent/secret"])
         try Data("TOKEN=1".utf8).write(to: secret.appending(path: "secret.env"))
+        let ignored = try await worktree("ignored", ["-b", "agent/ignored"])
+        try Data("draft export".utf8).write(to: ignored.appending(path: "manual.export"))
         let detached = try await worktree("detached", ["--detach"])
         _ = try fixture.file("home/detached/node_modules/a/index.js")
+        _ = try fixture.file("home/detached/node_modules/a/package.json", "{}")
+        _ = try fixture.file("home/detached/node_modules/.package-lock.json", "{}")
         let detachedGit = Git(at: detached)
         try Data("agent work".utf8).write(to: detached.appending(path: "agent.txt"))
         _ = try await detachedGit.run(["add", "agent.txt"], timeout: 10)
@@ -478,7 +486,7 @@ struct TidyEngineTests {
         }
         let findings = [
             try await finding(clean, common), try await finding(dirty, common),
-            try await finding(secret, common),
+            try await finding(ignored, common), try await finding(secret, common),
             try await finding(detached, common),
         ]
         let run = await fixture.executor([rule]).apply(
@@ -504,6 +512,9 @@ struct TidyEngineTests {
         let reasons = Dictionary(uniqueKeysWithValues: run.skipped.map { ($0.finding, $0.reason) })
         #expect(reasons[findings[1].id] == "The worktree has changes or untracked files.")
         #expect(reasons[findings[2].id]?.hasPrefix("The worktree has ignored files") == true)
+        // A protected extension is caught during the initial tree walk, before Git lists ignored names.
+        #expect(reasons[findings[3].id] == "Something inside it is protected.")
+        #expect(FileManager.default.fileExists(atPath: ignored.appending(path: "manual.export").path))
         #expect(FileManager.default.fileExists(atPath: dirty.appending(path: "draft.txt").path))
         #expect(FileManager.default.fileExists(atPath: secret.appending(path: "secret.env").path))
     }
@@ -562,13 +573,18 @@ struct TidyEngineTests {
         let (git, url, common) = try await repositoryWithWorktree(
             fixture, "built",
             files: [
-                "README": "hello", "project.yml": "name: App\n",
-                ".gitignore": ".astro/\n*.egg-info/\nout/\nnode_modules\n*.xcodeproj/\n.DS_Store\n",
+                "README": "hello", "project.yml": "name: App\n", "Package.swift": "package",
+                "module.py": "pass",
+                ".gitignore":
+                    ".astro/\n*.egg-info/\nout/\nnode_modules\n*.xcodeproj/\n.DS_Store\n.build/\n__pycache__/\n",
             ])
-        // The same entries the worktree rules count as rebuildable: framework caches, Python metadata, build output,
-        // an XcodeGen project beside its manifest, and node_modules linked to the main checkout's.
-        for path in [
+        // A familiar output name or an adjacent generator manifest cannot prove the contents are restorable.
+        let unproven = [
             ".astro/content.json", "tool.egg-info/PKG-INFO", "out/index.html", "App.xcodeproj/project.pbxproj",
+        ]
+        for path in unproven + [
+            ".build/build.db", ".build/debug.yaml", ".build/debug/main.o", "__pycache__/module.cpython-313.pyc",
+            ".DS_Store",
         ] {
             _ = try fixture.file("home/built/" + path)
         }
@@ -576,6 +592,16 @@ struct TidyEngineTests {
         try FileManager.default.createSymbolicLink(
             at: url.appending(path: "node_modules"),
             withDestinationURL: fixture.root.appending(path: "home/repo/node_modules"))
+        let unsafe = await WorktreeState.attached(
+            try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common])))
+        let refused = await fixture.executor([worktreeRule()]).apply(
+            TidyPlan(findings: [unsafe], created: Date()), trigger: .manual, context: fixture.context())
+        #expect(refused.entries.isEmpty && refused.skipped.first?.reason.contains("ignored files") == true)
+        #expect(try await listed(git).contains(url.path))
+        for path in unproven {
+            #expect(FileManager.default.fileExists(atPath: url.appending(path: path).path))
+            try FileManager.default.removeItem(at: url.appending(path: path).deletingLastPathComponent())
+        }
         let finding = await WorktreeState.attached(
             try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common])))
 

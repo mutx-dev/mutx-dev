@@ -46,13 +46,35 @@ struct AreaReportRule: TidyRule {
     func territory(in context: TidyContext) -> [URL] { areas.map { $0.url(context.home) } }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
+        try localFindings(in: context)
+    }
+
+    /// The thread-local policy also covers opening roots and listing model directories before TreeStats runs.
+    private func localFindings(in context: TidyContext) throws -> [TidyFinding] {
+        let kind = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
+        let previous = getiopolicy_np(kind, IOPOL_SCOPE_THREAD)
+        guard previous >= 0, setiopolicy_np(kind, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0
+        else { throw Failure("MUTX couldn’t limit this check to local files.") }
+        defer { setiopolicy_np(kind, IOPOL_SCOPE_THREAD, previous) }
+        guard let home = Toolchain.info(context.home) else { return [] }
         var findings = [TidyFinding]()
+        var reported = Set<DiskKey>()
         for area in areas where area.report {
-            for url in entries(area.url(context.home), depth: area.depth) where area.skip?(url) != true {
+            try Task.checkCancellation()
+            let root = area.url(context.home)
+            guard !AppData.closed(root.path), let (fd, key) = try? openRoot(root) else { continue }
+            defer { close(fd) }
+            var info = stat()
+            guard key.device == home.st_dev, fstat(fd, &info) == 0 else { continue }
+            for entry in entries(ToolchainEntry(url: root, info: info), depth: area.depth) {
                 try Task.checkCancellation()
+                let url = entry.url
+                guard !context.policy.protects(url), area.skip?(url) != true,
+                    reported.insert(DiskKey(entry.info)).inserted
+                else { continue }
                 let stats = TreeStats.measure(url, deadline: Date().addingTimeInterval(20))
                 guard stats.bytes >= Self.minimum, let fingerprint = try? Fingerprint.of(url) else { continue }
-                let relative = url.path.dropFirst(area.url(context.home).path.count + 1)
+                let relative = url.path.dropFirst(root.path.count + 1)
                 findings.append(
                     TidyFinding(
                         rule: id, path: url.path,
@@ -70,14 +92,15 @@ struct AreaReportRule: TidyRule {
         throw Failure("MUTX only reports this; it never acts on it.")
     }
 
-    /// Entries `depth` levels below `url`, without following links. Hidden names are left out below the area.
-    func entries(_ url: URL, depth: Int) -> [URL] {
-        guard depth > 0 else {
-            guard let info = Toolchain.info(url), info.st_mode & S_IFMT != S_IFLNK else { return [] }
-            return [url]
-        }
-        return Toolchain.list(url).filter { !$0.name.hasPrefix(".") && !$0.isLink }.flatMap {
-            $0.isDirectory ? entries($0.url, depth: depth - 1) : depth == 1 ? [$0.url] : []
+    /// Only list local folders. Keep hidden names, links and special files out of the results.
+    private func entries(_ entry: ToolchainEntry, depth: Int) -> [ToolchainEntry] {
+        guard entry.info.st_uid == geteuid(), entry.info.st_flags & UInt32(SF_DATALESS) == 0,
+            entry.isDirectory || entry.isFile
+        else { return [] }
+        guard depth > 0 else { return [entry] }
+        guard entry.isDirectory else { return [] }
+        return Toolchain.list(entry.url, untilCancelled: true) { name, _ in !name.hasPrefix(".") }.flatMap {
+            entries($0, depth: depth - 1)
         }
     }
 }
@@ -85,8 +108,7 @@ struct AreaReportRule: TidyRule {
 extension AreaReportRule {
     static let localModels = AreaReportRule(
         id: "local-models", title: "Local AI models",
-        summary:
-            "Models that LM Studio, Ollama, Hugging Face, PyTorch and Whisper downloaded. Listed for their size.",
+        summary: "Downloaded models, weights and datasets. Review them in the tool that downloaded them.",
         group: .caches, safety: .irreplaceable,
         areas: [
             KnownArea(
@@ -99,9 +121,18 @@ extension AreaReportRule {
                 note: "Ollama’s models share layers. Remove one with ollama rm <model>."),
             KnownArea(
                 path: ".cache/huggingface", owner: "Hugging Face",
-                note:
-                    "Downloaded models and datasets. Review them with hf cache scan and remove them with hf cache delete.",
+                note: "Models and datasets can share files. Review cached repositories with hf cache ls.",
                 depth: 2),
+            KnownArea(
+                path: "Library/Caches/llama.cpp", owner: "llama.cpp",
+                note: "Local model downloads. Check which models are cached with llama-cli --cache-list."),
+            KnownArea(
+                path: "Library/Application Support/nomic.ai/GPT4All", owner: "GPT4All",
+                note: "A local GGUF model. Choose Models in GPT4All to review downloads.",
+                depth: 1, skip: { $0.hasDirectoryPath || $0.pathExtension.lowercased() != "gguf" }),
+            KnownArea(
+                path: "Library/Application Support/Jan/data/llamacpp/models", owner: "Jan",
+                note: "Manage this llama.cpp model in Jan under Settings → Model Providers.", depth: 2),
             KnownArea(
                 path: ".cache/torch", owner: "PyTorch",
                 note: "Model weights from torch.hub, downloaded again on use."),
@@ -112,7 +143,7 @@ extension AreaReportRule {
 
     static let virtualMachines = AreaReportRule(
         id: "vm-disks", title: "Virtual machine disks",
-        summary: "Disk images of agent sandboxes and container VMs, with each vendor’s own way to shrink them.",
+        summary: "Disk space used by agent sandboxes, virtual machines and container storage.",
         group: .system, safety: .irreplaceable,
         areas: [
             KnownArea(
@@ -125,6 +156,15 @@ extension AreaReportRule {
             KnownArea(
                 path: ".colima", owner: "Colima",
                 note: "Colima’s VM disks. Reclaim space inside with colima prune or docker system prune."),
+            KnownArea(
+                path: ".local/share/containers/podman/machine", owner: "Podman",
+                note: "VM disks and cached images. Review the machines with podman machine list."),
+            KnownArea(
+                path: "Library/Application Support/com.apple.container", owner: "Apple container",
+                note: "Container disks, images and volumes. Check their usage with container system df."),
+            KnownArea(
+                path: "Library/Application Support/rancher-desktop/lima", owner: "Rancher Desktop",
+                note: "Rancher Desktop’s Linux VM. Review its images in the Images tab."),
             KnownArea(
                 path: ".lima", owner: "Lima",
                 note:
@@ -261,6 +301,16 @@ extension AreaReportRule {
             KnownArea(
                 path: ".gemini/tmp", owner: "Gemini CLI", note: "Gemini CLI’s per-project chat checkpoints."),
             KnownArea(path: ".cursor", owner: "Cursor", note: "", report: false),
+            KnownArea(
+                path: ".cursor/chats", owner: "Cursor CLI",
+                note: "Local agent conversations. Review the current project’s chats with cursor agent ls."),
+            KnownArea(
+                path: ".pi/agent/sessions", owner: "Pi",
+                note: "Saved coding sessions. Use /resume in Pi to review this project’s history."),
+            KnownArea(
+                path: ".openclaw/sandboxes", owner: "OpenClaw",
+                note: "Sandbox workspaces may contain unsaved work. Review runtimes with openclaw sandbox list."
+            ),
             KnownArea(path: ".windsurf", owner: "Windsurf", note: "Windsurf’s agent data."),
             KnownArea(
                 path: ".codeium", owner: "Codeium", note: "Codeium’s and Windsurf’s language server and data."),
@@ -274,6 +324,11 @@ extension AreaReportRule {
             KnownArea(
                 path: "Library/Application Support/Claude", owner: "Claude",
                 note: "The Claude app’s state, including the Claude Code builds it runs.", report: false),
+            KnownArea(
+                path: "Library/Application Support/Claude/local-agent-mode-sessions", owner: "Claude Cowork",
+                note:
+                    "Local Cowork sessions may contain files made during tasks. Save important work before removing a task."
+            ),
             KnownArea(
                 path: "Library/Application Support/Claude/claude-code", owner: "Claude",
                 note: "Claude Code builds the Claude app runs. The app replaces them on update.", depth: 1),

@@ -5,7 +5,7 @@ extension TidyEngine {
     static var worktreeRules: [any TidyRule] {
         [
             PrunableWorktreesRule(), AgentWorktreeRule(.landed), AgentWorktreeRule(.abandoned),
-            OrphanWorktreeFoldersRule(), GitTempObjectsRule(), WorktreeReportRule(),
+            AgentWorktreeRule(.dot), OrphanWorktreeFoldersRule(), GitTempObjectsRule(), WorktreeReportRule(),
         ]
     }
 }
@@ -47,7 +47,7 @@ private func title(_ record: WorktreeRecord) -> String {
 
 /// Everything that keeps `record`, strongest first: a process or protection, what the checkout itself holds (see
 /// `WorktreeRecord.holds`), then where it lives and whether MUTX could measure it.
-func worktreeHolds(
+package func worktreeHolds(
     _ record: WorktreeRecord, _ context: TidyContext, shared: URL = WorktreeCensus.sharedTemporary
 ) -> [WorktreeRecord.Hold] {
     var holds = [WorktreeRecord.Hold]()
@@ -82,6 +82,24 @@ func worktreeHolds(
     }
     if !record.measured || record.lastActivity == nil {
         holds.append(.init(.unmeasured, "Couldn’t measure all of it"))
+    }
+    if record.harness == .human {
+        let reason =
+            record.branch == nil ? "Detached HEAD with no verified agent owner" : "No verified agent owner"
+        holds.append(.init(.unattributed, reason))
+    } else if holds.isEmpty, let last = record.lastActivity {
+        var rule = AgentWorktreeRule(record.harness == .dot ? .dot : record.landed ? .landed : .abandoned)
+        rule.shared = shared
+        let quiet = context.now.timeIntervalSince(last)
+        let hours = rule.hours(record, context)
+        if context.policy.mode(for: rule) == .off {
+            holds.append(.init(.ruleOff, "\(rule.title) is off"))
+        } else if quiet < TimeInterval(hours) * 3600 {
+            holds.append(
+                .init(.recent, "Idle for \(idle(quiet)) of the required \(idle(TimeInterval(hours) * 3600))"))
+        } else if TidyExecutor.young(record.path, now: context.now) {
+            holds.append(.init(.recent, "Created less than an hour ago"))
+        }
     }
     return holds
 }
@@ -156,63 +174,96 @@ struct PrunableWorktreesRule: TidyRule, TidyActionKinds {
     }
 }
 
+private func linkedFinding(_ record: WorktreeRecord, rule: String, detail: String) -> TidyFinding? {
+    guard let fingerprint = record.fingerprint else { return nil }
+    return TidyFinding(
+        rule: rule, path: record.path.path, title: title(record), detail: detail, bytes: record.bytes,
+        lastActivity: record.lastActivity, owner: record.harness.owner,
+        action: TidyAction(.removeWorktree, [record.commonDir.path, record.head, record.stamp]),
+        fingerprint: fingerprint)
+}
+
+/// Reinspect only the chosen worktree, outside the survey cache. The action binds its common Git directory,
+/// commit and the identities of HEAD and the index.
+private func revalidatedWorktree(_ finding: TidyFinding, _ context: TidyContext, shared: URL) async throws
+    -> WorktreeRecord
+{
+    guard let url = finding.url, finding.action.kind == .removeWorktree else {
+        throw Failure("The worktree finding is incomplete.")
+    }
+    try Fingerprint.verify(url, finding.fingerprint)
+    let record = try await WorktreeCensus.record(at: url, context, shared: shared)
+    guard finding.action.arguments.first == record.commonDir.path else {
+        throw Failure("It belongs to a different repository now.")
+    }
+    guard finding.action.arguments.dropFirst() == [record.head, record.stamp] else {
+        throw Failure("Its commit or index changed after MUTX found it.")
+    }
+    guard let then = finding.lastActivity, let now = record.lastActivity, now <= then else {
+        throw Failure("It was used after MUTX found it.")
+    }
+    return record
+}
+
 /// Clean linked worktrees an agent harness made and nobody has touched since.
 struct AgentWorktreeRule: TidyRule, TidyActionKinds {
     let actions: Set<TidyAction.Kind> = [.removeWorktree]
-    enum Kind { case landed, abandoned }
+    enum Kind { case landed, abandoned, dot }
     let kind: Kind
     var shared = WorktreeCensus.sharedTemporary
 
     init(_ kind: Kind) { self.kind = kind }
 
-    var id: String { kind == .landed ? "landed-agent-worktrees" : "abandoned-agent-worktrees" }
-    var title: String { kind == .landed ? "Landed agent worktrees" : "Abandoned agent worktrees" }
+    var id: String {
+        switch kind {
+        case .landed: "landed-agent-worktrees"
+        case .abandoned: "abandoned-agent-worktrees"
+        case .dot: "dot-worktrees"
+        }
+    }
+    var title: String {
+        switch kind {
+        case .landed: "Landed agent worktrees"
+        case .abandoned: "Abandoned agent worktrees"
+        case .dot: "Dot worktrees"
+        }
+    }
     var summary: String {
-        kind == .landed
-            ? "Clean agent worktrees whose changes are already in the default branch, including squash merges."
-            : "Clean agent worktrees that never landed, idle for a week. Their commits stay on their branch in the repository."
+        switch kind {
+        case .landed:
+            "Clean agent worktrees whose changes are already in the default branch, including squash merges."
+        case .abandoned:
+            "Clean agent worktrees that never landed, idle for a week. Their commits stay on their branch in the repository."
+        case .dot:
+            "Clean linked worktrees with Dot folder and branch names in your project folders. Always reviewed after the landed or abandoned idle period."
+        }
     }
     let group = TidyGroup.worktrees
-    let safety = TidySafety.recoverable
-    var defaultHours: Int { kind == .landed ? 24 : 168 }
+    var safety: TidySafety { kind == .dot ? .irreplaceable : .recoverable }
+    var defaultHours: Int { kind == .abandoned ? 168 : 24 }
 
-    func territory(in context: TidyContext) -> [URL] { MUTXCore.territory(context) }
+    func territory(in context: TidyContext) -> [URL] {
+        kind == .dot ? WorktreeCensus.dotTerritory(context) : MUTXCore.territory(context)
+    }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
         try await WorktreeCensus.survey(context, shared: shared).records.compactMap { record in
-            guard refusal(record, context) == nil, let fingerprint = record.fingerprint else { return nil }
-            return TidyFinding(
-                rule: id, path: record.path.path, title: MUTXCore.title(record),
-                detail: evidence(record, context),
-                bytes: record.bytes, lastActivity: record.lastActivity, owner: record.harness.owner,
-                action: TidyAction(.removeWorktree, [record.commonDir.path, record.head, record.stamp]),
-                fingerprint: fingerprint)
+            guard refusal(record, context) == nil else { return nil }
+            return linkedFinding(record, rule: id, detail: evidence(record, context))
         }
     }
 
-    /// `arguments` are the common Git directory, then HEAD and the HEAD and index identities seen at discovery.
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
-        guard let url = finding.url else { throw Failure("The finding has no path.") }
-        try Fingerprint.verify(url, finding.fingerprint)
-        let record = try await WorktreeCensus.record(at: url, context, shared: shared)
-        guard finding.action.arguments.first == record.commonDir.path else {
-            throw Failure("It belongs to a different repository now.")
-        }
-        guard finding.action.arguments.dropFirst() == [record.head, record.stamp] else {
-            throw Failure("Its commit or index changed after MUTX found it.")
-        }
+        let record = try await revalidatedWorktree(finding, context, shared: shared)
         if let refusal = refusal(record, context) { throw Failure(refusal) }
-        guard let then = finding.lastActivity, let now = record.lastActivity, now <= then else {
-            throw Failure("It was used after MUTX found it.")
-        }
     }
 
     /// Why `record` doesn't qualify, or nil when it does.
     func refusal(_ record: WorktreeRecord, _ context: TidyContext) -> String? {
-        if record.harness == .human { return "A person made this worktree." }
-        if let hold = worktreeHolds(record, context, shared: shared).first { return hold.text + "." }
-        let quiet = context.now.timeIntervalSince(record.lastActivity ?? context.now)
-        if quiet < TimeInterval(hours(record, context)) * 3600 { return "Used \(idle(quiet)) ago." }
+        guard record.harness != .human else { return "MUTX couldn’t verify an agent owner." }
+        guard (kind == .dot) == (record.harness == .dot) else {
+            return "It belongs to a different worktree rule."
+        }
         switch kind {
         case .landed:
             guard record.landed else {
@@ -221,7 +272,12 @@ struct AgentWorktreeRule: TidyRule, TidyActionKinds {
             }
         case .abandoned:
             if record.landed { return "It already landed." }
+        case .dot:
+            guard WorktreeCensus.inProjects(record.path, context) else {
+                return "It’s outside your project folders."
+            }
         }
+        if let hold = worktreeHolds(record, context, shared: shared).first { return hold.text + "." }
         return nil
     }
 
@@ -229,6 +285,9 @@ struct AgentWorktreeRule: TidyRule, TidyActionKinds {
     /// touched for three days, so waiting longer leaves only a broken checkout. Its commits are in the repository.
     func hours(_ record: WorktreeRecord, _ context: TidyContext) -> Int {
         let hours = context.hours(for: self)
+        if kind == .dot {
+            return max(hours, context.hours(for: AgentWorktreeRule(record.landed ? .landed : .abandoned)))
+        }
         return volatileLocation(record.path, context, shared: shared) == nil ? hours : min(hours, 48)
     }
 
@@ -245,7 +304,7 @@ struct AgentWorktreeRule: TidyRule, TidyActionKinds {
             }
                 ?? "MUTX pins its commits under refs/mutx/"
         let state =
-            kind == .landed
+            record.landed
             ? "landed in \(checked(record, context))" : "\(kept), not in \(checked(record, context))"
         let gone = record.upstreamGone ? ", upstream branch gone" : ""
         var parts = ["Clean, \(state)\(gone), idle \(quiet), \(record.harness.origin)"]
@@ -257,6 +316,99 @@ struct AgentWorktreeRule: TidyRule, TidyActionKinds {
             parts.append("also deletes rebuildable \(WorktreeCensus.listed(record.rebuildable))")
         }
         return parts.joined(separator: "; ") + "."
+    }
+}
+
+/// The ordinary survey and MOAB use different rules to present the same census.
+private func incompleteSurvey(_ survey: WorktreeSurvey, rule: String) -> TidyFinding? {
+    guard survey.skipped > 0 else { return nil }
+    let areas = survey.skipped == 1 ? "1 checkout or repository" : "\(survey.skipped) checkouts or repositories"
+    return TidyFinding(
+        rule: rule, path: nil, title: "Incomplete worktree survey",
+        detail: "MUTX couldn’t inspect \(areas).", bytes: 0, lastActivity: nil, owner: "Git",
+        action: TidyAction(.report, [WorktreeRecord.Hold.Kind.unmeasured.rawValue]), fingerprint: "")
+}
+
+/// Only MOAB asks about ordinary linked checkouts. Git's two-way registration and a durable common
+/// repository provide the recovery path, even when no agent can be attributed to a checkout.
+struct DeveloperWorktreeRule: TidyRule, TidyActionKinds {
+    var shared = WorktreeCensus.sharedTemporary
+    let id = "developer-worktrees"
+    let title = "Linked developer worktrees"
+    let summary = "Clean, idle linked worktrees in your project folders. Commits stay in the local repository."
+    let actions: Set<TidyAction.Kind> = [.removeWorktree, .report]
+    let group = TidyGroup.worktrees
+    let safety = TidySafety.irreplaceable
+    let defaultHours = 1
+
+    func territory(in context: TidyContext) -> [URL] {
+        context.projectFolders.compactMap { root in
+            let folder = StorageLocation.physical(root.standardizedFileURL)
+            guard folder.isFileURL, folder.path != "/", folder.path != context.home.path,
+                !folder.path.utf8.contains(0), Toolchain.physical(folder)?.path == folder.path
+            else { return nil }
+            return folder
+        }
+    }
+
+    func findings(in context: TidyContext) async throws -> [TidyFinding] {
+        let roots = territory(in: context).map(\.path)
+        guard !roots.isEmpty, context.policy.mode(for: self) != .off else { return [] }
+        let census = try await WorktreeCensus.survey(context, shared: shared)
+        var findings: [TidyFinding] = try census.records.compactMap { record in
+            try Task.checkCancellation()
+            guard refusal(record, in: roots, context) == nil, let last = record.lastActivity else { return nil }
+            let kept =
+                record.branch.map { "Branch \($0) stays in the local repository." }
+                ?? "MUTX pins the detached commit in the local repository."
+            var detail = "Clean linked worktree, idle \(idle(context.now.timeIntervalSince(last))). \(kept)"
+            if !record.rebuildable.isEmpty {
+                detail += " Includes rebuildable \(WorktreeCensus.listed(record.rebuildable))."
+            }
+            return linkedFinding(record, rule: id, detail: detail)
+        }
+        if let warning = incompleteSurvey(census, rule: id) { findings.append(warning) }
+        return findings
+    }
+
+    func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
+        let roots = territory(in: context).map(\.path)
+        guard finding.rule == id, context.policy.mode(for: self) != .off, let path = finding.path,
+            roots.contains(where: { CoverageReport.contains($0, path) })
+        else { throw Failure("This worktree is no longer in scope.") }
+        let record = try await revalidatedWorktree(finding, context, shared: shared)
+        if let reason = refusal(record, in: roots, context) { throw Failure(reason) }
+    }
+
+    private func refusal(_ record: WorktreeRecord, in roots: [String], _ context: TidyContext) -> String? {
+        for folder in [record.path, record.commonDir] {
+            guard roots.contains(where: { CoverageReport.contains($0, folder.path) }) else {
+                return "The worktree or its repository is outside your project folders."
+            }
+            guard volatileLocation(folder, context, shared: shared) == nil else {
+                return "The worktree or its repository is in a temporary folder."
+            }
+        }
+        if let hold = worktreeHolds(record, context, shared: shared).first(where: { $0.kind != .unattributed })
+        {
+            return hold.text + "."
+        }
+        guard let last = record.lastActivity,
+            context.now.timeIntervalSince(last) >= Double(max(1, context.hours(for: self))) * 3600,
+            !TidyExecutor.young(record.path, now: context.now)
+        else { return "The worktree was used recently." }
+        guard !CoverageReport.contains(record.path.path, record.mainCheckout.path),
+            !CoverageReport.contains(record.path.path, record.commonDir.path),
+            !CoverageReport.contains(record.commonDir.path, record.path.path),
+            !record.stamp.split(separator: ",").contains("-"),
+            WorktreeCensus.commonDirectory(ofCheckout: record.path)?.path == record.commonDir.path,
+            let admin = TidyExecutor.admin(of: record.path, common: record.commonDir)
+        else { return "MUTX couldn’t verify the linked worktree’s Git records." }
+        if let reason = context.blocker(for: admin) { return reason }
+        guard (try? TreeStats.forRemoval(admin)) != nil else {
+            return "The worktree’s Git records are protected or unreadable."
+        }
+        return nil
     }
 }
 
@@ -275,7 +427,7 @@ struct OrphanWorktreeFoldersRule: TidyRule {
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
         try await WorktreeCensus.survey(context, shared: shared).orphans.compactMap { orphan in
-            guard refusal(orphan.path, orphan.measured, orphan.lastActivity, context) == nil,
+            guard !orphan.kept, refusal(orphan.path, orphan.measured, orphan.lastActivity, context) == nil,
                 let fingerprint = orphan.fingerprint
             else { return nil }
             let quiet = idle(context.now.timeIntervalSince(orphan.lastActivity ?? context.now))
@@ -293,6 +445,7 @@ struct OrphanWorktreeFoldersRule: TidyRule {
         guard let url = finding.url else { throw Failure("The finding has no path.") }
         try Fingerprint.verify(url, finding.fingerprint)
         let stats = TreeStats.measure(url, deadline: Date().addingTimeInterval(30))
+        guard !stats.kept else { throw Failure("Something inside it is protected.") }
         if let refusal = refusal(url, stats.complete, stats.newest, context) { throw Failure(refusal) }
         guard let then = finding.lastActivity, let now = stats.newest, now <= then else {
             throw Failure("It was used after MUTX found it.")
@@ -312,15 +465,15 @@ struct OrphanWorktreeFoldersRule: TidyRule {
     }
 }
 
-/// Agent worktrees MUTX keeps, with their size and every reason, so held space is never a mystery. Each finding's
+/// Linked worktrees MUTX keeps, with their size and reasons. Each finding's
 /// `action.arguments` are its reasons' stable ids (`WorktreeRecord.Hold.Kind`), strongest first, so a view can group
 /// by them; `reasons(_:)` totals them.
 struct WorktreeReportRule: TidyRule {
     var shared = WorktreeCensus.sharedTemporary
     let id = "worktree-report"
-    let title = "Kept agent worktrees"
+    let title = "Kept worktrees"
     let summary =
-        "Agent worktrees with uncommitted or precious files, unpushed commits in a temporary repository, a paused Git operation, an active T3 thread, a lock or a process using them. Listed for their size only."
+        "Linked worktrees that are recent, in use, protected or contain work to keep, and project worktrees without a verified agent owner. Listed for inspection only."
     let group = TidyGroup.worktrees
     let safety = TidySafety.irreplaceable
     let defaultHours = 0
@@ -328,21 +481,27 @@ struct WorktreeReportRule: TidyRule {
     func territory(in context: TidyContext) -> [URL] { MUTXCore.territory(context) }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        try await WorktreeCensus.survey(context, shared: shared).records.compactMap { record in
-            guard record.harness != .human, let fingerprint = record.fingerprint else { return nil }
+        let survey = try await WorktreeCensus.survey(context, shared: shared)
+        var findings: [TidyFinding] = survey.records.compactMap { record in
+            guard record.harness != .human || WorktreeCensus.inProjects(record.path, context),
+                let fingerprint = record.fingerprint
+            else { return nil }
             let holds = worktreeHolds(record, context, shared: shared)
             guard !holds.isEmpty else { return nil }
             var kinds = [String]()
             for hold in holds where !kinds.contains(hold.kind.rawValue) { kinds.append(hold.kind.rawValue) }
             let origin = record.harness.origin
+            let source =
+                record.harness == .human ? "" : " \(origin.prefix(1).uppercased() + origin.dropFirst())."
             return TidyFinding(
                 rule: id, path: record.path.path, title: MUTXCore.title(record),
-                detail:
-                    "Kept: \(holds.map(\.text).joined(separator: "; ")). \(origin.prefix(1).uppercased() + origin.dropFirst()).",
+                detail: "Kept: \(holds.map(\.text).joined(separator: "; ")).\(source)",
                 bytes: record.bytes, lastActivity: record.lastActivity, owner: record.harness.owner,
                 action: TidyAction(.report, kinds),
                 fingerprint: fingerprint)
         }
+        if let warning = incompleteSurvey(survey, rule: id) { findings.append(warning) }
+        return findings
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {

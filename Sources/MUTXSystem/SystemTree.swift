@@ -9,7 +9,7 @@ package struct SystemTree: Sendable, Equatable {
     package var newest: Date?
     /// False when an entry couldn't be read or the deadline passed.
     package var complete = true
-    /// True when an entry's name protects what contains it (`.mutx-keep`, `UNREAD…`, Time Machine).
+    /// True when an entry's name protects what contains it, including personal files and credentials.
     package var kept = false
     package var entries = 0
 
@@ -32,7 +32,7 @@ package struct SystemTree: Sendable, Equatable {
         while let entry = fts_read(fts) {
             let info = Int32(entry.pointee.fts_info)
             if info == FTS_DP { continue }
-            if info == FTS_DNR || info == FTS_ERR || info == FTS_NS || info == FTS_NSOK {
+            if info == FTS_DNR || info == FTS_ERR || info == FTS_NS || info == FTS_NSOK || info == FTS_DC {
                 tree.complete = false
                 continue
             }
@@ -46,7 +46,14 @@ package struct SystemTree: Sendable, Equatable {
                 let start = bytes.lastIndex(of: UInt8(ascii: "/")).map { $0 + 1 } ?? 0
                 if SystemKeep.keeps(String(decoding: bytes[start...], as: UTF8.self)) { tree.kept = true }
             }
-            guard let stat = entry.pointee.fts_statp?.pointee else { continue }
+            guard let stat = entry.pointee.fts_statp?.pointee else {
+                tree.complete = false
+                continue
+            }
+            if stat.st_flags & UInt32(SF_DATALESS) != 0 {
+                if info == FTS_D { fts_set(fts, entry, FTS_SKIP) }
+                tree.complete = false
+            }
             let changed = max(Self.date(stat.st_mtimespec), Self.date(stat.st_ctimespec))
             if tree.newest.map({ changed > $0 }) ?? true { tree.newest = changed }
             if stat.st_mode & S_IFMT != S_IFDIR, stat.st_nlink > 1 {
@@ -64,11 +71,48 @@ package struct SystemTree: Sendable, Equatable {
 
 /// Names that protect whatever contains them. MUTX's policy uses the same list.
 package enum SystemKeep {
+    /// Name-only checks shared by the index, live walks and the privileged helper. Never open a suspected secret.
+    private static let names: Set<String> = [
+        ".mutx-keep", "archives-offline", "backups.backupdb", ".timemachine",
+        ".ssh", ".gnupg", ".aws", ".kube", ".netrc", "_netrc", ".git-credentials", ".npmrc", ".pypirc",
+        ".pgpass", ".envrc", ".credentials", "credentials", "credentials.json", "credentials.yml",
+        "credentials.yaml", "credentials.toml", ".secrets", "secrets.json", "secrets.yml", "secrets.yaml",
+        "secrets.toml", "auth.json", "application_default_credentials.json", "google-services.json",
+        "googleservice-info.plist", "terraform.tfstate.backup", "wallet.dat",
+        "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk",
+    ]
+
+    private static let extensions: Set<Substring> = [
+        "env", "pem", "crt", "cer", "der", "csr", "p8", "p12", "pfx", "pkcs12", "key", "jks", "keystore",
+        "ppk", "mobileprovision", "provisionprofile", "keychain", "keychain-db", "kdbx", "kdb", "ovpn",
+        "tfstate", "tfvars", "sqlite", "sqlite3", "sqlite-wal", "sqlite3-wal", "dump", "bak",
+        "backupbundle", "photoslibrary", "photolibrary", "sparsebundle", "pages", "numbers", "docx",
+        "xlsx", "pptx", "psd", "sketch", "dng", "nef", "cr2", "cr3", "arw",
+    ]
+
     package static func keeps(_ name: String) -> Bool {
-        if name == ".mutx-keep" || name.hasPrefix("UNREAD") { return true }
+        if name.hasPrefix("UNREAD") { return true }
         let folded = name.lowercased()
-        return folded == "archives-offline" || folded == "backups.backupdb" || folded.hasSuffix(".backupbundle")
-            || folded == ".timemachine"
+        if names.contains(folded) { return true }
+        guard let dot = folded.utf8.lastIndex(of: UInt8(ascii: ".")) else {
+            return folded.hasSuffix("-evidence") || folded.hasSuffix("-release-checks")
+                || folded.hasSuffix("-rollback-proof") || folded.hasSuffix("-real-replay")
+        }
+        let suffix = folded[folded.utf8.index(after: dot)...]
+        if folded.hasPrefix(".env.") || folded.hasPrefix(".envrc.") {
+            return suffix != "example" && suffix != "sample" && suffix != "template"
+        }
+        if extensions.contains(suffix) { return true }
+        switch suffix {
+        case "db": return folded != "build.db" && folded != "cache.db"
+        case "json":
+            return folded.hasPrefix("service-account") || folded.hasPrefix("service_account")
+                || folded.hasPrefix("serviceaccount") || folded.hasPrefix("client_secret")
+                || folded.contains("firebase-adminsdk") || folded.hasSuffix(".credentials.json")
+                || folded.hasSuffix(".tfvars.json")
+        case "gz", "zst", "bz2", "xz": return folded[..<dot].hasSuffix(".sql")
+        default: return false
+        }
     }
 
     /// True when `path` or a folder above it holds a `.mutx-keep` marker, or one can't be checked.

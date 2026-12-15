@@ -32,7 +32,8 @@ package final class SurveyCache: @unchecked Sendable {
     private static let busy = OSAllocatedUnfairLock(initialState: false)
 
     struct Store: Codable {
-        var version = 1
+        // Earlier walks and worktree inspections lack nested personal-file protections.
+        var version = 2
         /// FSEvents database of `device`. Event ids mean nothing in another one.
         var volume: String
         /// Every change after this event id is still to be applied.

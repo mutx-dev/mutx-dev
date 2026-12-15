@@ -3,7 +3,8 @@ import MUTXCore
 import SwiftUI
 
 enum TidyTab: String, CaseIterable {
-    case overview = "Overview"
+    case overview = "Cleanup"
+    case rules = "Rules"
     case worktrees = "Worktrees"
     case coverage = "Coverage"
     case activity = "Activity"
@@ -18,9 +19,13 @@ struct TidyView: View {
         @Bindable var tidy = tidy
         VStack(alignment: .leading, spacing: 20) {
             if let problem = tidy.policyProblem { PolicyProblem(message: problem) }
-            if let banner = tidy.banner { UndoBannerView(banner: banner) }
+            if let banner = tidy.banner, tidy.cleanupRun == nil || tidy.tab != .overview {
+                UndoBannerView(banner: banner)
+            }
             switch tidy.tab {
-            case .overview: TidyOverviewPanel()
+            case .overview:
+                if let run = tidy.cleanupRun { CleanupRunView(run: run) } else { CleanupPanel() }
+            case .rules: RulesPanel()
             case .worktrees: WorktreePanel()
             case .coverage: CoveragePanel()
             case .activity: ActivityPanel()
@@ -91,205 +96,19 @@ struct UndoBannerView: View {
 struct ReviewRequest: Identifiable {
     let title: String
     let findings: [TidyFinding]
-    var id: String { title + findings.map(\.id).joined() }
-}
+    let id = UUID()
+    let nuke: NukePlan?
+    let created: Date
 
-// MARK: Overview
-
-private enum TidyPlot: String, CaseIterable {
-    case reclaimed = "Reclaimed"
-    case free = "Free space"
-}
-
-private struct TidyOverviewPanel: View {
-    @Environment(TidyModel.self) private var tidy
-    @Environment(Monitor.self) private var monitor
-    @Environment(Permissions.self) private var permissions
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Remembered("tidy.plot") private var plot = TidyPlot.reclaimed
-    @State private var reviewing: ReviewRequest?
-
-    var body: some View {
-        let overview = tidy.overview
-        VStack(alignment: .leading, spacing: 30) {
-            HStack(alignment: .top, spacing: 49) {
-                summary(overview).frame(width: 290, alignment: .leading)
-                chart.frame(maxWidth: .infinity)
-            }
-            stats
-            rules(overview)
-        }
-        .sheet(item: $reviewing) { TidyReview(request: $0) }
-    }
-
-    private func summary(_ overview: TidyOverview) -> some View {
-        VStack(alignment: .leading, spacing: 17) {
-            if tidy.checking {
-                VStack(alignment: .leading, spacing: 9) {
-                    ReadoutTitle(value: "00,0 GB", subtitle: "Ready to tidy now").loading(true)
-                    HStack(spacing: 7) {
-                        ProgressView().controlSize(.mini)
-                        Text("Checking…").fontWeight(.medium)
-                    }.font(.system(size: 12))
-                }
-            } else {
-                ReadoutTitle(
-                    value: tidy.survey == nil ? "—" : Readout.size(overview.total),
-                    subtitle: tidy.survey == nil
-                        ? "Not checked yet"
-                        : overview.total == 0 ? "Nothing to tidy right now" : "Ready to tidy now")
-            }
-            VStack(spacing: 9) {
-                split("Automatic", overview.automatic, Ink.orange)
-                split("Needs your review", overview.review, Ink.branch(1))
-                split("Reclaimed this week", tidy.reclaimedWeek, Ink.positive)
-            }
-            HStack(spacing: 10) {
-                Button {
-                    Task { await tidy.tidyNow() }
-                } label: {
-                    if tidy.applying {
-                        Label {
-                            Text("Tidying…")
-                        } icon: {
-                            ProgressView().controlSize(.small)
-                        }
-                    } else {
-                        Label("Tidy Now", systemImage: "sparkles")
-                    }
-                }
-                .buttonStyle(PrimaryAction(emphasized: true))
-                // A check in progress doesn't block it: acting re-checks every item first.
-                .disabled(overview.automatic == 0 || tidy.applying)
-                .help("Apply every automatic finding now. MUTX re-checks each item first.")
-                if overview.review > 0 {
-                    Button("Review…") {
-                        reviewing = ReviewRequest(title: "Needs your review", findings: overview.reviewFindings)
-                    }.buttonStyle(PrimaryAction())
-                }
-            }
-            AutomaticSwitch()
-        }
-        .contentTransition(.numericText()).animation(figures, value: overview.total)
-    }
-
-    private var figures: Animation? { reduceMotion ? nil : .smooth(duration: 0.35) }
-
-    private func split(_ title: String, _ bytes: Int64, _ tint: Color) -> some View {
-        HStack(spacing: 9) {
-            Swatch(color: tint)
-            Text(title)
-            Spacer()
-            Text(Readout.size(bytes)).monospacedDigit().fontWeight(.medium).loading(tidy.checking)
-        }.font(.system(size: 14))
-    }
-
-    private var chart: some View {
-        let dates = monitor.range.bins(ending: .now)
-        let reclaimed = TidyOverview.reclaimed(tidy.runs, dates: dates, range: monitor.range)
-        let free = TidyOverview.free(tidy.space, dates: dates, range: monitor.range)
-        let hasReclaimed = (reclaimed.unattended + reclaimed.manual).contains { ($0 ?? 0) > 0 }
-        let hasFree = free.contains { $0 != nil }
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Text(plot == .reclaimed ? "Space reclaimed" : "Free space on this Mac")
-                    .font(.system(size: 15, weight: .medium)).lineLimit(1)
-                Spacer(minLength: 2)
-                ChoiceStrip("Tidy chart", TidyPlot.allCases, selected: $plot) { $0.rawValue }
-            }
-            if plot == .reclaimed && !hasReclaimed {
-                chartMessage(
-                    "Nothing reclaimed in these \(monitor.range.caption)",
-                    "Tidy runs appear here, split into scheduled runs and the ones you start.")
-            } else if plot == .free && !hasFree {
-                chartMessage("Free space starts now", "MUTX samples free space while it runs.")
-            } else {
-                ReportChart(
-                    dates: dates, range: monitor.range,
-                    series: plot == .reclaimed
-                        ? [
-                            PlotSeries(name: "On its own", tint: Ink.orange, values: reclaimed.unattended),
-                            PlotSeries(name: "By you", tint: Ink.branch(1), values: reclaimed.manual),
-                        ]
-                        : [PlotSeries(name: "Free", tint: Ink.positive, values: free)],
-                    mark: plot == .reclaimed ? .bars : .history, format: { Readout.size($0) }
-                ).frame(height: 182)
-            }
-        }
-    }
-
-    private func chartMessage(_ title: String, _ detail: String) -> some View {
-        VStack(spacing: 6) {
-            Text(title).fontWeight(.medium)
-            Text(detail).foregroundStyle(Ink.muted).multilineTextAlignment(.center)
-        }.frame(maxWidth: .infinity).frame(height: 182)
-    }
-
-    private var stats: some View {
-        HStack(spacing: 22) {
-            let pending = tidy.checking ? "Checking…" : nil
-            Metric("Free now", tidy.free.map(Readout.size) ?? pending ?? "—")
-            Metric(
-                "Last tidy",
-                tidy.lastRun.map {
-                    "\(TidyFormat.relative($0.started)) · \(TidyFormat.reclaimed($0))"
-                } ?? pending ?? "Never")
-            Metric("Next run", tidy.nextRun(scheduled: permissions.background == .enabled))
-            Metric("Checked", tidy.survey.map { checked($0.date) } ?? pending ?? "—")
-            Metric("In use", tidy.survey.map { liveness($0.liveness) } ?? pending ?? "—")
-        }.padding(.vertical, 4)
-            .contentTransition(.numericText()).animation(figures, value: tidy.survey?.date)
-    }
-
-    /// While a survey runs over the last one's figures, say how old they are.
-    private func checked(_ date: Date) -> String {
-        tidy.phase == nil
-            ? date.formatted(date: .omitted, time: .shortened) : "\(TidyFormat.relative(date)) · Updating…"
-    }
-
-    private func liveness(_ summary: Liveness.Summary) -> String {
-        summary.complete ? "\(summary.processes) processes" : "Couldn’t check all"
-    }
-
-    @ViewBuilder private func rules(_ overview: TidyOverview) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Rules").font(.system(size: 16, weight: .medium))
-                Spacer()
-                Text("Same inputs, same result. No AI.").font(.system(size: 12)).foregroundStyle(Ink.muted)
-            }.padding(.bottom, 12)
-            if overview.rules.isEmpty {
-                Empty(
-                    icon: "checklist", title: "No rules in this build",
-                    hint:
-                        "Rules decide what MUTX may tidy. When they ship, they appear here with what each one found."
-                ).frame(maxWidth: .infinity)
-            }
-            ForEach(TidyGroup.allCases, id: \.self) { group in
-                let statuses = overview.group(group)
-                if !statuses.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: group.symbol).foregroundStyle(Ink.muted).frame(width: 18)
-                        Text(group.label).font(.system(size: 13, weight: .semibold))
-                        Spacer()
-                        let bytes = statuses.reduce(Int64.zero) { $0 &+ $1.bytes }
-                        let count = statuses.reduce(0) { $0 + $1.findings.count }
-                        Text(
-                            count > 0
-                                ? "\(count) items · \(Readout.size(bytes))"
-                                : tidy.checking ? "Checking…" : "Nothing to tidy"
-                        )
-                        .font(.system(size: 12)).foregroundStyle(Ink.muted).monospacedDigit()
-                    }.padding(.top, 18).padding(.bottom, 6)
-                    ForEach(statuses) { status in
-                        Line()
-                        RuleRow(status: status) { reviewing = $0 }
-                    }
-                }
-            }
-        }
+    init(title: String, findings: [TidyFinding], nuke: NukePlan? = nil, created: Date = .now) {
+        self.nuke = nuke
+        self.created = nuke?.created ?? created
+        self.title = title
+        self.findings = findings.filter(\.actionable)
     }
 }
+
+// MARK: Rules
 
 /// The master switch for unattended runs, with the grace period it implies.
 struct AutomaticSwitch: View {
@@ -300,7 +119,7 @@ struct AutomaticSwitch: View {
         let scheduled = permissions.background == .enabled
         VStack(alignment: .leading, spacing: 4) {
             Toggle(
-                scheduled ? "Tidy automatically every hour" : "Tidy automatically",
+                "Allow automatic cleanup",
                 isOn: Binding(
                     get: { tidy.policy.automatic },
                     set: { on in
@@ -311,80 +130,89 @@ struct AutomaticSwitch: View {
                         tidy.update { $0.automatic = on }
                     })
             ).toggleStyle(.switch).controlSize(.small).font(.system(size: 13, weight: .medium))
-            Text(caption(scheduled: scheduled)).font(.system(size: 12)).foregroundStyle(Ink.muted)
+            Text(
+                TidyFormat.permission(
+                    automatic: tidy.policy.automatic, scheduled: scheduled,
+                    grace: tidy.policy.graceHours)
+            ).font(.system(size: 12)).foregroundStyle(Ink.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
-
-    private func caption(scheduled: Bool) -> String {
-        guard tidy.policy.automatic else { return "Paused. Rules only suggest." }
-        guard scheduled else { return "No hourly schedule is on. Automatic rules run when you click Tidy Now." }
-        return tidy.policy.graceHours == 0
-            ? "Items stay in Trash until you empty it."
-            : "Items stay in Trash for \(TidyFormat.hours(tidy.policy.graceHours))."
-    }
 }
 
-private struct RuleRow: View {
+struct RuleRow: View {
     @Environment(TidyModel.self) private var tidy
     let status: RuleStatus
     let review: (ReviewRequest) -> Void
     @State private var expanded = false
     @State private var confirming: TidyMode?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let rule = status.rule
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
                 Button {
-                    withAnimation(.snappy(duration: 0.2)) { expanded.toggle() }
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { expanded.toggle() }
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
                             .rotationEffect(.degrees(expanded ? 90 : 0)).foregroundStyle(Ink.faint).frame(
                                 width: 12)
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 7) {
-                                Text(rule.title).fontWeight(.medium)
-                                SafetyBadge(safety: rule.safety)
-                            }
-                            Text(rule.summary).font(.system(size: 12)).foregroundStyle(Ink.muted).lineLimit(1)
-                        }
+                        Text(rule.title).fontWeight(.medium).help(rule.summary)
                         Spacer(minLength: 10)
                         if let problem = status.problem {
                             Image(systemName: "exclamationmark.triangle").foregroundStyle(Ink.warning).help(
                                 problem)
                         }
+                        if !status.findings.isEmpty {
+                            Text(
+                                "\(status.findings.count) \(status.findings.count == 1 ? "item" : "items") · \(Readout.size(status.bytes))"
+                            )
+                            .font(.system(size: 12)).foregroundStyle(Ink.muted)
+                        } else if !status.reports.isEmpty {
+                            Text("Report only").font(.system(size: 12)).foregroundStyle(Ink.muted)
+                        }
                         Text(
-                            status.mode == .off
-                                ? "Off"
-                                : !status.findings.isEmpty
-                                    ? "\(status.findings.count) items"
-                                    : tidy.checking ? "Checking…" : "Nothing yet"
+                            rule.id == "dot-worktrees" && status.mode != .off
+                                ? "Always review" : status.mode.label
                         )
-                        .foregroundStyle(Ink.muted).frame(width: 90, alignment: .trailing)
-                        Text(status.findings.isEmpty ? "—" : Readout.size(status.bytes)).fontWeight(.medium)
-                            .frame(width: 84, alignment: .trailing)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(status.mode == .automatic ? Ink.orange : Ink.muted)
+                        .frame(width: 98, alignment: .trailing)
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                ModePicker(rule: rule, mode: status.mode) { mode in
-                    if mode == .automatic && rule.safety == .recoverable {
-                        confirming = mode
-                    } else {
-                        tidy.setMode(mode, for: rule)
-                    }
-                }
             }
             .monospacedDigit().font(.system(size: 14)).padding(.vertical, 11)
             if expanded {
                 VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 10) {
+                        Text(rule.summary).font(.system(size: 12)).foregroundStyle(Ink.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        if rule.id != "dot-worktrees" { SafetyBadge(safety: rule.safety) }
+                    }
                     HStack(spacing: 16) {
+                        ModePicker(rule: rule, mode: status.mode) { mode in
+                            if mode == .automatic && (rule.safety == .recoverable || rule.removesDirectly) {
+                                confirming = mode
+                            } else {
+                                tidy.setMode(mode, for: rule)
+                            }
+                        }
                         HoursPicker(rule: rule)
                         Spacer()
                         if !status.findings.isEmpty {
                             Button("Review \(status.findings.count) Items…") {
-                                review(ReviewRequest(title: rule.title, findings: status.findings))
-                            }
+                                guard tidy.canReviewSurvey, let date = tidy.survey?.date, status.problem == nil
+                                else { return }
+                                review(
+                                    ReviewRequest(title: rule.title, findings: status.findings, created: date))
+                            }.disabled(!tidy.canReviewSurvey || status.problem != nil)
+                                .help(
+                                    tidy.canReviewSurvey && status.problem == nil
+                                        ? "Review this rule’s findings."
+                                        : "Refresh the scan before reviewing these items.")
                         }
                     }
                     if let problem = status.problem {
@@ -399,6 +227,14 @@ private struct RuleRow: View {
                             Spacer()
                             Button("Forget Corrections") { tidy.forgetCorrections(of: rule.id) }.controlSize(
                                 .small)
+                        }
+                    }
+                    if !status.reports.isEmpty {
+                        Text("Kept for reference").font(.headline)
+                        ForEach(status.reports.prefix(25)) { finding in FindingRow(finding: finding) }
+                        if status.reports.count > 25 {
+                            Text("\(status.reports.count - 25) more kept items in Worktrees.").foregroundStyle(
+                                Ink.muted)
                         }
                     }
                     ForEach(status.findings.prefix(25)) { finding in
@@ -419,9 +255,18 @@ private struct RuleRow: View {
             Button("Turn On") { tidy.setMode(.automatic, for: rule) }
         } message: {
             Text(
-                "These items can be rebuilt from Git, a registry or a download, but that takes time. Whenever automatic tidying runs, MUTX will move them to Trash without asking."
+                rule.removesDirectly
+                    ? "This rule can delete items directly without asking each time. Items removed by a tool skip Trash and can’t be undone in MUTX."
+                    : "MUTX will move these items to Trash without asking each time. Rebuilding or downloading them again can take time."
             )
         }
+    }
+}
+
+private extension TidyRule {
+    var removesDirectly: Bool {
+        guard let kinds = (self as? any TidyActionKinds)?.actions else { return false }
+        return kinds.contains(.command) || kinds.contains(.pruneWorktrees)
     }
 }
 
@@ -436,13 +281,13 @@ private struct ModePicker: View {
             selection: Binding(get: { mode }, set: { if $0 != mode { choose($0) } })
         ) {
             ForEach(
-                TidyMode.allCases.filter { $0 != .automatic || rule.safety.ceiling == .automatic }, id: \.self
+                TidyMode.allCases.filter { $0 != .automatic || rule.permitsAutomatic }, id: \.self
             ) {
                 Text($0.label).tag($0)
             }
         }
         .labelsHidden().pickerStyle(.menu).fixedSize().frame(width: 112, alignment: .trailing)
-        .help(rule.safety == .irreplaceable ? "This data can’t be rebuilt, so the rule only suggests." : "")
+        .help(rule.permitsAutomatic ? "" : "This rule always requires your review.")
     }
 }
 
@@ -478,45 +323,59 @@ struct SafetyBadge: View {
 struct FindingRow: View {
     let finding: TidyFinding
     var selected: Binding<Bool>?
+    var compact = false
     @State private var explaining = false
 
+    private var displayTitle: String {
+        guard compact, let url = finding.url else { return finding.title }
+        if finding.rule == "npx-cache" { return "npx · " + url.lastPathComponent }
+        if finding.title.contains(url.shortPath) || finding.title.contains(url.path) {
+            return url.lastPathComponent
+        }
+        return finding.title
+    }
+
     var body: some View {
-        HStack(alignment: .top, spacing: 11) {
+        HStack(alignment: compact ? .center : .top, spacing: 11) {
             if let selected {
-                Toggle(finding.title, isOn: selected).labelsHidden().toggleStyle(.checkbox).padding(.top, 2)
+                ReviewCheckbox(title: finding.title, isOn: selected)
+                    .padding(.top, compact ? 0 : 2)
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
-                    Text(finding.title).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                    if let owner = finding.owner {
+                    Text(displayTitle).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                        .help(finding.title)
+                    if let owner = finding.owner, !displayTitle.localizedCaseInsensitiveContains(owner),
+                        finding.rule != "npx-cache"
+                    {
                         Text(owner).font(.system(size: 11, weight: .medium)).foregroundStyle(Ink.muted)
                             .padding(.horizontal, 6).padding(.vertical, 1)
                             .background(Ink.panel, in: .capsule)
                     }
                 }
                 if let url = finding.url {
-                    Text(url.shortPath).font(.system(size: 11)).foregroundStyle(Ink.muted).lineLimit(1)
+                    Text(url.shortPath).font(.system(size: 11.5)).foregroundStyle(Ink.muted).lineLimit(1)
                         .truncationMode(.middle).help(url.path)
                 }
-                Text(finding.detail).font(.system(size: 12)).foregroundStyle(Ink.muted)
-                    .fixedSize(horizontal: false, vertical: true)
+                if !compact {
+                    Text(finding.detail).font(.system(size: 12)).foregroundStyle(Ink.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
             Spacer(minLength: 10)
             VStack(alignment: .trailing, spacing: 3) {
                 Text(Readout.size(finding.bytes)).monospacedDigit().fontWeight(.medium)
-                if finding.sharesSpace, let freeable = finding.freeable {
-                    Text("frees \(Readout.size(freeable.bytes))").font(.system(size: 11)).foregroundStyle(
-                        Ink.warning
-                    )
-                    .help(
-                        freeable.reason.map { "Removing it frees \(Readout.size(freeable.bytes)): \($0)." }
-                            ?? "")
+                if let estimate = TidyFormat.measurement(finding) {
+                    Text(estimate.label).font(.system(size: 11)).foregroundStyle(Ink.warning)
+                        .monospacedDigit().help(estimate.help)
                 }
                 if let date = finding.lastActivity {
                     Text(TidyFormat.relative(date)).font(.system(size: 11)).foregroundStyle(Ink.muted)
                 }
             }.frame(width: 100, alignment: .trailing)
-            ToolButton("Why?", "questionmark.circle") { explaining = true }
+            ToolButton("Why is this included?", "info.circle") { explaining = true }
+                .foregroundStyle(Ink.muted)
+                .accessibilityHint(finding.detail)
                 .popover(isPresented: $explaining, arrowEdge: .trailing) { Explanation(finding: finding) }
             if let url = finding.url {
                 ToolButton("Reveal in Finder", "folder") {
@@ -524,7 +383,9 @@ struct FindingRow: View {
                 }
             }
         }
-        .font(.system(size: 13)).padding(.vertical, 6)
+        .font(.system(size: 13)).padding(.horizontal, compact ? 7 : 0).padding(.vertical, 10)
+        .background(
+            selected?.wrappedValue == true ? Ink.selection.opacity(0.52) : .clear, in: .rect(cornerRadius: 7))
     }
 }
 
@@ -541,17 +402,18 @@ private struct Explanation: View {
             if let held = tidy.policy.held(finding) { fact("Asks first", held) }
             if let rule {
                 fact("Rule", "\(rule.title). \(rule.summary)")
-                fact("Safety", rule.safety.explanation)
-                fact(
-                    "Waits",
-                    "Nothing inside changed for at least \(TidyFormat.hours(tidy.policy.hours[rule.id] ?? rule.defaultHours))."
-                )
+                if finding.actionable {
+                    fact("Safety", rule.safety.explanation)
+                    fact("Usual idle time", TidyFormat.hours(tidy.policy.hours[rule.id] ?? rule.defaultHours))
+                }
             }
             fact("What happens", finding.action.explanation)
-            fact(
-                "Right before acting",
-                "MUTX checks that the item is unchanged, unprotected and not used by any process. If anything differs, it skips it."
-            )
+            if finding.actionable {
+                fact(
+                    "Right before acting",
+                    "MUTX checks that the item is unchanged, unprotected and not used by any process. If anything differs, it skips it."
+                )
+            }
             if let path = finding.path {
                 HStack {
                     Button("Always Keep This") { tidy.protect(path) }
@@ -575,173 +437,11 @@ private struct Explanation: View {
     }
 }
 
-// MARK: Review & apply
-
-struct TidyReview: View {
-    @Environment(TidyModel.self) private var tidy
-    @Environment(\.dismiss) private var dismiss
-    let request: ReviewRequest
-    @State private var chosen = Set<String>()
-    @State private var confirming = false
-    @State private var result: String?
-    /// The findings with what each frees, once measured; until then their apparent sizes.
-    @State private var measured: [TidyFinding]?
-
-    var body: some View {
-        if let id = result, let report = tidy.report, report.id == id {
-            CleanupReportView(report: report) {
-                tidy.report = nil
-                dismiss()
-            }
-            .frame(width: 760, height: 580)
-        } else {
-            review
-        }
-    }
-
-    private var review: some View {
-        let findings = measured ?? request.findings
-        let selected = findings.filter { chosen.contains($0.id) }
-        let bytes = selected.reduce(Int64.zero) { $0 &+ $1.bytes }
-        let frees = selected.reduce(Int64.zero) { $0 &+ $1.promised }
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(request.title).font(.system(size: 21, weight: .semibold)).lineLimit(1)
-                Spacer()
-                Text(Readout.size(findings.reduce(Int64.zero) { $0 &+ $1.bytes }))
-                    .font(.system(size: 19, weight: .medium)).monospacedDigit()
-            }
-            ReportMessage(
-                message:
-                    "Nothing is selected. Choose what to tidy. MUTX re-checks each item right before acting, and you can put trashed items back from Activity."
-            )
-            HStack {
-                Button("Select All") { chosen = Set(findings.map(\.id)) }
-                Button("Clear") { chosen = [] }.disabled(chosen.isEmpty)
-                Spacer()
-            }.controlSize(.small)
-            Line()
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(findings) { finding in
-                        FindingRow(
-                            finding: finding,
-                            selected: Binding(
-                                get: { chosen.contains(finding.id) },
-                                set: { if $0 { chosen.insert(finding.id) } else { chosen.remove(finding.id) } })
-                        )
-                        Line()
-                    }
-                }
-            }
-            HStack {
-                Text(
-                    selected.isEmpty
-                        ? "Nothing selected"
-                        : "\(selected.count) selected · \(Readout.size(bytes))"
-                            + (frees < bytes ? ", frees \(Readout.size(frees)) once Trash is emptied" : "")
-                )
-                .foregroundStyle(Ink.muted).monospacedDigit()
-                Spacer()
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button("Tidy \(selected.count) Items…") { confirming = true }
-                    .buttonStyle(PrimaryAction(emphasized: true)).disabled(selected.isEmpty || tidy.applying)
-            }
-        }
-        .padding(25).frame(width: 760, height: 580).background(Ink.dashboard)
-        .task { measured = await TidyEngine.freeable(request.findings) }
-        .alert("Tidy \(selected.count) \(selected.count == 1 ? "item" : "items")?", isPresented: $confirming) {
-            Button("Cancel", role: .cancel) {}
-            Button("Tidy") {
-                Task {
-                    // The report replaces this list, inside the same sheet.
-                    if let run = await tidy.apply(selected, report: false) {
-                        await tidy.show(run)
-                        result = run.id
-                    } else {
-                        dismiss()
-                    }
-                }
-            }
-        } message: {
-            Text(
-                "\(Readout.size(bytes)). Items go to Trash, clean worktrees included, and can be put back. Anything that changed or is in use is skipped."
-            )
-        }
-    }
-}
-
-// MARK: Worktrees
-
-private struct WorktreePanel: View {
-    @Environment(TidyModel.self) private var tidy
-    @State private var reviewing: ReviewRequest?
-
-    var body: some View {
-        let statuses = tidy.overview.group(.worktrees)
-        let findings = statuses.flatMap(\.findings).sorted { $0.bytes > $1.bytes }
-        let owners = Dictionary(grouping: findings) { $0.owner ?? "Other" }
-        VStack(alignment: .leading, spacing: 28) {
-            HStack(alignment: .bottom, spacing: 40) {
-                ReadoutTitle(
-                    value: tidy.survey == nil || statuses.isEmpty
-                        ? "—" : Readout.size(findings.reduce(Int64.zero) { $0 &+ $1.bytes }),
-                    subtitle: findings.isEmpty
-                        ? "No finished worktrees right now"
-                        : "\(findings.count) finished \(findings.count == 1 ? "worktree" : "worktrees") you can remove"
-                )
-                Spacer()
-                if !findings.isEmpty {
-                    Button("Review Worktrees…") {
-                        reviewing = ReviewRequest(title: "Worktrees", findings: findings)
-                    }.buttonStyle(PrimaryAction(emphasized: true))
-                }
-            }
-            ReportMessage(
-                message:
-                    "A worktree qualifies only when it’s clean, its commits are pushed or merged, and no agent or process is using it. Anything that changed since you reviewed it is kept."
-            )
-            if statuses.isEmpty {
-                Empty(
-                    icon: "arrow.triangle.branch", title: "No worktree rules in this build",
-                    hint:
-                        "Worktrees from Codex, Claude Code, Cursor and T3 will appear here, grouped by the tool that made them."
-                ).frame(maxWidth: .infinity)
-            }
-            ForEach(owners.keys.sorted(), id: \.self) { owner in
-                let items = owners[owner] ?? []
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack {
-                        Text(owner).font(.system(size: 15, weight: .medium))
-                        Spacer()
-                        Text("\(items.count) · \(Readout.size(items.reduce(Int64.zero) { $0 &+ $1.bytes }))")
-                            .foregroundStyle(Ink.muted).monospacedDigit()
-                    }.padding(.bottom, 8)
-                    ForEach(items) { finding in
-                        Line()
-                        FindingRow(finding: finding)
-                    }
-                }
-            }
-            if !statuses.isEmpty {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Worktree rules").font(.system(size: 15, weight: .medium)).padding(.bottom, 8)
-                    ForEach(statuses) { status in
-                        Line()
-                        RuleRow(status: status) { reviewing = $0 }
-                    }
-                }
-            }
-        }
-        .sheet(item: $reviewing) { TidyReview(request: $0) }
-    }
-}
-
 // MARK: Coverage
 
 private struct CoveragePanel: View {
     @Environment(TidyModel.self) private var tidy
-    @Environment(Studio.self) private var studio
+    @Environment(CleanupSession.self) private var session
     @Environment(Permissions.self) private var permissions
     @State private var unreadable = false
 
@@ -909,9 +609,9 @@ private struct CoveragePanel: View {
                 } else {
                     Button("Protect — Never Tidy This") { tidy.protect(area.path) }
                 }
-                if area.rules.isEmpty && !Discovery.contains(studio.catalog.roots, url) {
-                    Button("Add as Project Folder") {
-                        studio.catalog.configure(studio.catalog.roots + [url], github: studio.catalog.connected)
+                if area.rules.isEmpty && Discovery.canAdd(url) && !Discovery.contains(session.roots, url) {
+                    Button("Add to Developer Folders") {
+                        session.setRoots(session.roots + [url])
                         tidy.refresh()
                     }
                 }
@@ -937,39 +637,185 @@ extension CoveragePanel {
 
 // MARK: Activity
 
+/// Use the same calendar boundaries for the headline, chart and run history.
+struct ActivityPresentation {
+    let dates: [Date]
+    let runs: [TidyRun]
+    let older: [TidyRun]
+    let estimate: Int64
+    let free: [Double?]
+
+    init(
+        runs: [TidyRun], space: [SpaceSample]?, range: TimeRange, now: Date = .now,
+        calendar: Calendar = .current
+    ) {
+        let dates = range.bins(ending: now, calendar: calendar)
+        let first = dates.first ?? now
+        let current = runs.filter { $0.started >= first && $0.started <= now }
+        self.dates = dates
+        self.runs = current
+        older = runs.filter { $0.started < first }
+        estimate = current.reduce(0) { $0 &+ TidyOverview.reclaimed($1) }
+        if let space {
+            free = TidyOverview.free(
+                space.filter { $0.date >= first && $0.date <= now },
+                dates: dates, range: range, calendar: calendar)
+        } else {
+            free = []
+        }
+    }
+}
+
+private enum TidyPlot: String, CaseIterable {
+    case estimate = "Cleanup estimate"
+    case free = "Free space"
+}
+
 private struct ActivityPanel: View {
     @Environment(TidyModel.self) private var tidy
+    @Environment(Monitor.self) private var monitor
     @Remembered("tidy.activity.expanded") private var expanded = Set<String>()
+    @Remembered("tidy.plot") private var plot = TidyPlot.free
+    @State private var showOlder = false
+    @Remembered("tidy.activity.showChart") private var showChart = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            HStack(alignment: .bottom) {
-                ReadoutTitle(
-                    value: Readout.size(tidy.reclaimedWeek),
-                    subtitle: "Reclaimed in the past 7 days · \(tidy.runs.count) runs recorded")
+        let activity = ActivityPresentation(
+            runs: tidy.runs, space: showChart && plot == .free ? tidy.space : nil, range: monitor.range)
+        let count = activity.runs.count
+        VStack(alignment: .leading, spacing: 22) {
+            HStack(alignment: .center, spacing: 20) {
+                if count > 0 {
+                    ReadoutTitle(
+                        value: Readout.size(activity.estimate),
+                        subtitle:
+                            "Cleanup estimate · \(monitor.range.caption) · \(count) \(count == 1 ? "run" : "runs")"
+                    )
+                } else if !activity.older.isEmpty {
+                    previous(activity)
+                }
                 Spacer()
-                AutomaticSwitch().frame(width: 280, alignment: .leading)
+                Button {
+                    showChart.toggle()
+                } label: {
+                    Label(showChart ? "Hide chart" : "Show chart", systemImage: "chart.xyaxis.line")
+                }.buttonStyle(.plain).foregroundStyle(Ink.muted)
+                    .accessibilityValue(showChart ? "Expanded" : "Collapsed")
             }
-            if tidy.runs.isEmpty {
-                Empty(
-                    icon: "clock.arrow.circlepath", title: "No tidy runs yet",
-                    hint:
-                        "Every run is recorded here with what moved and why. Anything trashed can be put back."
-                ).frame(maxWidth: .infinity, minHeight: 300)
+            if showChart { chart(activity) }
+            if count == 0 && !showOlder && !showChart {
+                VStack(spacing: 12) {
+                    Image(systemName: "clock.arrow.circlepath")
+                        .font(.system(size: 34, weight: .medium)).foregroundStyle(Ink.orange)
+                        .accessibilityHidden(true).padding(.bottom, 6)
+                    Text("No cleanups in the last \(monitor.range.caption)")
+                        .font(.system(size: 20, weight: .semibold)).tracking(-0.4)
+                    Text("Your reports and recovery options will appear here.")
+                        .font(.system(size: 14)).foregroundStyle(Ink.muted)
+                }
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity, minHeight: 340)
             }
-            VStack(spacing: 0) {
-                ForEach(tidy.runs) { run in
-                    Line()
-                    runRow(run)
+            if count > 0 {
+                HStack {
+                    Text("Cleanup history").font(.system(size: 16, weight: .semibold))
+                    Spacer()
+                    if !activity.older.isEmpty { previous(activity) }
+                }
+            }
+            LazyVStack(alignment: .leading, spacing: 0) {
+                rows(activity.runs)
+                if showOlder && !activity.older.isEmpty {
+                    Text("Before this range").font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Ink.muted).padding(.vertical, 12)
+                    rows(activity.older)
                 }
             }
         }
+        .onChange(of: monitor.range) { showOlder = false }
     }
 
-    private func runRow(_ run: TidyRun) -> some View {
+    private func previous(_ activity: ActivityPresentation) -> some View {
+        Button(showOlder ? "Hide older runs" : "Show older runs (\(activity.older.count))") {
+            showOlder.toggle()
+        }
+        .controlSize(.small)
+        .accessibilityValue(showOlder ? "Expanded" : "Collapsed")
+    }
+
+    private func chart(_ activity: ActivityPresentation) -> some View {
+        let volume = plot == .free
+        let latest = activity.free.reversed().lazy.compactMap { $0 }.first
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                if volume {
+                    Text(latest.map { "\(Readout.size($0)) free at last sample" } ?? "Volume free space")
+                        .font(.system(size: 15, weight: .medium)).monospacedDigit().lineLimit(1)
+                } else {
+                    Swatch(color: Ink.orange)
+                    Text("Other runs")
+                    Swatch(color: Ink.branch(1)).padding(.leading, 7)
+                    Text("By you")
+                }
+                Spacer(minLength: 2)
+                ChoiceStrip("Activity chart", TidyPlot.allCases, selected: $plot) { $0.rawValue }
+            }
+            if volume && latest == nil {
+                chartMessage("No free-space samples yet", "MUTX records available space while it runs.")
+            } else if !volume && activity.estimate == 0 {
+                chartMessage(
+                    "No estimated savings in this range",
+                    "Restored items and fully shared files add nothing to the estimate.")
+            } else {
+                ReportChart(
+                    dates: activity.dates, range: monitor.range,
+                    series: volume
+                        ? [PlotSeries(name: "Free space", tint: Ink.positive, values: activity.free)]
+                        : cleanupSeries(activity),
+                    mark: volume ? .history : .bars, format: { Readout.size($0) }
+                ).frame(height: 166)
+            }
+            Text(
+                volume
+                    ? "Volume free space reflects all apps. Files in Trash still take up space."
+                    : "Estimates exclude items put back. Space in Trash becomes available only after deletion."
+            )
+            .font(.system(size: 12)).foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+        }.padding(16).background(Ink.panel, in: .rect(cornerRadius: 13))
+    }
+
+    private func cleanupSeries(_ activity: ActivityPresentation) -> [PlotSeries] {
+        let estimates = TidyOverview.reclaimed(activity.runs, dates: activity.dates, range: monitor.range)
+        return [
+            PlotSeries(name: "Other runs", tint: Ink.orange, values: estimates.unattended),
+            PlotSeries(name: "By you", tint: Ink.branch(1), values: estimates.manual),
+        ]
+    }
+
+    private func chartMessage(_ title: String, _ detail: String) -> some View {
+        VStack(spacing: 6) {
+            Text(title).fontWeight(.medium)
+            Text(detail).foregroundStyle(Ink.muted).multilineTextAlignment(.center)
+        }.frame(maxWidth: .infinity).frame(height: 166)
+    }
+
+    private func rows(_ runs: [TidyRun]) -> some View {
+        ForEach(runs) { run in
+            Line()
+            ActivityRunRow(run: run, expanded: $expanded)
+        }
+    }
+}
+
+private struct ActivityRunRow: View {
+    @Environment(TidyModel.self) private var tidy
+    let run: TidyRun
+    @Binding var expanded: Set<String>
+
+    var body: some View {
         let open = expanded.contains(run.id)
-        let restorable = run.entries.filter { $0.state == .trashed }
-        return VStack(alignment: .leading, spacing: 0) {
+        let receipt = ActivityReceipt(run)
+        VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 14) {
                 Button {
                     if open { expanded.remove(run.id) } else { expanded.insert(run.id) }
@@ -978,185 +824,288 @@ private struct ActivityPanel: View {
                         Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
                             .rotationEffect(.degrees(open ? 90 : 0)).foregroundStyle(Ink.faint).frame(width: 12)
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(run.started.formatted(date: .abbreviated, time: .shortened)).fontWeight(
-                                .medium)
-                            Text(
-                                [String?](
-                                    arrayLiteral:
-                                        run.trigger.label,
-                                    "\(run.entries.count) \(run.entries.count == 1 ? "item" : "items")",
-                                    run.skipped.isEmpty ? nil : "\(run.skipped.count) skipped",
-                                    run.finished == nil ? "Didn’t finish" : nil
-                                ).compactMap(\.self).joined(separator: " · ")
-                            ).font(.system(size: 12)).foregroundStyle(Ink.muted)
-                            if let space = Tidier.space(run) {
-                                Text(space).font(.system(size: 11)).foregroundStyle(Ink.faint).lineLimit(2)
+                            Text(receipt.date).fontWeight(.medium)
+                            Text(receipt.outcome).font(.system(size: 12)).foregroundStyle(Ink.muted)
+                            if let change = receipt.volume {
+                                Text(change).font(.system(size: 11)).foregroundStyle(Ink.muted)
                             }
                         }
                         Spacer()
-                        Text(Readout.size(TidyOverview.reclaimed(run))).monospacedDigit().fontWeight(.medium)
+                        VStack(alignment: .trailing, spacing: 3) {
+                            Text(Readout.size(receipt.estimate)).monospacedDigit().fontWeight(.medium)
+                            Text("Cleanup estimate").font(.system(size: 11)).foregroundStyle(Ink.muted)
+                        }
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain)
+                    .accessibilityValue(open ? "Expanded" : "Collapsed")
                 Button("Report…") { Task { await tidy.show(run) } }
-                    .help(
-                        restorable.isEmpty
-                            ? "What this run moved, kept and couldn’t do."
-                            : "What this run moved, kept and couldn’t do, with Put Back All")
+                    .help("Review this cleanup and its recovery options.")
             }
-            .font(.system(size: 14)).padding(.vertical, 11)
+            .font(.system(size: 14)).padding(.vertical, 13)
             if open {
-                VStack(alignment: .leading, spacing: 0) {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if !run.entries.isEmpty { RecoveryButton(run: run.id).padding(.vertical, 6) }
                     ForEach(run.entries) { entry in
-                        entryRow(entry)
+                        ReceiptEntry(entry: entry) { Task { await tidy.restore([entry]) } }
                     }
-                    ForEach(run.skipped, id: \.self) { skip in
-                        HStack(alignment: .firstTextBaseline, spacing: 9) {
-                            Image(systemName: "forward").foregroundStyle(Ink.faint)
-                            Text(skip.finding.split(separator: "\u{1F}").last.map(String.init) ?? skip.finding)
-                                .lineLimit(1).truncationMode(.middle)
-                            Spacer()
-                            Text(skip.reason).foregroundStyle(Ink.muted).lineLimit(2)
-                        }.font(.system(size: 12)).padding(.vertical, 6)
+                    ForEach(run.skipped.indices, id: \.self) { i in
+                        ReceiptSkip(skip: run.skipped[i])
                     }
                 }.padding(.leading, 22).padding(.bottom, 12)
             }
         }
     }
+}
 
-    private func entryRow(_ entry: TidyEntry) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: entry.state.symbol).foregroundStyle(Ink.muted).frame(width: 16)
-            VStack(alignment: .leading, spacing: 2) {
-                Text((entry.original as NSString).abbreviatingWithTildeInPath).lineLimit(1).truncationMode(
-                    .middle
-                )
-                .help(entry.original)
-                Text(
-                    [TidyEngine.rule(entry.rule)?.title ?? entry.rule, entry.label].joined(
-                        separator: " · ")
-                ).font(.system(size: 11)).foregroundStyle(Ink.muted)
-                if let restore = entry.restore, entry.state == .removed {
-                    Text(restore).font(.system(size: 11, design: .monospaced)).foregroundStyle(Ink.muted)
-                        .textSelection(.enabled).lineLimit(2)
-                }
+/// Receipt sizes refer to the current journal state. The volume change is a historical observation.
+struct ActivityReceipt {
+    let date: String
+    let outcome: String
+    let estimate: Int64
+    let volume: String?
+
+    init(_ run: TidyRun) {
+        date = run.started.formatted(date: .abbreviated, time: .shortened) + " · " + run.trigger.label
+        estimate = TidyOverview.reclaimed(run)
+        var trash = 0, held = 0, removed = 0, restored = 0, purged = 0
+        for entry in run.entries {
+            switch entry.state {
+            case .trashed where entry.held: held += 1
+            case .trashed: trash += 1
+            case .restored: restored += 1
+            case .purged: purged += 1
+            case .removed: removed += 1
             }
-            Spacer()
-            Text(Readout.size(entry.bytes)).monospacedDigit()
-            if entry.state == .trashed {
-                Button("Put Back") { Task { await tidy.restore([entry]) } }.controlSize(.small).disabled(
-                    tidy.applying)
-            } else if let restore = entry.restore, entry.state == .removed {
-                Button("Copy Command") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(restore, forType: .string)
-                }.controlSize(.small)
-            }
-        }.font(.system(size: 13)).padding(.vertical, 6)
+        }
+        var parts = [String]()
+        if trash > 0 { parts.append("\(trash) in Trash") }
+        if held > 0 { parts.append("\(held) held by MUTX") }
+        if removed > 0 { parts.append("\(removed) removed") }
+        if restored > 0 { parts.append("\(restored) put back") }
+        if purged > 0 { parts.append("\(purged) permanently deleted") }
+        if !run.skipped.isEmpty { parts.append("\(run.skipped.count) skipped") }
+        if run.finished == nil { parts.append("Unfinished") }
+        if parts.isEmpty && run.purge == nil { parts.append("No items moved") }
+        var changes = [String]()
+        if let purge = run.purge {
+            parts.append("\(purge.items) deleted after grace period")
+            changes.append("Volume free space \(Readout.delta(purge.freed)) during deletion")
+        }
+        if let change = run.space?.freed {
+            changes.append("Volume free space \(Readout.delta(change)) during run")
+        }
+        outcome = parts.joined(separator: " · ")
+        volume = changes.isEmpty ? nil : changes.joined(separator: " · ")
     }
 }
 
 // MARK: Cleanup report
 
-/// What one run did: failures first, then what moved with Undo per row and Put Back All, then what was kept and why.
+extension CleanupReport {
+    /// Review sheets hold the original result. Resolve it against the current journal after every Put Back.
+    func updated(in runs: [TidyRun]) -> CleanupReport {
+        guard let latest = runs.first(where: { $0.id == run.id }) else { return self }
+        return CleanupReport(run: latest, failed: failed)
+    }
+}
+
 struct CleanupReportView: View {
     @Environment(TidyModel.self) private var tidy
     let report: CleanupReport
     let done: () -> Void
+    @State private var restoring = false
+    @State private var notice: String?
 
     var body: some View {
-        let trashed = report.removed.filter { $0.state == .trashed }
-        VStack(alignment: .leading) {
-            Text("Cleanup Report").font(.title2)
-            Text(summary).foregroundStyle(.secondary)
-            if let space = Tidier.space(report.run) { Text(space).font(.callout).foregroundStyle(.secondary) }
-            List {
-                if !report.failures.isEmpty {
-                    Section("Failed") {
-                        ForEach(rows(report.failures, "failed")) { row in skipRow(row.skip) }
-                    }
+        let current = report.updated(in: tidy.runs)
+        let receipt = ActivityReceipt(current.run)
+        let trashed = current.removed.filter { $0.state == .trashed }
+        let failures = current.failures
+        let kept = current.kept
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Text("Cleanup report").font(.system(size: 21, weight: .semibold)).tracking(-0.45)
+                Spacer()
+                if !current.removed.isEmpty { RecoveryButton(run: current.id) }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(receipt.date) · \(receipt.outcome)").fontWeight(.medium)
+                Text("Cleanup estimate \(Readout.size(receipt.estimate))")
+                    .font(.system(size: 14, weight: .semibold)).monospacedDigit()
+                if let change = receipt.volume { Text(change).foregroundStyle(Ink.muted) }
+                if trashed.contains(where: { !$0.held }) {
+                    Text("Items in Trash still take up space. You can put them back until Trash is emptied.")
+                        .foregroundStyle(Ink.muted)
                 }
-                Section {
-                    if report.removed.isEmpty { Text("Nothing was moved.").foregroundStyle(.secondary) }
-                    ForEach(report.removed) { entry in entryRow(entry) }
-                } header: {
-                    HStack {
-                        Text("Removed")
-                        Spacer()
-                        if !trashed.isEmpty {
-                            Button("Put Back All") { Task { await tidy.restore(trashed) } }.disabled(
-                                tidy.applying)
+            }.font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+            Line()
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if !failures.isEmpty {
+                        Text("Failed (\(failures.count))").fontWeight(.semibold).foregroundStyle(Ink.negative)
+                        ForEach(failures.indices, id: \.self) { i in ReceiptSkip(skip: failures[i]) }
+                    }
+                    if !current.removed.isEmpty {
+                        HStack {
+                            Text("Items (\(current.removed.count))").fontWeight(.semibold)
+                            Spacer()
+                            if !trashed.isEmpty {
+                                Button("Put Back All") { putBack(trashed) }.controlSize(.small)
+                            }
+                        }.padding(.vertical, 6)
+                        ForEach(current.removed) { entry in
+                            ReceiptEntry(entry: entry) { putBack([entry]) }
+                            Line()
                         }
                     }
-                }
-                if !report.kept.isEmpty {
-                    Section("Kept") {
-                        ForEach(rows(report.kept, "kept")) { row in skipRow(row.skip) }
+                    if !kept.isEmpty {
+                        Text("Kept (\(kept.count))").fontWeight(.semibold).padding(.vertical, 6)
+                        ForEach(kept.indices, id: \.self) { i in ReceiptSkip(skip: kept[i]) }
+                    }
+                    if current.removed.isEmpty && kept.isEmpty && failures.isEmpty {
+                        Text(current.run.purge == nil ? "Nothing was moved." : "No new items were moved.")
+                            .foregroundStyle(Ink.muted).padding(.vertical, 12)
                     }
                 }
             }
-            HStack {
+            .disabled(tidy.applying || restoring)
+            Line()
+            HStack(spacing: 12) {
+                if restoring {
+                    ProgressView().controlSize(.small)
+                    Text("Putting items back…")
+                } else if let notice {
+                    Text(notice).font(.system(size: 12)).foregroundStyle(Ink.muted)
+                        .lineLimit(2).help(notice).textSelection(.enabled)
+                }
                 Spacer()
-                Button("Done", action: done).keyboardShortcut(.defaultAction)
+                Button("Done", action: done).keyboardShortcut(.defaultAction).disabled(restoring)
             }
+        }.padding(23).background(Ink.dashboard).interactiveDismissDisabled(restoring)
+    }
+
+    private func putBack(_ items: [TidyEntry]) {
+        guard !restoring, !tidy.applying else { return }
+        restoring = true
+        Task {
+            await tidy.restore(items)
+            notice = tidy.notice
+            restoring = false
         }
-        .padding()
     }
+}
 
-    private var summary: String {
-        let run = report.run
-        var parts = [
-            run.started.formatted(date: .abbreviated, time: .shortened), run.trigger.label,
-            Readout.size(TidyOverview.reclaimed(run)),
-            "\(report.removed.count) removed", "\(report.kept.count) kept",
-        ]
-        if !report.failures.isEmpty { parts.append("\(report.failures.count) failed") }
-        return parts.joined(separator: " · ")
+private struct RecoveryButton: View {
+    let run: String
+    @State private var copied = false
+
+    var body: some View {
+        if let command = TidyFormat.recoveryCommand(for: run) {
+            Button {
+                NSPasteboard.general.clearContents()
+                copied = NSPasteboard.general.setString(command, forType: .string)
+            } label: {
+                Label(
+                    copied ? "Copied" : "Copy recovery command",
+                    systemImage: copied ? "checkmark" : "doc.on.doc")
+            }.controlSize(.small)
+                .help("Copy a read-only command for this version of MUTX. It lists recovery options as JSON.")
+        }
     }
+}
 
-    private func entryRow(_ entry: TidyEntry) -> some View {
-        HStack {
-            VStack(alignment: .leading) {
-                Text((entry.original as NSString).lastPathComponent)
-                Text(
-                    [
-                        (entry.original as NSString).abbreviatingWithTildeInPath,
-                        TidyEngine.rule(entry.rule)?.title ?? entry.rule, entry.label,
-                    ].joined(separator: " · ")
-                )
-                .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                .help(entry.original)
-            }
-            Spacer()
-            Text(Readout.size(entry.bytes)).monospacedDigit()
+private struct ReceiptEntry: View {
+    @Environment(TidyModel.self) private var tidy
+    let entry: TidyEntry
+    let putBack: () -> Void
+
+    var body: some View {
+        let rule = TidyEngine.rule(entry.rule)?.title ?? entry.rule
+        let path = (entry.original as NSString).abbreviatingWithTildeInPath
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: entry.state.symbol).foregroundStyle(Ink.muted).frame(width: 16)
+            VStack(alignment: .leading, spacing: 3) {
+                // Older vendor receipts store command arguments in the original field.
+                if entry.state == .removed {
+                    Text(rule).fontWeight(.medium)
+                    Text(entry.label).foregroundStyle(Ink.muted).font(.system(size: 11))
+                } else {
+                    Text(path).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(entry.original)
+                        .textSelection(.enabled)
+                    Text("\(rule) · \(entry.label)").foregroundStyle(Ink.muted).font(.system(size: 11))
+                }
+                if let revision = TidyFormat.revision(entry) {
+                    Text(revision).font(.system(size: 11, design: .monospaced)).foregroundStyle(Ink.muted)
+                        .lineLimit(3).truncationMode(.middle).help(revision).textSelection(.enabled)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            Text(Readout.size(entry.bytes)).monospacedDigit().help("Item size when this run started")
             if entry.state == .trashed {
-                Button("Undo") { Task { await tidy.restore([entry]) } }.disabled(tidy.applying)
+                Button("Put Back", action: putBack).controlSize(.small).disabled(tidy.applying)
             }
-        }
+        }.font(.system(size: 13)).padding(.vertical, 9)
     }
+}
 
-    /// Skips carry no id of their own, and List rows need ids that are unique across all sections.
-    private struct SkipRow: Identifiable {
-        let id: String
-        let skip: TidyRun.Skip
-    }
+struct ReceiptSkip: View {
+    let skip: TidyRun.Skip
 
-    private func rows(_ skips: [TidyRun.Skip], _ section: String) -> [SkipRow] {
-        skips.enumerated().map { SkipRow(id: "\(section)-\($0.offset)", skip: $0.element) }
-    }
-
-    private func skipRow(_ skip: TidyRun.Skip) -> some View {
+    var body: some View {
         let path = skip.finding.split(separator: "\u{1F}").last.map(String.init) ?? skip.finding
-        return VStack(alignment: .leading) {
-            Text(path.isEmpty ? "This run" : (path as NSString).abbreviatingWithTildeInPath).lineLimit(1)
-                .truncationMode(.middle).help(path)
-            Text(skip.reason).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-        }
+        VStack(alignment: .leading, spacing: 3) {
+            Text(path.isEmpty ? "This run" : (path as NSString).abbreviatingWithTildeInPath)
+                .lineLimit(1).truncationMode(.middle).help(path)
+            Text(skip.reason).font(.system(size: 12)).foregroundStyle(Ink.muted)
+                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+        }.padding(.vertical, 7)
     }
 }
 
 // MARK: Labels
 
 enum TidyFormat {
+    static func permission(automatic: Bool, scheduled: Bool, grace: Int) -> String {
+        let schedule = scheduled ? "Hourly schedule on." : "Hourly schedule off."
+        guard automatic else {
+            return "\(schedule) Automatic rules are paused for scheduled runs, the command line and agents."
+        }
+        let expiry =
+            grace == 0
+            ? "MUTX leaves Trash alone."
+            : "Default Trash grace period for automatic moves is \(hours(grace))."
+        return "\(schedule) The command line and agents can also run automatic rules. \(expiry)"
+    }
+
+    static func measurement(_ finding: TidyFinding) -> (label: String, help: String)? {
+        guard let value = finding.freeable else { return nil }
+        guard value.measured else {
+            return ("Size only", "MUTX couldn’t measure how much space deleting this item would free.")
+        }
+        guard value.bytes == 0 || finding.sharesSpace else { return nil }
+        let detail = value.reason.map { " \($0.prefix(1).uppercased())\($0.dropFirst())." } ?? ""
+        return ("Est. \(Readout.size(value.bytes))", "Estimated space available after deletion." + detail)
+    }
+
+    static func recoveryCommand(for id: String, executable: URL? = Bundle.main.executableURL) -> String? {
+        guard id.utf8.count == 36, let uuid = UUID(uuidString: id), uuid.uuidString == id.uppercased(),
+            let executable, executable.isFileURL, executable.host?.isEmpty != false,
+            executable.path.hasPrefix("/"),
+            !executable.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+        else { return nil }
+        let quoted = "'" + executable.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return "\(quoted) --recovery \(id) --json"
+    }
+
+    static func revision(_ entry: TidyEntry) -> String? {
+        if let repo = entry.repository {
+            return "GitHub \(repo.owner)/\(repo.name) · \(repo.branch) · \(repo.head)"
+        }
+        if let tree = entry.worktree {
+            return "Git \(tree.common) · \(tree.branch ?? "Detached HEAD") · \(tree.head)"
+        }
+        return nil
+    }
+
     static func hours(_ hours: Int) -> String {
         switch hours {
         case 0: "no wait"
@@ -1169,7 +1118,7 @@ enum TidyFormat {
 
     static func reclaimed(_ run: TidyRun) -> String {
         let bytes = TidyOverview.reclaimed(run)
-        return bytes > 0 ? Readout.size(bytes) : "Nothing to tidy"
+        return run.entries.isEmpty ? "No items moved" : "≈ \(Readout.size(bytes))"
     }
 
     static func relative(_ date: Date) -> String {
@@ -1304,5 +1253,5 @@ extension TidyEntry.State {
 
 extension TidyModel {
     /// The first survey of this launch is still running, so there is nothing true to show yet.
-    fileprivate var checking: Bool { survey == nil && phase != nil }
+    var checking: Bool { survey == nil && phase != nil }
 }

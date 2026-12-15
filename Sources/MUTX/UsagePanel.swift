@@ -24,23 +24,24 @@ private struct UsageChoice: Equatable {
     let provider: AgentProvider?
     let source: String
     let range: TimeRange
-    let time: Date
-    let samples: Int
+    // Streaming can change totals within an existing hour without changing the sample count or scan date.
+    let snapshot: UsageSnapshot
     let overrides: [String: ModelRate]
 }
 
 struct UsagePanel: View {
     @Environment(Monitor.self) private var monitor
-    /// Nil until this launch's first scan finishes. The persisted totals show meanwhile.
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The monitor delivers cached, partial and final totals through the same stream.
     let live: UsageSnapshot?
     @AppStorage("usage.metric") private var metric = UsageMetric.cost
     @AppStorage("usage.source") private var source = ""
-    @Remembered("usage.cached") private var cached: UsageSnapshot? = nil
     @State private var skeleton = UsageSnapshot.placeholder(now: Date())
-    @Remembered("usage.report") private var report: UsageReport? = nil
+    @State private var report: UsageReport?
     /// Whether `report` was computed from the skeleton, kept with the report so a swap never shows fake figures.
-    @Remembered("usage.skeleton") private var showingSkeleton = true
+    @State private var showingSkeleton = true
     @Remembered("usage.breakdown") private var breakdown = Breakdown.model
+    @Remembered("usage.details") private var details = false
     @State private var rate: UsageModel?
     @State private var explaining = false
 
@@ -48,15 +49,15 @@ struct UsagePanel: View {
         live = snapshot
     }
 
-    private var isSkeleton: Bool { live == nil && cached == nil }
-    private var snapshot: UsageSnapshot { live ?? cached ?? skeleton }
+    private var isSkeleton: Bool { live == nil }
+    private var snapshot: UsageSnapshot { live ?? skeleton }
     private var selectedSource: UsageSource? { isSkeleton ? nil : UsageSource(rawValue: source) }
 
     var body: some View {
         let choice = UsageChoice(
             provider: monitor.usageFilter, source: isSkeleton ? "" : source, range: monitor.range,
-            time: snapshot.scannedAt, samples: snapshot.samples.count, overrides: monitor.rates)
-        VStack(alignment: .leading, spacing: 40) {
+            snapshot: snapshot, overrides: monitor.rates)
+        VStack(alignment: .leading, spacing: 29) {
             header
             Group {
                 if metric == .limits {
@@ -74,25 +75,17 @@ struct UsagePanel: View {
             .loadingPlaceholder(metric == .limits ? isSkeleton : showingSkeleton || report == nil)
             notes
         }
-        .task {
-            // Persisted hourly totals render at once. The scan in progress folds in what changed since.
-            guard live == nil, cached == nil else { return }
-            let stored = await UsageReader().cached()
-            guard live == nil, let stored else { return }
-            cached = stored
-        }
         .task(id: choice) {
-            let input = snapshot
             let fromSkeleton = isSkeleton
             let filter = selectedSource.map { Set([$0]) }
             let task = Task.detached(priority: .userInitiated) {
                 UsageReport(
-                    snapshot: input, range: choice.range, source: choice.provider, sources: filter,
+                    snapshot: choice.snapshot, range: choice.range, source: choice.provider, sources: filter,
                     rates: UsageRates(overrides: choice.overrides))
             }
             let value = await task.value
             guard !Task.isCancelled else { return }
-            withAnimation(.smooth(duration: 0.45)) {
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.32)) {
                 report = value
                 showingSkeleton = fromSkeleton
             }
@@ -105,27 +98,59 @@ struct UsagePanel: View {
     // MARK: Header
 
     private var header: some View {
-        HStack(spacing: 12) {
-            Picker("Source", selection: $source) {
-                Text("All sources").tag("")
-                ForEach(isSkeleton ? [] : snapshot.sources, id: \.self) { item in
-                    Text(item.name).tag(item.rawValue)
-                }
-            }
-            .labelsHidden().pickerStyle(.menu).buttonStyle(.borderless).fixedSize()
-            .disabled(isSkeleton)
-            .help("Show usage from one app or tool")
-            if isSkeleton || live == nil || monitor.active {
-                ProgressView().controlSize(.small)
-                Text(isSkeleton ? "Reading local logs" : "Updating from local logs")
-                    .font(.system(size: 12)).foregroundStyle(Ink.muted)
-                    .transition(.opacity)
-            }
-            Spacer(minLength: 8)
-            ChoiceStrip("Metric", UsageMetric.allCases, selected: $metric.animation(.smooth(duration: 0.3))) {
+        @Bindable var monitor = monitor
+        let transition: Animation? = reduceMotion ? nil : .smooth(duration: 0.24)
+        return HStack(spacing: 16) {
+            Text("Usage").font(.system(size: 23, weight: .semibold)).tracking(-0.7)
+            ChoiceStrip("Metric", UsageMetric.allCases, selected: $metric.animation(transition)) {
                 $0.rawValue
             }
+            if monitor.readingUsage {
+                ProgressView().controlSize(.small)
+                    .help(isSkeleton ? "Reading local logs" : "Updating from local logs")
+            }
+            Spacer(minLength: 8)
+            filters
+            if metric != .limits {
+                ChoiceStrip("Time range", TimeRange.allCases, selected: $monitor.range) { $0.label }
+            }
+        }.padding(.vertical, 5)
+    }
+
+    private var filters: some View {
+        @Bindable var monitor = monitor
+        let names = [monitor.usageFilter?.name, metric == .limits ? nil : selectedSource?.name].compactMap {
+            $0
         }
+        return Menu {
+            Picker("Provider", selection: $monitor.usageFilter) {
+                Text("All providers").tag(AgentProvider?.none)
+                ForEach(AgentProvider.allCases, id: \.self) { provider in
+                    Text(provider.name).tag(Optional(provider))
+                }
+            }
+            .pickerStyle(.inline)
+            if metric != .limits {
+                Divider()
+                Picker("Source", selection: $source) {
+                    Text("All sources").tag("")
+                    ForEach(isSkeleton ? [] : snapshot.sources, id: \.self) { item in
+                        Text(item.name).tag(item.rawValue)
+                    }
+                }
+                .pickerStyle(.inline).disabled(isSkeleton)
+            }
+        } label: {
+            Label(
+                names.isEmpty ? "Filter" : names.joined(separator: " · "),
+                systemImage: names.isEmpty
+                    ? "line.3.horizontal.decrease" : "line.3.horizontal.decrease.circle.fill"
+            )
+            .lineLimit(1).truncationMode(.middle)
+        }
+        .menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: names.isEmpty ? 88 : 215, alignment: .trailing)
+        .help(metric == .limits ? "Choose a provider" : "Filter by provider and source")
     }
 
     // MARK: Cost and tokens
@@ -135,20 +160,28 @@ struct UsagePanel: View {
             overview(report).frame(width: 300, alignment: .leading)
             timeline(report).frame(maxWidth: .infinity)
         }
-        totals(report.total)
-        HStack(alignment: .top, spacing: 52) {
-            ShareSection(
-                title: metric == .cost ? "Cost by type" : "Tokens by type", aside: nil,
-                parts: typeParts(report.total))
-            if let fast = report.bySpeed[.fast], fast.tokens.total > 0 {
-                ShareSection(
-                    title: metric == .cost ? "Cost by speed" : "Tokens by speed",
-                    aside: metric == .cost && report.total.cost.premium > 0
-                        ? ("Premium", Readout.usd(report.total.cost.premium)) : nil,
-                    parts: speedParts(report))
-            } else {
-                Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+        DisclosureGroup(isExpanded: $details) {
+            VStack(alignment: .leading, spacing: 26) {
+                totals(report.total)
+                HStack(alignment: .top, spacing: 52) {
+                    ShareSection(
+                        title: metric == .cost ? "Cost by type" : "Tokens by type", aside: nil,
+                        parts: typeParts(report.total))
+                    if let fast = report.bySpeed[.fast], fast.tokens.total > 0 {
+                        ShareSection(
+                            title: metric == .cost ? "Cost by speed" : "Tokens by speed",
+                            aside: metric == .cost && report.total.cost.premium > 0
+                                ? ("Premium", Readout.usd(report.total.cost.premium)) : nil,
+                            parts: speedParts(report))
+                    } else {
+                        Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                    }
+                }
             }
+            .padding(.top, 16)
+        } label: {
+            Text(metric == .cost ? "Cost details" : "Token details")
+                .font(.system(size: 14, weight: .semibold))
         }
         breakdownTable(report)
     }
@@ -159,7 +192,7 @@ struct UsagePanel: View {
         return VStack(alignment: .leading, spacing: 26) {
             VStack(alignment: .leading, spacing: 8) {
                 Text(metric.display(report.total))
-                    .font(.system(size: 46, weight: .semibold, design: .rounded)).tracking(-1.2)
+                    .font(.system(size: 44, weight: .semibold)).tracking(-1.6)
                     .monospacedDigit().lineLimit(1).minimumScaleFactor(0.5)
                     .contentTransition(.opacity)
                 HStack(spacing: 5) {
@@ -385,20 +418,17 @@ struct UsagePanel: View {
     private func breakdownTable(_ report: UsageReport) -> some View {
         let whole = metric.amount(report.total)
         let list = rows(report)
-        let peak = list.compactMap { metric.amount($0.total) }.max() ?? 0
         return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Breakdown").font(.system(size: 16, weight: .medium))
-                Spacer()
-                ChoiceStrip("Group usage", Breakdown.allCases, selected: $breakdown) {
-                    $0 == .day && monitor.range == .hours ? "Hour" : $0.rawValue
-                }
-            }
-            .padding(.bottom, 14)
             HStack(spacing: 15) {
                 Text("#").frame(width: 22, alignment: .leading)
-                Text(breakdown == .day ? (monitor.range == .hours ? "Hour" : "Day") : breakdown.rawValue)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                Picker("Group usage by", selection: $breakdown) {
+                    ForEach(Breakdown.allCases, id: \.self) { field in
+                        Text(field == .day && monitor.range == .hours ? "Hour" : field.rawValue).tag(field)
+                    }
+                }
+                .labelsHidden().pickerStyle(.menu).buttonStyle(.borderless).fixedSize()
+                .help("Group by model, source or time")
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Text("Cost").frame(width: 110, alignment: .trailing)
                 Text("Share").frame(width: 64, alignment: .trailing)
                 Text("Tokens").frame(width: 84, alignment: .trailing)
@@ -411,38 +441,37 @@ struct UsagePanel: View {
                     Button {
                         rate = model
                     } label: {
-                        breakdownRow(row, rank: index + 1, whole: whole, peak: peak).rowHover()
+                        breakdownRow(row, rank: index + 1, whole: whole).rowHover()
                     }
                     .buttonStyle(.plain).help("Rates and details for \(model.name)")
                 } else {
-                    breakdownRow(row, rank: index + 1, whole: whole, peak: peak)
+                    breakdownRow(row, rank: index + 1, whole: whole)
                 }
             }
         }
     }
 
-    private func breakdownRow(_ row: Row, rank: Int, whole: Double?, peak: Double) -> some View {
+    private func breakdownRow(_ row: Row, rank: Int, whole: Double?) -> some View {
         let amount = metric.amount(row.total)
         return HStack(spacing: 15) {
             Text("\(rank)").foregroundStyle(Ink.faint).frame(width: 22, alignment: .leading)
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 9) {
-                    if let tint = row.tint { Swatch(color: tint) }
-                    Text(row.title).fontWeight(.medium).truncationMode(.middle)
-                    if row.total.unpriced > 0 && row.total.estimate != nil {
-                        Image(systemName: "info.circle").foregroundStyle(Ink.warning)
-                            .help("\(Readout.tokens(row.total.unpriced)) tokens have no price")
-                    }
-                    if let detail = row.detail {
-                        Text(detail).font(.system(size: 12)).foregroundStyle(Ink.faint)
-                    }
+            HStack(spacing: 9) {
+                if let tint = row.tint { Swatch(color: tint) }
+                Text(row.title).fontWeight(.medium).truncationMode(.middle)
+                if row.total.unpriced > 0 && row.total.estimate != nil {
+                    Image(systemName: "info.circle").foregroundStyle(Ink.warning)
+                        .help("\(Readout.tokens(row.total.unpriced)) tokens have no price")
                 }
-                ShareBar(
-                    fraction: (amount ?? 0) / max(peak, .leastNormalMagnitude), tint: row.tint ?? Ink.orange
-                )
-                .frame(maxWidth: 320)
+                if let detail = row.detail {
+                    Text(detail).font(.system(size: 12)).foregroundStyle(Ink.faint)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            ShareBar(
+                fraction: (amount ?? 0) / max(whole ?? 0, .leastNormalMagnitude), tint: row.tint ?? Ink.orange
+            )
+            .frame(width: 85)
+            .opacity(whole == nil ? 0 : 1)
             Text(row.total.estimate == nil ? "Unpriced" : Readout.usd(row.total.estimate))
                 .foregroundStyle(
                     row.total.estimate == nil ? Ink.faint : (metric == .cost ? Color.primary : Ink.muted)

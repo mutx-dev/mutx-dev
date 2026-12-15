@@ -53,6 +53,19 @@ struct PolicyTests {
         #expect(!policy.protects(fixture.home.appending(path: "Developer/research-2")))
     }
 
+    @Test func pinningAProjectWithAnExistingProtectedChildProtectsSiblings() throws {
+        let f = try TidyFixture()
+        let folder = try f.folder("home/Projects/Keep")
+        let sibling = try f.folder("home/Projects/Keep/output")
+        var policy = f.policy
+        policy.protect(folder.appending(path: "notes"))
+        #expect(policy.protects(folder))
+        #expect(!policy.protects(sibling))
+        policy.protect(folder)
+        #expect(policy.protects(sibling))
+        #expect(policy.protected.contains(folder.path))
+    }
+
     @Test func protectFollowsSymbolicLinksToTheRealFolder() throws {
         let fixture = try TidyFixture()
         let real = try fixture.folder("home/Developer/Code/X")

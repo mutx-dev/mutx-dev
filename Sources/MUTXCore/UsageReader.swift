@@ -78,6 +78,8 @@ public struct UsageScanStats: Equatable, Sendable {
 /// Hourly totals and resume cursors persist in `cache` so the next launch starts warm. The cache holds
 /// counts, hashed identifiers and model names only. It never holds text from a transcript.
 public actor UsageReader {
+    /// Opting out cancels the read, then removes the cache. A write already underway must finish before removal.
+    private static let cacheWrites = NSLock()
     private let home: URL
     private let cacheURL: URL?
     private var store = UsageStore()
@@ -97,11 +99,12 @@ public actor UsageReader {
 
     /// Removes the persistent cache. Call when the person turns usage reading off.
     public static func forget(cache: URL = defaultCache()) {
-        try? FileManager.default.removeItem(at: cache)
+        cacheWrites.withLock { _ = try? FileManager.default.removeItem(at: cache) }
     }
 
     /// The last persisted totals, without reading any log. Nil when there is no usable cache.
     public func cached(now: Date = Date(), calendar: Calendar = .current) -> UsageSnapshot? {
+        guard !Task.isCancelled else { return nil }
         loadIfNeeded()
         guard !store.files.isEmpty, store.matches(calendar), now >= store.folded else { return nil }
         return store.snapshot(now: now, start: Self.start(now, calendar), skippedFiles: 0, loading: true)
@@ -156,8 +159,12 @@ public actor UsageReader {
         do {
             try FileManager.default.createDirectory(
                 at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            try store.encoded().write(to: cacheURL, options: [.atomic])
-            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cacheURL.path)
+            let data = store.encoded()
+            try Self.cacheWrites.withLock {
+                try Task.checkCancellation()
+                try data.write(to: cacheURL, options: [.atomic])
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cacheURL.path)
+            }
         } catch {
             // The cache only saves time. Without it the next launch reads the logs again.
         }
@@ -294,6 +301,7 @@ private struct UsageScan {
             changed = true
         }
         for listing in walk.listings {
+            try Task.checkCancellation()
             guard let file = store.files[listing.version.id] else {
                 plans[listing.version.id] = .full
                 continue
@@ -427,6 +435,7 @@ private struct UsageScan {
         let inWindow = store.files.values.filter { $0.provider == .codex && $0.log.session == session }
             .compactMap { listed[$0.version.id] }
         for listing in inWindow + stale where !searched.contains(listing.path) {
+            guard !Task.isCancelled else { return nil }
             searched.insert(listing.path)
             guard let fd = UsageWalk.open(listing.path, from: home) else { continue }
             defer { close(fd) }

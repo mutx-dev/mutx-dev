@@ -447,6 +447,7 @@ struct BreadthRulesTests {
             "docker-stopped-containers": [.command], "simulator-runtimes": [.command],
             "prunable-worktrees": [.pruneWorktrees],
             "landed-agent-worktrees": [.removeWorktree], "abandoned-agent-worktrees": [.removeWorktree],
+            "dot-worktrees": [.removeWorktree],
             "system-installers": [.system], "system-simulator-caches": [.system],
             "system-simulator-runtimes": [.system], "system-xcode-copies": [.system],
             "system-library-caches": [.system],
@@ -457,6 +458,6 @@ struct BreadthRulesTests {
         }
         let ids = TidyEngine.rules.map(\.id)
         #expect(Set(ids).count == ids.count)
-        #expect(ids.count == 61)
+        #expect(ids.count == 62)
     }
 }

@@ -163,9 +163,16 @@ struct ShareBar: View {
     let tint: Color
 
     var body: some View {
-        GeometryReader { geo in
-            Capsule().fill(tint).frame(width: max(0, min(1, fraction)) * geo.size.width)
-        }.frame(height: 2).accessibilityHidden(true)
+        Capsule().fill(Ink.line.opacity(0.7))
+            .overlay(alignment: .leading) {
+                if fraction > 0 {
+                    GeometryReader { bounds in
+                        Capsule().fill(tint)
+                            .frame(width: max(2, min(1, fraction) * bounds.size.width))
+                    }
+                }
+            }
+            .frame(height: 4).accessibilityHidden(true)
     }
 }
 
