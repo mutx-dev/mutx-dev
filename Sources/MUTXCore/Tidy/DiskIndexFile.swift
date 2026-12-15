@@ -379,7 +379,7 @@ extension DiskIndex {
         }
         guard let index else { return nil }
         status.directories = index.records.count
-        status.links = index.links.count
+        status.links = index.activeLinkCount
         status.created = index.created
         status.cursor = index.cursor
         if let file, let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize {
@@ -455,7 +455,7 @@ extension DiskIndex {
     var status: DiskIndexStatus {
         var status = DiskIndexStatus()
         status.directories = records.count
-        status.links = links.count
+        status.links = activeLinkCount
         status.created = created
         status.cursor = cursor
         return status

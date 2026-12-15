@@ -1,6 +1,6 @@
 # MUTX for Mac
 
-> MUTX 3.0.0 is a free, open-source storage and cleanup app for macOS 14 or later on Apple silicon and Intel. It runs locally without a MUTX account or analytics.
+> MUTX 3.0.1 is a free, open-source storage and cleanup app for macOS 14 or later on Apple silicon and Intel. It runs locally without a MUTX account or analytics.
 
 Scanning moves nothing. Sweep finds disposable tool caches, logs and temporary files. Its Nuke button moves eligible items to Trash immediately. Review items lets you choose a subset first. Deep adds idle builds, dependencies, finished worktrees and caches from closed browsers. Browsing history, logins and cookies stay in place. MOAB can scan additional developer folders and review more generated files and idle worktrees. Deep and MOAB require selection and confirmation.
 

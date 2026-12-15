@@ -236,6 +236,26 @@ struct DiskIndexTests {
         #expect(index.links.count == 3)
     }
 
+    @Test func replayCountsOnlyCurrentHardLinksBeforeCompaction() throws {
+        let f = try IndexFixture()
+        try f.write("home/build/blob", bytes: 50_000)
+        let copy = f.url("home/build/copy")
+        try FileManager.default.linkItem(at: f.url("home/build/blob"), to: copy)
+        let (index, _) = try f.open(kept: false)
+        #expect(index.status.links == 2)
+
+        try FileManager.default.removeItem(at: copy)
+        var changes = DiskChanges.Found()
+        changes.reportedFolders = [f.url("home/build").path]
+        let update = try index.apply(changes)
+        #expect(!update.structural)
+        #expect(index.garbage > 0)
+        let (fresh, _) = try f.open(kept: false)
+        #expect(index.bytes == fresh.bytes)
+        #expect(index.status.links == 0)
+        #expect(index.differences(from: fresh).isEmpty)
+    }
+
     @Test func aDeepChangeIsPickedUpByReplay() throws {
         let f = try IndexFixture()
         try f.write("home/a/b/c/d/e/file", bytes: 10)
