@@ -43,18 +43,20 @@ nav a:hover, summary:hover, .answers a:hover, .compat a:hover, .more:hover { col
 
 .intro { text-align: center; padding: 0 20px clamp(36px, 3.8vw, 64px); overflow: clip; margin-top: -74px }
 .art { position: relative; height: clamp(310px, 28vw, 510px); isolation: isolate; margin: 0 -20px -12px }
-.art video {
+.horizon {
   position: absolute;
   top: 10px;
   left: 50%;
   width: max(100%, 940px);
   height: 118%;
   transform: translateX(-50%);
-  object-fit: cover;
   pointer-events: none;
-  mix-blend-mode: screen;
-  mask-image: linear-gradient(transparent, black 17%, black 70%, transparent);
 }
+.horizon :is(img, canvas) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover }
+.horizon img { mask-image: linear-gradient(transparent, black 17%, black 70%, transparent) }
+/* The still is the shader's first frame, and the shader draws the same fade, so the swap is invisible. */
+.horizon canvas { opacity: 0 }
+.horizon.live canvas { opacity: 1 }
 .motion {
   display: grid;
   place-items: center;
@@ -128,7 +130,7 @@ footer nav { font-weight: 470; flex-wrap: wrap }
   header { min-height: 70px }
   .intro { margin-top: -70px }
   .art { height: clamp(270px, 42vw, 320px); margin-bottom: -5px }
-  .art video { width: max(100%, 795px); height: 106%; top: 22px }
+  .horizon { width: max(100%, 795px); height: 106%; top: 22px }
   .motion { right: 22px; bottom: 0 }
   .options { flex-direction: column; margin-block: 30px 48px }
   .brand img { width: 102px }
@@ -150,7 +152,7 @@ footer nav { font-weight: 470; flex-wrap: wrap }
   .install { gap: 2px; max-width: 310px }
   .install code { max-width: 196px }
   .art { height: 241px; margin-bottom: 0 }
-  .art video { width: 695px }
+  .horizon { width: 695px }
 }
 @media (max-width: 365px) {
   .intro { padding-inline: 12px }
@@ -574,7 +576,8 @@ label.choice:has(input:checked) { background: #ff6c1710 }
   .try:hover svg { transform: translateY(2px) }
   details[open] > :is(p, table) { animation: rise .32s cubic-bezier(.2,.8,.2,1) }
   .levels::before { transition: transform .36s cubic-bezier(.2,.8,.2,1) }
-  .art video { animation: emerge 1.2s cubic-bezier(.14,.72,.24,1) }
+  .horizon { animation: emerge 1.2s cubic-bezier(.14,.72,.24,1) }
+  .horizon canvas { transition: opacity .3s }
   .intro h1, .pitch, .actions, .compat { animation: rise .75s cubic-bezier(.2,.8,.2,1) backwards }
   .pitch { animation-delay: .08s }
   .actions { animation-delay: .14s }
