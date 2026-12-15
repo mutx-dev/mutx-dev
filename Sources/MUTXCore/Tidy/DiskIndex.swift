@@ -574,9 +574,21 @@ package final class DiskIndex: @unchecked Sendable {
     package var bytes: Int64 {
         var total: Int64 = 0
         var seen = Set<UInt64>()
-        for record in records { total &+= record.ownedBytes &+ record.foreignBytes }
-        for link in links where seen.insert(link.inode).inserted { total &+= link.bytes }
+        for record in records {
+            total &+= record.ownedBytes &+ record.foreignBytes
+            // A small replay appends replacement links without compacting the old ranges.
+            guard record.linkCount > 0 else { continue }
+            for link in links[Int(record.linkStart)..<Int(record.linkStart + record.linkCount)]
+            where seen.insert(link.inode).inserted {
+                total &+= link.bytes
+            }
+        }
         return total
+    }
+
+    var activeLinkCount: Int {
+        guard garbage > 0, !links.isEmpty else { return links.count }
+        return records.reduce(0) { $0 + Int($1.linkCount) }
     }
 }
 
