@@ -28,6 +28,8 @@ verify_app() {
   [[ $(plutil -extract CFBundleShortVersionString raw "$info") == "$version" ]]
   cmp LICENSE "$app/Contents/Resources/LICENSE"
   cmp NOTICE "$app/Contents/Resources/NOTICE"
+  [[ -s "$app/Contents/Resources/Cleanup.metallib" ]]
+  [[ $(plutil -extract CFBundleVersion raw "$info") == "$(plutil -extract CFBundleVersion raw Resources/Info.plist)" ]]
   for arch in arm64 x86_64; do
     lipo "$binary" -verify_arch "$arch"
     xcrun vtool -arch "$arch" -show-build "$binary" >"$work/$arch"

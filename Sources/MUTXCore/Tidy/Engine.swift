@@ -1,13 +1,21 @@
 import Foundation
 
+/// Coalesced counts only. Findings stay private until overlap resolution and activity checks finish.
+package struct SurveyProgress: Sendable {
+    package typealias Observer = @Sendable (SurveyProgress) async -> Void
+    package let completed: Int
+    package let total: Int
+    package let checking: String
+}
+
 /// Runs rules and applies plans. Surveys only read; acting goes through `TidyExecutor`.
 package enum TidyEngine {
     /// Every rule MUTX ships, in display order.
-    package static var rules: [any TidyRule] {
+    package static let rules: [any TidyRule] =
         agentRules + worktreeRules + toolchainRules + areaRules + systemRules
-    }
+    private static let byID = Dictionary(uniqueKeysWithValues: rules.map { ($0.id, $0) })
 
-    package static func rule(_ id: String) -> (any TidyRule)? { rules.first { $0.id == id } }
+    package static func rule(_ id: String) -> (any TidyRule)? { byID[id] }
 
     /// How long one rule may search before it is stopped and reported.
     static let ruleSeconds: Double = 120
@@ -18,17 +26,25 @@ package enum TidyEngine {
     /// Run every rule whose mode is not `.off`, concurrently, each bounded and cancellable. A rule that throws or runs
     /// out of time contributes a problem and no findings. Overlapping findings are kept once, outermost first.
     /// Changes nothing on disk except `status.json`, which a survey of every shipped rule updates.
-    package static func survey(_ context: TidyContext, rules: [any TidyRule] = rules) async -> TidySurvey {
-        let result = await survey(context, rules: rules, seconds: ruleSeconds)
-        if rules.map(\.id) == Self.rules.map(\.id) {
+    package static func survey(
+        _ context: TidyContext, rules: [any TidyRule] = rules, progress: SurveyProgress.Observer? = nil
+    ) async -> TidySurvey {
+        let result = await survey(context, rules: rules, seconds: ruleSeconds, progress: progress)
+        if !Task.isCancelled, rules.map(\.id) == Self.rules.map(\.id) {
             await TidyExecutor(rules: rules).publish(survey: result, context: context)
         }
         return result
     }
 
     /// With `context.caches`, what earlier surveys measured is reused where FSEvents shows nothing changed.
-    static func survey(_ context: TidyContext, rules: [any TidyRule], seconds: Double) async -> TidySurvey {
+    static func survey(
+        _ context: TidyContext, rules: [any TidyRule], seconds: Double, saveSnapshot: Bool = true,
+        progress: SurveyProgress.Observer? = nil
+    ) async -> TidySurvey {
+        let stopped = TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
+        guard !Task.isCancelled else { return stopped }
         var cache: SurveyCache?
+        defer { cache?.end() }
         var index: DiskIndex?
         var shared: SharedIndex?
         if let folder = context.caches {
@@ -38,6 +54,7 @@ package enum TidyEngine {
                     continuation.resume(returning: SurveyCache.begin(in: folder, home: context.home))
                 }
             }
+            guard !Task.isCancelled else { return stopped }
             // Rules look only in home and the temporary folders, so the survey's index leaves out the rest of the
             // volume and replays none of its churn: system folders change all the time.
             let scope = DiskIndexScope(
@@ -57,13 +74,13 @@ package enum TidyEngine {
         let result = await SurveyCache.$current.withValue(cache) {
             await SharedIndex.$current.withValue(shared) {
                 await DiskIndex.$current.withValue(index) {
-                    await search(context, rules: rules, seconds: seconds)
+                    await search(context, rules: rules, seconds: seconds, progress: progress)
                 }
             }
         }
-        cache?.end()
+        guard !Task.isCancelled else { return stopped }
         // The snapshot the app and `--plan --cached` show first: only a survey of every rule that's on.
-        if let folder = context.caches, !Task.isCancelled,
+        if saveSnapshot, let folder = context.caches,
             Set(rules.filter { context.policy.mode(for: $0) != .off }.map(\.id))
                 == Set(Self.rules.filter { context.policy.mode(for: $0) != .off }.map(\.id))
         {
@@ -72,22 +89,46 @@ package enum TidyEngine {
         return result
     }
 
-    private static func search(_ context: TidyContext, rules: [any TidyRule], seconds: Double) async
+    private static func search(
+        _ context: TidyContext, rules: [any TidyRule], seconds: Double, progress: SurveyProgress.Observer?
+    ) async
         -> TidySurvey
     {
         let active = rules.filter { context.policy.mode(for: $0) != .off }
         var outcomes = [TidySurvey.Outcome?](repeating: nil, count: active.count)
+        let order = active.indices
+        // Every one of these rules awaits the same process and Git census. Count the group as
+        // one running walk or seven passive waiters can stall unrelated checks for two minutes.
+        let censusIDs = Set(worktreeRules.map(\.id) + ["developer-worktrees"])
+        let census = order.filter { censusIDs.contains(active[$0].id) }
+        let shared = Set(census)
+        let jobs = order.filter { !shared.contains($0) || $0 == census.first }
         await withTaskGroup(of: (Int, TidySurvey.Outcome).self) { group in
-            var next = 0
-            while next < active.count || !group.isEmpty {
-                while next < active.count && next - outcomes.lazy.compactMap({ $0 }).count < concurrentRules {
-                    let index = next
-                    group.addTask { (index, await outcome(active[index], context, seconds: seconds)) }
-                    next += 1
+            var iterator = jobs.makeIterator()
+            var remaining = shared
+            func enqueue() {
+                guard !Task.isCancelled, let index = iterator.next() else { return }
+                for slot in shared.contains(index) ? census : [index] {
+                    group.addTask { (slot, await outcome(active[slot], context, seconds: seconds)) }
                 }
-                guard let (index, outcome) = await group.next() else { break }
-                outcomes[index] = outcome
             }
+            for _ in 0..<concurrentRules { enqueue() }
+            var completed = 0
+            var nextUpdate = ContinuousClock.now
+            for await (index, value) in group {
+                outcomes[index] = value
+                completed += 1
+                if remaining.remove(index) == nil || remaining.isEmpty { enqueue() }
+                if let progress, !Task.isCancelled, completed == active.count || .now >= nextUpdate {
+                    let checking =
+                        order.first { outcomes[$0] == nil }.map { active[$0].title } ?? "Verifying results"
+                    await progress(.init(completed: completed, total: active.count, checking: checking))
+                    nextUpdate = .now.advanced(by: .milliseconds(250))
+                }
+            }
+        }
+        guard !Task.isCancelled else {
+            return TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
         }
         return TidySurvey(
             date: context.now,
@@ -103,6 +144,7 @@ package enum TidyEngine {
         let worktreeRules = Set(rules.filter { $0.group == .worktrees }.map(\.id))
         var result = outcomes
         for (index, outcome) in outcomes.enumerated() {
+            guard !Task.isCancelled else { return [] }
             let kept = outcome.findings.filter { finding in
                 guard let url = finding.url,
                     finding.action.kind == .removeWorktree
@@ -119,7 +161,7 @@ package enum TidyEngine {
                 var next = 0
                 var running = 0
                 func start() {
-                    while next < findings.count && running < concurrentRules {
+                    while next < findings.count && running < concurrentRules && !Task.isCancelled {
                         let position = next
                         let finding = findings[position]
                         next += 1
@@ -146,8 +188,14 @@ package enum TidyEngine {
     private static func outcome(_ rule: any TidyRule, _ context: TidyContext, seconds: Double) async
         -> TidySurvey.Outcome
     {
+        guard !Task.isCancelled else {
+            return .init(rule: rule.id, findings: [], problem: "Stopped.", seconds: 0)
+        }
         let start = ContinuousClock.now
-        let work = Task { try await rule.findings(in: context) }
+        let work = Task {
+            try Task.checkCancellation()
+            return try await rule.findings(in: context)
+        }
         let race = Race<Result<[TidyFinding], any Error>>()
         let timer = Task {
             try? await Task.sleep(for: .seconds(seconds))
@@ -273,7 +321,7 @@ package enum TidyEngine {
         await withTaskGroup(of: (Int, Freeable).self) { group in
             var next = 0
             func start() {
-                guard next < wanted.count else { return }
+                guard next < wanted.count, !Task.isCancelled else { return }
                 let index = wanted[next]
                 let finding = findings[index]
                 next += 1

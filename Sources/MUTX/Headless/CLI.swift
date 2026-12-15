@@ -9,7 +9,8 @@ enum HeadlessCommand: Equatable {
     case plan(json: Bool, rules: [String], scope: String?, cached: Bool = false)
     case apply(String, json: Bool)
     case tidy(TidyTrigger, scope: String?, json: Bool)
-    case undo(String, json: Bool)
+    case recovery(String?, json: Bool)
+    case undo(String, entry: String? = nil, json: Bool)
     case protect(String, json: Bool)
     case explain(String, json: Bool)
     case forgetCorrections(String?, json: Bool)
@@ -40,10 +41,15 @@ enum Headless {
     /// Call before any AppKit or SwiftUI setup. Returns only when the arguments ask for the app.
     static func launchIfRequested(_ arguments: [String] = CommandLine.arguments) {
         let arguments = Array(arguments.dropFirst())
-        guard arguments.contains(where: { $0.hasPrefix("--") || $0 == "-h" }) else { return }
+        guard requestsCommand(arguments) else { return }
         reexecuteThroughSymlink()
         Task.detached { exit(await run(arguments) ?? 0) }
         dispatchMain()
+    }
+
+    /// Long options are CLI requests. LaunchServices may add single-dash defaults to a GUI launch.
+    static func requestsCommand(_ arguments: [String]) -> Bool {
+        arguments.contains { $0.hasPrefix("--") || $0 == "-h" }
     }
 
     /// Run as `mutx`, a symlink, the process can't find its bundle: no version, defaults or LaunchAgent.
@@ -123,8 +129,10 @@ enum Headless {
                 }
                 (report, json) = (await tidier.tidy(trigger: trigger, scope: scope), asJSON)
             }
-        case .undo(let id, let asJSON):
-            (report, json) = (await tidier.undo(id), asJSON)
+        case .recovery(let id, let asJSON):
+            (report, json) = (await tidier.recovery(id), asJSON)
+        case .undo(let id, let entry, let asJSON):
+            (report, json) = (await tidier.undo(id, entry: entry), asJSON)
         case .protect(let path, let asJSON):
             (report, json) = (tidier.protect(path), asJSON)
         case .explain(let path, let asJSON):
@@ -171,6 +179,7 @@ enum Headless {
         var seconds: Double?
         var enable: Bool?
         var rules: [String] = []
+        var entry: String?
         var scope: String?
         var trigger: TidyTrigger?
         var range: TimeRange?
@@ -198,8 +207,12 @@ enum Headless {
         case "--tidy":
             allowed = ["--json", "--scope", "--trigger"]
             command = .tidy(.cli, scope: nil, json: false)
-        case "--undo":
+        case "--recovery":
             allowed = ["--json"]
+            command = .recovery(
+                rest.first.map { $0.hasPrefix("--") } == false ? rest.removeFirst() : nil, json: false)
+        case "--undo":
+            allowed = ["--json", "--entry"]
             command = .undo(try subject(), json: false)
         case "--protect":
             allowed = ["--json"]
@@ -265,6 +278,9 @@ enum Headless {
                 guard enable == nil else { throw Failure("Give one of --enable and --disable.") }
                 enable = flag == "--enable"
             case "--rule": rules.append(try value(flag))
+            case "--entry":
+                guard entry == nil else { throw Failure("Give one --entry.") }
+                entry = try value(flag)
             case "--scope":
                 guard scope == nil else { throw Failure("Give one --scope.") }
                 scope = try value(flag)
@@ -290,7 +306,8 @@ enum Headless {
         case .plan: return .plan(json: json, rules: rules, scope: scope, cached: cached)
         case .apply(let id, _): return .apply(id, json: json)
         case .tidy: return .tidy(trigger ?? .cli, scope: scope, json: json)
-        case .undo(let id, _): return .undo(id, json: json)
+        case .recovery(let id, _): return .recovery(id, json: json)
+        case .undo(let id, _, _): return .undo(id, entry: entry, json: json)
         case .protect(let path, _): return .protect(path, json: json)
         case .explain(let path, _): return .explain(path, json: json)
         case .forgetCorrections(let rule, _): return .forgetCorrections(rule, json: json)
@@ -368,7 +385,7 @@ enum Headless {
 
     static var help: String {
         """
-        MUTX \(version) — deterministic cleanup for Macs that run coding agents
+        MUTX \(version) — Mac storage and cleanup
           mutx --status [--fresh] [--json]   free space, last run and what is pending; --fresh surveys now
           mutx --plan [--rule id]… [--scope path] [--cached] [--json]
                                              survey and save a plan of findings grouped by rule;
@@ -377,7 +394,9 @@ enum Headless {
                                              a person at the terminal to confirm them
           mutx --tidy [--trigger scheduled|hook|cli] [--scope path] [--json]
                                              act on automatic findings now, if automatic tidying is on
-          mutx --undo <run-id> [--json]      put a run's trashed items back
+          mutx --recovery [run-id] [--json]  inspect recovery receipts and current Undo availability
+          mutx --undo <run-id> [--entry id] [--json]
+                                             put back one item or a run's trashed items
           mutx --protect <path> [--json]     never touch this path or anything inside it
           mutx --explain <path> [--json]     which rules cover it, what protects or holds it, its finding and
                                              what you corrected there
@@ -385,7 +404,7 @@ enum Headless {
                                              forget the items you put back or protected, so rules act as
                                              their modes say again
           mutx --rules [--json]              every rule with its safety class, mode and idle hours
-          mutx --worktrees [--json]          worktree findings
+          mutx --worktrees [--json]          worktree findings, reasons for keeping them and survey problems
           mutx --coverage [--json]           what rules explain, known project work and what neither covers
           mutx --index [--verify] [--json]   bring the disk index up to date and show its state and timings,
                                              or the resident indexer's; --verify also walks the disk and

@@ -28,6 +28,14 @@ if [[ -d "$app" ]]; then rm -r "$app"; fi
 mkdir -p "$contents/MacOS" "$contents/Resources" "$contents/Library/LaunchAgents" "$contents/Library/LaunchDaemons"
 cp "$bin/MUTX" "$bin/MUTXHelper" "$contents/MacOS/"
 cp Resources/Mark.png LICENSE NOTICE "$contents/Resources/"
+if xcrun --sdk macosx metal --version >/dev/null 2>&1; then
+  air="$PWD/dist/$mode/Cleanup.air"
+  xcrun --sdk macosx metal -std=metal3.1 -mmacosx-version-min=14.0 -Wall -Werror \
+    -c Resources/Cleanup.metal -o "$air"
+  xcrun --sdk macosx metallib "$air" -o "$contents/Resources/Cleanup.metallib"
+else
+  echo 'Metal Toolchain unavailable. Building with a static cleanup indicator.' >&2
+fi
 cp Resources/Info.plist "$contents/Info.plist"
 agent="$contents/Library/LaunchAgents/dev.mutx.desktop.tidy.plist"
 cp Resources/LaunchAgents/dev.mutx.desktop.tidy.plist "$agent"

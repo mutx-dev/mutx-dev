@@ -73,6 +73,8 @@ struct AgentRule: TidyRule {
         let deadline = Date().addingTimeInterval(Self.budget)
         let running = try runningPrograms()
         let candidates = scan(context)
+        let cutoff = context.now.timeIntervalSince1970 - Double(context.hours(for: self)) * 3600
+        let idle = TreeWalk.IdleSurvey(cutoff: cutoff, refusesCheckouts: refusesCheckouts)
         var findings = [TidyFinding]()
         for (index, url) in candidates.enumerated() {
             try Task.checkCancellation()
@@ -81,7 +83,12 @@ struct AgentRule: TidyRule {
                     "Stopped after \(Int(Self.budget / 60)) minutes with \(index) of \(candidates.count) checked."
                 )
             }
-            guard let finding = try? check(url, in: context, running: running, deadline: deadline) else {
+            // The root is part of the full walk. A recent ctime or mtime alone can already rule it
+            // out, without opening the directory, checking every ancestor or visiting its contents.
+            guard let stamp = Self.info(url),
+                Double(max(stamp.st_ctimespec.tv_sec, stamp.st_mtimespec.tv_sec)) <= cutoff,
+                let finding = try? check(url, in: context, running: running, deadline: deadline, idle: idle)
+            else {
                 continue
             }
             findings.append(finding)
@@ -107,9 +114,9 @@ struct AgentRule: TidyRule {
         return running
     }
 
-    private func check(_ url: URL, in context: TidyContext, running: [String], deadline: Date) throws
-        -> TidyFinding
-    {
+    private func check(
+        _ url: URL, in context: TidyContext, running: [String], deadline: Date, idle: TreeWalk.IdleSurvey? = nil
+    ) throws -> TidyFinding {
         if let blocker = context.blocker(for: url) { throw Failure(blocker) }
         guard let info = Self.info(url), Self.isPlain(info),
             let parent = Self.info(url.deletingLastPathComponent()), parent.st_dev == info.st_dev
@@ -120,9 +127,10 @@ struct AgentRule: TidyRule {
         }
         let fingerprint = try Fingerprint.of(url)
         let itemDeadline = min(deadline, Date().addingTimeInterval(30))
-        let walk = TreeWalk.of(url, deadline: itemDeadline)
+        let walk = TreeWalk.of(url, deadline: itemDeadline, idle: idle)
         let activity = Self.activity(walk)
         guard activity.complete else { throw Failure("MUTX couldn’t read all of it.") }
+        guard !walk.kept else { throw Failure("Something inside it is protected.") }
         if refusesCheckouts && activity.checkout { throw Failure("A Git checkout sits inside it.") }
         let hours = context.hours(for: self)
         guard let newest = activity.newest, newest <= context.now.addingTimeInterval(-Double(hours) * 3600)

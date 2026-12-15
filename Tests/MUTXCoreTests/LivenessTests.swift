@@ -12,6 +12,14 @@ struct LivenessTests {
         let quiet = try fixture.folder("quiet")
         let handle = try FileHandle(forReadingFrom: open)
         defer { try? handle.close() }
+        let mapped = try fixture.file("mapped/module", String(repeating: "m", count: 8192))
+        let source = try FileHandle(forReadingFrom: mapped)
+        guard let mapping = mmap(nil, 8192, PROT_READ, MAP_PRIVATE, source.fileDescriptor, 0),
+            mapping != MAP_FAILED
+        else { throw Failure("Couldn’t map the disposable test file.") }
+        defer { munmap(mapping, 8192) }
+        try source.close()
+        #expect(mapping.load(as: UInt8.self) == UInt8(ascii: "m"))
         let sleeper = Task {
             try await Command.run("/bin/sleep", ["30"], in: busy, environment: [:], timeout: 60)
         }
@@ -38,6 +46,7 @@ struct LivenessTests {
                 }
         }
         #expect(try held(open))
+        #expect(try held(mapped))
         #expect(try held(open.deletingLastPathComponent()))
         #expect(census.holder(of: quiet) == nil)
         let directory = try #require(realpath(FileManager.default.currentDirectoryPath, nil))
@@ -49,6 +58,51 @@ struct LivenessTests {
         ) {
             #expect(try held(URL(filePath: path)), "\(path)")
         }
+
+        let parent = open.deletingLastPathComponent()
+        let scoped = await Liveness.capture(bollard: false, checking: [busy, parent, open, mapped, quiet])
+        #expect(scoped.summary.complete && !scoped.summary.bollard)
+        #expect(scoped.holder(of: busy)?.name == "sleep")
+        #expect(scoped.holder(of: open) != nil && scoped.holder(of: parent) != nil)
+        #expect(scoped.holders.contains { $0.pid == getpid() && $0.path == open.path })
+        #expect(scoped.holders.contains { $0.pid == getpid() && $0.path == mapped.path })
+        #expect(scoped.holder(of: quiet) == nil)
+    }
+
+    @Test func aFinalCheckMatchesTheFullCensusForEveryRequestedPath() {
+        let paths = [
+            "/Users/demo/DJ Music/Albums/One.aac", "/Users/demo/DJ Music/Album.txt",
+            "/Users/demo/DJ Music/Albumish/name.wav", "/Users/demo/Songs/Cafe\u{301}/JAZZ.wav",
+            "/Users/demo/Songs/\u{212A}eys/abc", "/Users/demo/repo", "/private/tmp/Work/user",
+            "/tmp/other/log", "/var/folders/aa/bb", "/Users/demo/\u{0394}/data", "/Users/demo/Música/Live",
+        ]
+        let input = Census(
+            holders: paths.enumerated().map {
+                .init(pid: Int32($0.offset + 10), name: "test", path: $0.element)
+            },
+            programs: ["test"], complete: true, hidden: 7)
+        let all = Liveness.combine(input, nil)
+        for path in paths + [
+            "/users/DEMO/dj music/ALBUMS", "/Users/demo/DJ Music/Album", "/Users/demo/DJ Music/Albumish/",
+            "/Users/demo/Songs/Café", "/Users/demo/Songs/keys", "/users/demo/REPO/node_modules",
+            "/Users/demo/repo/.venv", "/Users/demo/repo/sub/.venv", "/Users/demo/repo/src",
+            "/tmp/work/", "/private/tmp/other", "/private/var/folders/aa", "/Users/demo/δ", "/",
+        ] {
+            let url = URL(filePath: path)
+            let scoped = Liveness.combine(input, nil, checking: [url])
+            #expect(scoped.holder(of: url) == all.holder(of: url))
+            #expect(scoped.summary.hidden == 7 && scoped.summary.complete)
+            #expect(scoped.holder(of: URL(filePath: "/not-checked"))?.pid == 0)
+            #expect(scoped.running(["not-checked"]))
+        }
+        let one = URL(filePath: "/Users/demo/DJ Music/Albums")
+        let two = URL(filePath: "/Users/demo/repo/target")
+        let scoped = Liveness.combine(input, nil, checking: [one, two])
+        #expect(scoped.holder(of: one) == all.holder(of: one))
+        #expect(scoped.holder(of: two) == all.holder(of: two))
+        #expect(scoped.holders.count == 2 && scoped.programs.isEmpty)
+        let incomplete = Liveness.combine(Census(complete: false), nil, checking: [one])
+        #expect(!incomplete.summary.complete && incomplete.holder(of: one)?.pid == 0)
     }
 
     @Test func onlyThePathAndWhatIsInsideItCount() {
@@ -149,5 +203,12 @@ struct LivenessTests {
         let failed = Liveness.combine(Census(), .failure(Failure("Bollard isn’t installed.")))
         #expect(failed.summary.complete && !failed.summary.bollard)
         #expect(failed.summary.bollardProblem == "Bollard isn’t installed.")
+
+        let target = URL(filePath: "/private/tmp/app-cache")
+        let scoped = Liveness.combine(Census(), .success(activity), checking: [target])
+        #expect(scoped.summary.complete && scoped.summary.bollard && scoped.summary.bollardProblem == nil)
+        #expect(scoped.holder(of: target) == census.holder(of: target) && scoped.holders.count == 1)
+        let offline = Liveness.combine(Census(), .failure(Failure("Offline.")), checking: [target])
+        #expect(!offline.summary.bollard && offline.summary.bollardProblem == "Offline.")
     }
 }

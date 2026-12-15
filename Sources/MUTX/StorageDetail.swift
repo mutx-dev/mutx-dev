@@ -56,7 +56,7 @@ struct StorageDetail: View {
             if list == .families {
                 ReportMessage(
                     message:
-                        "Folders and files named by the same tool, such as numbered pytest runs or mktemp workspaces. Explain shows which Tidy rule looks after each."
+                        "Folders and files named by the same tool, such as numbered pytest runs or mktemp workspaces. Explain shows which cleanup rule covers each group."
                 )
             } else if builds {
                 ReportMessage(
@@ -424,7 +424,7 @@ struct FamilyRow: View {
 /// Which Tidy rules look after a family, from their territories, and what the latest survey found in it.
 struct FamilyExplanation: View {
     @Environment(TidyModel.self) private var tidy
-    @Environment(Studio.self) private var studio
+    @Environment(CleanupSession.self) private var session
     let root: URL
     let family: InventoryFamily
     @State private var answer: Answer?
@@ -453,7 +453,8 @@ struct FamilyExplanation: View {
             Line()
             if let answer {
                 if answer.rules.isEmpty {
-                    Label("No Tidy rule covers this", systemImage: "questionmark.diamond").fontWeight(.medium)
+                    Label("No cleanup rule covers this", systemImage: "questionmark.diamond").fontWeight(
+                        .medium)
                     Text("MUTX leaves it alone. Coverage counts it as unexplained.")
                         .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
                 } else {
@@ -484,12 +485,12 @@ struct FamilyExplanation: View {
     }
 
     @ViewBuilder private func findings(_ answer: Answer) -> some View {
-        let found = (tidy.survey?.findings ?? []).filter { finding in
+        let found = (tidy.survey?.candidates ?? []).filter { finding in
             guard let path = finding.path else { return false }
             return answer.members.contains { CoverageReport.contains($0, path) }
         }
-        if tidy.survey == nil {
-            Text("Findings appear after the next rule check.").foregroundStyle(Ink.muted)
+        if tidy.surveyScope != .all {
+            Text("Open Rules to scan all cleanup locations.").foregroundStyle(Ink.muted)
         } else if found.isEmpty {
             Text("Nothing here qualifies right now. Items stay while they’re in use, recent or protected.")
                 .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
@@ -511,7 +512,7 @@ struct FamilyExplanation: View {
     }
 
     private func explain() async {
-        let (root, family, policy, folders) = (root, family, tidy.policy, studio.catalog.roots)
+        let (root, family, policy, folders) = (root, family, tidy.policy, session.roots)
         answer = await Task.detached(priority: .userInitiated) {
             let members = Inventory.members(of: family, in: root).map(\.path)
             let context = TidyContext(

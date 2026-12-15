@@ -3,39 +3,74 @@ import MUTXCore
 import ServiceManagement
 import SwiftUI
 
-/// First launch: what MUTX found, what it may access, and whether it tidies on its own. Everything is detected on
-/// appearance and the first measurement starts while the person reads. No step waits on a permission.
+/// Selection only. Save this separately from active cleanup scope until setup finishes.
+struct SetupSelection: Codable, Equatable {
+    var folders: [URL] = []
+    var bollard = false
+    var login = false
+
+    static func resume(
+        saved: Data?, existing: [URL]?, found: Discovery, previouslyPaired: Bool? = nil
+    ) -> Self {
+        if let saved, var selection = try? JSONDecoder().decode(Self.self, from: saved) {
+            selection.folders = Discovery.cleanupFolders(selection.folders)
+            selection.bollard = selection.bollard && found.bollard
+            return selection
+        }
+        return Self(
+            folders: Discovery.cleanupFolders(existing ?? found.projectFolders),
+            bollard: found.bollard && (previouslyPaired ?? true))
+    }
+
+    /// An old opt-in must not override an unchecked box after Stop & Clear.
+    static func setWorktrees(_ enabled: Bool, in policy: inout TidyPolicy) {
+        for id in ["landed-agent-worktrees", "abandoned-agent-worktrees"] {
+            if enabled {
+                policy.modes[id] = .automatic
+            } else if policy.modes[id] == .automatic {
+                policy.modes[id] = .review
+            }
+        }
+    }
+}
+
 struct Onboarding: View {
-    @Environment(Studio.self) private var studio
+    @Environment(CleanupSession.self) private var session
     @Environment(Monitor.self) private var monitor
     @Environment(TidyModel.self) private var tidy
     @Environment(Permissions.self) private var permissions
     @AppStorage("tidy.onboarded") private var onboarded = false
     /// Saved, so onboarding resumes at Access when System Settings quits and reopens MUTX for Full Disk Access.
     @AppStorage("onboarding.step") private var step = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var began = false
     @State private var discovery: Discovery?
-    @State private var folders: [URL] = []
-    @State private var useBollard = true
-    @State private var background = true
-    @State private var login = true
-    @State private var automatic = true
+    @AppStorage("onboarding.selection") private var savedSelection: Data?
+    @State private var selection = SetupSelection()
+    @State private var finishing = false
+    @State private var folderWarning = false
+    @State private var problem: String?
+    @State private var background = false
+    @State private var automatic = false
     /// Finished agent worktrees are recoverable, so they run on their own only when the person turns this on.
-    @State private var worktrees = true
+    @State private var worktrees = false
     @State private var grace = 72
+    @State private var showApps = false
+    @State private var showSystemAccess = false
+    @State private var showRules = false
 
     private static let headlines = [
         (
-            "Clean up after\nyour agents.",
-            "MUTX finds what Codex, Claude Code and other tools leave behind, and tidies it with rules you can read. No AI, no account."
+            "Make room\nto build.",
+            "Check what’s taking up space. Clear everyday clutter, old builds and unused projects."
         ),
         (
-            "See the whole\ndisk.",
-            "Each permission is optional. MUTX tells you what you lose without it, and you can change any of them later in Settings."
+            "Choose your\naccess.",
+            "Every permission is optional. You can change these choices later in Settings."
         ),
         (
-            "Tidy on\nits own.",
-            "Rules act only on what they can prove is safe to remove. Files go to Trash and can be put back. Clean worktrees go to Trash too, and their branches stay in Git."
+            "Set your\nroutine.",
+            "Run cleanups yourself or let MUTX handle a few routine tasks. Restore items from Activity while they’re in Trash."
         ),
     ]
 
@@ -52,30 +87,40 @@ struct Onboarding: View {
                             default: automation
                             }
                         }
-                        .frame(maxWidth: 470, alignment: .leading)
+                        .frame(maxWidth: 620, alignment: .leading)
                         .padding(.horizontal, 44).padding(.top, 52).padding(.bottom, 24)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity)
                     }
+                    .id(step)
                     Line()
-                    footer.padding(.horizontal, 44).frame(height: 68)
+                    footer.frame(maxWidth: 620).padding(.horizontal, 44).frame(maxWidth: .infinity).frame(
+                        height: 68)
                 }
-                .background(Ink.paper)
+                .background(Ink.dashboard)
             }
         }
         .tint(Ink.orange)
+        .alert(
+            "Setup couldn’t finish",
+            isPresented: Binding(get: { problem != nil }, set: { if !$0 { problem = nil } })
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(problem ?? "")
+        }
         .task { begin() }
-        .task(id: step) { if step == 1 { await permissions.watch() } }
+        .task(id: step) { if step > 0 { await permissions.watch() } }
+        .onChange(of: selection) {
+            if discovery != nil && !onboarded { savedSelection = try? JSONEncoder().encode(selection) }
+        }
     }
 
     // MARK: Art and live readout
 
     private func art(width: CGFloat, height: CGFloat) -> some View {
-        let (title, detail) = Self.headlines[min(step, 2)]
+        let (title, detail) = Self.headlines[min(max(step, 0), 2)]
         return VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 9) {
-                Brand(size: 28)
-                Text("MUTX").font(.system(size: 20, weight: .bold)).tracking(1.5)
-            }
+            MUTXSignature(size: 30)
             Spacer()
             Text(title).font(.system(size: min(width * 0.1, 54), weight: .semibold)).tracking(-1.6)
                 .lineSpacing(-4).minimumScaleFactor(0.6)
@@ -86,7 +131,21 @@ struct Onboarding: View {
         .foregroundStyle(.white)
         .padding(.horizontal, min(width * 0.1, 52)).padding(.top, 52).padding(.bottom, 40)
         .frame(width: width, height: height, alignment: .leading)
-        .background { WelcomeArt() }.clipped()
+        .background {
+            ZStack(alignment: .topTrailing) {
+                Color(rgb: 0x18181A)
+                Vortex(power: Double(min(step, 2) + 1), ticks: false)
+                    .frame(width: width * 1.07, height: width * 1.07)
+                    .offset(x: width * 0.45, y: -width * 0.40)
+                    .animation(reduceMotion ? nil : .smooth(duration: 0.48), value: step)
+                LinearGradient(
+                    stops: [
+                        .init(color: .clear, location: 0),
+                        .init(color: Color(rgb: 0x18181A).opacity(0.14), location: 0.36),
+                        .init(color: Color(rgb: 0x18181A), location: 0.56),
+                    ], startPoint: .top, endPoint: .bottom)
+            }.frame(width: width, height: height, alignment: .topTrailing)
+        }.clipped()
     }
 
     /// The first measurement, filling in while the person reads.
@@ -94,19 +153,17 @@ struct Onboarding: View {
         let overview = tidy.overview
         return VStack(alignment: .leading, spacing: 9) {
             liveRow("Free on this Mac", tidy.free.map(Readout.size), busy: tidy.free == nil)
-            liveRow("Agent data", measured([.codex, .claude]), busy: monitor.active)
-            liveRow("Temporary files", measured([.temporary]), busy: monitor.active)
             liveRow(
-                "Ready to tidy", tidy.survey == nil ? nil : Readout.size(overview.total), busy: tidy.busy)
-            if let phase = monitor.phase ?? tidy.phase {
-                let count = monitor.progress.map { " · \($0.finished) of \($0.total)" } ?? ""
+                tidy.busy ? "Found so far" : "Quick estimate",
+                tidy.survey == nil ? nil : Readout.size(overview.total), busy: tidy.busy)
+            if let phase = tidy.phase {
+                let count = tidy.progress.map { " · \($0.completed) of \($0.total)" } ?? ""
                 Text(phase + "…" + count).font(.system(size: 11)).foregroundStyle(.white.opacity(0.55))
                     .lineLimit(1).truncationMode(.middle).monospacedDigit()
             }
         }
-        .padding(16).frame(maxWidth: 340, alignment: .leading)
-        .background(.white.opacity(0.07), in: .rect(cornerRadius: 14))
-        .overlay { RoundedRectangle(cornerRadius: 14).strokeBorder(.white.opacity(0.1)) }
+        .padding(.top, 16).frame(maxWidth: 340, alignment: .leading)
+        .overlay(alignment: .top) { Rectangle().fill(.white.opacity(0.16)).frame(height: 1) }
     }
 
     private func liveRow(_ title: String, _ value: String?, busy: Bool) -> some View {
@@ -125,92 +182,110 @@ struct Onboarding: View {
         }.font(.system(size: 13))
     }
 
-    /// Bytes measured so far in `groups`, growing as each location finishes. Nil until one has.
-    private func measured(_ groups: Set<StorageGroup>) -> String? {
-        guard let storage = monitor.storage else { return nil }
-        let rows = storage.rows.filter { groups.contains($0.group) && !storage.pending.contains($0.id) }
-        if rows.isEmpty && groups.contains(where: storage.isPending) { return nil }
-        return Readout.size(rows.reduce(Int64.zero) { $0 + $1.bytes })
-    }
-
     // MARK: Step 1
 
     private var found: some View {
         VStack(alignment: .leading, spacing: 26) {
             heading(
-                "Here’s what MUTX found", "Detected automatically. Remove anything you don’t want included.")
-            VStack(alignment: .leading, spacing: 10) {
-                SectionLabel("AGENTS")
-                if let discovery {
+                "Where to look",
+                "Scan app storage and developer folders for caches, logs and temporary files. Nothing moves during a scan."
+            )
+            if let discovery {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        SectionLabel("DEVELOPER FOLDERS · \(selection.folders.count)")
+                        Spacer()
+                        Button {
+                            addFolders()
+                        } label: {
+                            Label("Add folder…", systemImage: "plus")
+                        }
+                        .buttonStyle(.plain).foregroundStyle(Ink.orange)
+                    }
                     VStack(spacing: 0) {
-                        ForEach(discovery.harnesses) { harness in
+                        ForEach(selection.folders, id: \.self) { folder in
                             HStack(spacing: 11) {
-                                Image(systemName: harness.found ? "checkmark.circle.fill" : "circle.dashed")
-                                    .foregroundStyle(harness.found ? Ink.positive : Ink.faint)
-                                Text(harness.name).fontWeight(.medium)
-                                Text(harness.folder.shortPath).foregroundStyle(Ink.muted).font(
-                                    .system(size: 12))
+                                Image(systemName: "folder").foregroundStyle(Ink.muted)
+                                Text(folder.shortPath).lineLimit(1).truncationMode(.middle).help(folder.path)
                                 Spacer()
-                                Text(harness.found ? harnessSize(harness) : "Not installed")
-                                    .foregroundStyle(Ink.muted).monospacedDigit()
+                                Button {
+                                    selection.folders.removeAll { $0 == folder }
+                                } label: {
+                                    Image(systemName: "minus.circle").foregroundStyle(Ink.muted)
+                                }.buttonStyle(.plain).accessibilityLabel("Remove \(folder.lastPathComponent)")
                             }.frame(height: 34)
                         }
+                        if selection.folders.isEmpty {
+                            Text("Add a folder to include builds and worktrees.").foregroundStyle(Ink.muted)
+                                .frame(maxWidth: .infinity, alignment: .leading).frame(height: 34)
+                        }
                     }
-                } else {
-                    ProgressView().controlSize(.small)
+                    if folderWarning {
+                        Text("Choose a developer folder inside your home or drive.").font(.callout)
+                            .foregroundStyle(Ink.warning)
+                    }
                 }
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                SectionLabel("PROJECT FOLDERS")
-                Text("Worktree and build rules look only inside these folders.")
-                    .font(.system(size: 12)).foregroundStyle(Ink.muted)
-                VStack(spacing: 0) {
-                    ForEach(folders, id: \.self) { folder in
-                        HStack(spacing: 11) {
-                            Image(systemName: "folder").foregroundStyle(Ink.muted)
-                            Text(folder.shortPath).lineLimit(1).truncationMode(.middle).help(folder.path)
+                let installed = discovery.harnesses.filter(\.found)
+                if !installed.isEmpty {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Line()
+                        DisclosureGroup(isExpanded: $showApps) {
+                            ForEach(installed) { app in
+                                HStack(spacing: 10) {
+                                    Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(Ink.orange)
+                                    Text(app.name).fontWeight(.medium)
+                                    Text(app.folder.shortPath).font(.system(size: 12)).foregroundStyle(
+                                        Ink.muted)
+                                    Spacer()
+                                    if let size = harnessSize(app) { Text(size).monospacedDigit() }
+                                }.frame(height: 32)
+                            }
+                        } label: {
+                            HStack {
+                                SectionLabel("APP STORAGE")
+                                Spacer()
+                                Text(installed.map(\.name).joined(separator: ", "))
+                                    .lineLimit(1).truncationMode(.tail).foregroundStyle(Ink.muted)
+                            }
+                        }
+                    }
+                }
+                VStack(alignment: .leading, spacing: 10) {
+                    Line()
+                    SectionLabel("BOLLARD · OPTIONAL").padding(.top, 9)
+                    if discovery.bollard {
+                        Toggle(isOn: $selection.bollard) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Protect active folders with Bollard").fontWeight(.medium)
+                                Text("Bollard shows what’s running. MUTX skips folders it flags as busy.")
+                                    .font(.system(size: 12)).foregroundStyle(Ink.muted)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }.toggleStyle(.switch)
+                    } else {
+                        HStack(alignment: .firstTextBaseline) {
+                            Text("Bollard shows what’s running so MUTX can skip active folders.")
+                                .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
                             Spacer()
-                            Button {
-                                folders.removeAll { $0 == folder }
-                            } label: {
-                                Image(systemName: "minus.circle").foregroundStyle(Ink.muted)
-                            }.buttonStyle(.plain).accessibilityLabel("Remove \(folder.lastPathComponent)")
-                        }.frame(height: 34)
-                    }
-                    if folders.isEmpty && discovery != nil {
-                        Text("No project folders found in the usual places.").foregroundStyle(Ink.muted)
-                            .frame(maxWidth: .infinity, alignment: .leading).frame(height: 34)
+                            Link("Get Bollard", destination: URL(string: "https://getbollard.pages.dev/")!)
+                                .buttonStyle(.plain).foregroundStyle(Ink.muted)
+                        }
                     }
                 }
-                Button("Add Folder…") { addFolders() }
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                SectionLabel("BOLLARD")
-                if discovery?.bollard == true {
-                    Toggle(isOn: $useBollard) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Use Bollard to see what’s running").fontWeight(.medium)
-                            Text("MUTX skips any project where a server or agent is still at work.")
-                                .font(.system(size: 12)).foregroundStyle(Ink.muted)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                    }.toggleStyle(.switch)
-                } else {
-                    HStack(alignment: .firstTextBaseline) {
-                        Text("Bollard shows what’s running. MUTX uses it to leave active projects alone.")
-                            .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
-                        Spacer()
-                        Link("Get Bollard", destination: URL(string: "https://getbollard.pages.dev/")!)
-                    }
+            } else {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Looking for developer folders…").foregroundStyle(Ink.muted)
                 }
             }
         }
     }
 
-    private func harnessSize(_ harness: Discovery.Harness) -> String {
+    private func harnessSize(_ harness: Discovery.Harness) -> String? {
         let group: StorageGroup? =
             harness.name == "Codex" ? .codex : harness.name == "Claude Code" ? .claude : nil
-        guard let group else { return "Found" }
-        guard let storage = monitor.storage else { return monitor.active ? "Measuring…" : "Found" }
+        guard let group else { return nil }
+        guard let storage = monitor.storage else { return monitor.active ? "Measuring…" : nil }
         let rows = storage.rows.filter { $0.group == group && !storage.pending.contains($0.id) }
         let bytes = Readout.size(rows.reduce(Int64.zero) { $0 + $1.bytes })
         guard storage.isPending(group) else { return bytes }
@@ -222,53 +297,47 @@ struct Onboarding: View {
     private var access: some View {
         VStack(alignment: .leading, spacing: 26) {
             heading(
-                "Let MUTX see everything",
-                "Grant these once. MUTX notices each change. If macOS offers to quit and reopen MUTX, accept and you’ll be back here."
+                "Permissions",
+                "If macOS asks you to reopen MUTX, you’ll return here."
             )
             VStack(spacing: 0) {
                 PermissionRow(
                     icon: "externaldrive.badge.checkmark", title: "Full Disk Access",
                     detail:
-                        "Lets Coverage measure all of your home folder, including Desktop, Documents and other apps’ data, without a prompt for each.",
-                    without: "Without it, MUTX skips those folders and lists them as unreadable.",
+                        "Measure your home folder, including Desktop, Documents and app data.",
+                    without: "Restricted folders are skipped without access.",
                     state: permissions.fullDisk == .granted ? .done("Allowed") : .action("Open Settings")
                 ) { FullDiskAccess.openSettings() }
                 Line()
                 PermissionRow(
                     icon: "bell.badge", title: "Notifications",
-                    detail: "Tells you when the disk runs low and what a scheduled tidy reclaimed.",
-                    without: "Without them, you’ll only see this in the menu bar.",
+                    detail: "See low-space alerts and scheduled cleanup results.",
+                    without: "Otherwise, check the menu bar.",
                     state: permissions.notificationsAllowed
                         ? .done("Allowed")
                         : .action(permissions.notifications == .denied ? "Open Settings" : "Allow")
                 ) { Task { await permissions.requestNotifications() } }
                 Line()
                 PermissionRow(
-                    icon: "clock.arrow.circlepath", title: "Tidy every hour",
-                    detail: "A small background task runs the rules even when MUTX is closed.",
-                    without: "Without it, nothing is tidied unless you click Tidy Now.",
-                    state: permissions.background == .requiresApproval
-                        ? .action("Approve in Login Items")
-                        : permissions.background == .enabled ? .done("On") : .toggle($background)
-                ) { SMAppService.openSystemSettingsLoginItems() }
-                Line()
-                PermissionRow(
                     icon: "power", title: "Open at login",
-                    detail: "Keeps free space and the last tidy in your menu bar.",
-                    without: "Without it, open MUTX yourself after a restart.",
+                    detail: "Show free space and recent cleanups in the menu bar.",
+                    without: "Otherwise, open MUTX yourself after login.",
                     state: permissions.login == .requiresApproval
                         ? .action("Approve in Login Items")
-                        : permissions.login == .enabled ? .done("On") : .toggle($login)
+                        : permissions.login == .enabled ? .done("On") : .toggle($selection.login)
                 ) { SMAppService.openSystemSettingsLoginItems() }
                 Line()
-                SystemAccessRows()
+                DisclosureGroup("System folders and file activity", isExpanded: $showSystemAccess) {
+                    if showSystemAccess { SystemAccessRows() }
+                }
+                .font(.system(size: 13, weight: .medium)).padding(.top, 13)
             }
             if let problem = permissions.problem {
                 ReportMessage(message: problem, icon: "exclamationmark.triangle")
             }
             ReportMessage(
                 message:
-                    "MUTX never asks for Desktop, Documents or Downloads. iCloud folders stay off limits.",
+                    "Personal files require a separate review in MOAB. Cloud files stay put.",
                 icon: "lock")
         }
     }
@@ -278,84 +347,103 @@ struct Onboarding: View {
     private var automation: some View {
         let rules = TidyEngine.rules
         let automaticRules = automaticRules
-        let scheduled = background
+        let scheduled = background || permissions.background == .enabled
         return VStack(alignment: .leading, spacing: 24) {
             heading(
-                "Tidy automatically",
-                (scheduled
-                    ? "Every hour MUTX runs these rules and moves what qualifies to Trash."
-                    : "No hourly schedule is on, so these rules run only when you click Tidy Now or an agent runs mutx --tidy.")
-                    + " It skips anything in use, protected or changed since it was checked."
+                "Automatic cleanup",
+                scheduled
+                    ? "Choose what hourly runs can clean up. Review items always need your approval."
+                    : "Leave this off to run cleanups yourself."
             )
             Toggle(isOn: $automatic) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Tidy automatically").font(.system(size: 14, weight: .semibold))
+                    Text("Allow automatic rules").font(.system(size: 14, weight: .semibold))
                     Text(
                         automatic
-                            ? "On. You can pause it any time in the Tidy section." : "Off. MUTX only suggests."
+                            ? "Allow approved rules to run without asking. Some tools clear their caches permanently."
+                            : "Only you can start a cleanup."
                     )
                     .font(.system(size: 12)).foregroundStyle(Ink.muted)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            .toggleStyle(.switch).padding(14).background(Ink.panel, in: .rect(cornerRadius: 12))
-            Toggle(isOn: $worktrees) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Also remove finished agent worktrees").font(.system(size: 14, weight: .semibold))
-                    Text(
-                        "Clean checkouts agents left behind: a day after their work lands, or a week after they go "
-                            + "quiet. Their branches stay in Git, and each goes to Trash first."
-                    )
-                    .font(.system(size: 12)).foregroundStyle(Ink.muted).fixedSize(
-                        horizontal: false, vertical: true)
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .toggleStyle(.switch).padding(14).background(Ink.panel, in: .rect(cornerRadius: 12))
-            .disabled(!automatic)
-            VStack(alignment: .leading, spacing: 10) {
-                SectionLabel("RULES THAT RUN ON THEIR OWN")
-                if automaticRules.isEmpty {
-                    Text(
-                        "None in this build yet. Rules added later only suggest until you set them to Automatic."
-                    )
-                    .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
-                } else {
-                    VStack(spacing: 0) {
-                        ForEach(automaticRules, id: \.id) { rule in
-                            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                                Image(systemName: rule.group.symbol).foregroundStyle(Ink.muted).frame(width: 18)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(rule.title).fontWeight(.medium)
-                                    Text(rule.summary).font(.system(size: 12)).foregroundStyle(Ink.muted)
-                                        .fixedSize(horizontal: false, vertical: true)
+            .toggleStyle(.switch)
+            if automatic {
+                Line()
+                PermissionRow(
+                    icon: "clock.arrow.circlepath", title: "Hourly cleanup",
+                    detail: "Run approved rules once an hour, even when MUTX is closed.",
+                    without: "Otherwise, only a manual or command-line request starts cleanup.",
+                    state: permissions.background == .requiresApproval
+                        ? .action("Approve in Login Items")
+                        : permissions.background == .enabled ? .done("On") : .toggle($background)
+                ) { SMAppService.openSystemSettingsLoginItems() }
+                Line()
+                Toggle(isOn: $worktrees) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Also remove finished agent worktrees").font(.system(size: 14, weight: .semibold))
+                        Text(
+                            "Move clean worktrees to Trash a day after merge or a week after last use. Their branches stay in Git."
+                        )
+                        .font(.system(size: 12)).foregroundStyle(Ink.muted).fixedSize(
+                            horizontal: false, vertical: true)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .toggleStyle(.switch)
+                Line()
+                DisclosureGroup(isExpanded: $showRules) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if automaticRules.isEmpty {
+                            Text(
+                                "None in this build yet. Rules added later only suggest until you set them to Automatic."
+                            )
+                            .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            VStack(spacing: 0) {
+                                ForEach(automaticRules, id: \.id) { rule in
+                                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                        Image(systemName: rule.group.symbol).foregroundStyle(Ink.muted).frame(
+                                            width: 18)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(rule.title).fontWeight(.medium)
+                                            Text(rule.summary).font(.system(size: 12)).foregroundStyle(
+                                                Ink.muted
+                                            )
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        }
+                                        Spacer()
+                                        Text(
+                                            "after \(TidyFormat.hours(tidy.policy.hours[rule.id] ?? rule.defaultHours))"
+                                        )
+                                        .font(.system(size: 12)).foregroundStyle(Ink.muted)
+                                    }.padding(.vertical, 7)
                                 }
-                                Spacer()
-                                Text(
-                                    "after \(TidyFormat.hours(tidy.policy.hours[rule.id] ?? rule.defaultHours))"
-                                )
-                                .font(.system(size: 12)).foregroundStyle(Ink.muted)
-                            }.padding(.vertical, 7)
+                            }
                         }
-                    }
+                        let reviewCount = rules.count - automaticRules.count
+                        if reviewCount > 0 {
+                            Text(
+                                "\(reviewCount) more \(reviewCount == 1 ? "rule" : "rules") only suggest. You confirm those yourself."
+                            ).font(.system(size: 12)).foregroundStyle(Ink.muted)
+                        }
+                    }.padding(.top, 10)
+                } label: {
+                    Text("Review \(automaticRules.count) automatic rules").fontWeight(.medium)
                 }
-                let reviewCount = rules.count - automaticRules.count
-                if reviewCount > 0 {
-                    Text(
-                        "\(reviewCount) more \(reviewCount == 1 ? "rule" : "rules") only suggest. You confirm those yourself."
-                    ).font(.system(size: 12)).foregroundStyle(Ink.muted)
+                Picker("Keep automatic cleanups in Trash", selection: $grace) {
+                    Text("1 day").tag(24)
+                    Text("3 days").tag(72)
+                    Text("1 week").tag(168)
+                    Text("Until I empty it").tag(0)
                 }
+                .pickerStyle(.menu).fixedSize()
+                Text(
+                    grace == 0
+                        ? "Items stay in Trash until you empty it."
+                        : "After this period, MUTX can permanently delete items it moved automatically."
+                ).font(.system(size: 12)).foregroundStyle(Ink.muted).padding(.top, -14)
+            } else {
+                ReportMessage(message: "Hourly cleanup is off. Turn it on anytime in Settings.", icon: "clock")
             }
-            Picker("Keep in Trash", selection: $grace) {
-                Text("1 day").tag(24)
-                Text("3 days").tag(72)
-                Text("1 week").tag(168)
-                Text("Until I empty it").tag(0)
-            }
-            .pickerStyle(.menu).fixedSize()
-            Text(
-                grace == 0
-                    ? "Tidied items stay in Trash until you empty it."
-                    : "After that, MUTX empties only the items it moved itself."
-            ).font(.system(size: 12)).foregroundStyle(Ink.muted).padding(.top, -14)
         }
     }
 
@@ -369,85 +457,87 @@ struct Onboarding: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 14) {
-            HStack(spacing: 6) {
-                ForEach(0..<3, id: \.self) { index in
-                    Capsule().fill(index == step ? Ink.orange : Ink.line)
-                        .frame(width: index == step ? 18 : 6, height: 6)
-                }
+        HStack(spacing: 18) {
+            if step == 0 {
+                Label("Manual cleanup", systemImage: "hand.raised").font(.callout).foregroundStyle(Ink.muted)
+            } else {
+                Button("Back") { step -= 1 }.buttonStyle(.plain)
             }
-            .animation(.snappy(duration: 0.2), value: step).accessibilityLabel("Step \(step + 1) of 3")
-            Spacer()
-            if step > 0 {
-                Button("Back") { step -= 1 }.buttonStyle(.plain).foregroundStyle(Ink.muted)
+            Spacer(minLength: 0)
+            if step == 0 {
+                Button("Customize…") {
+                    savedSelection = try? JSONEncoder().encode(selection)
+                    step = 1
+                }.buttonStyle(.plain).help("Optional permissions and automatic cleanup")
             }
-            Button(step >= 2 ? "Start MUTX" : "Continue") {
-                if step == 1 { Task { await applyBackground() } }
-                if step >= 2 { finish() } else { step += 1 }
+            Button(step == 0 ? "Scan my Mac" : step == 1 ? "Continue" : "Start MUTX") {
+                if step == 1 { step = 2 } else { Task { await finish() } }
             }
             .buttonStyle(PrimaryAction(emphasized: true)).keyboardShortcut(.defaultAction)
         }
+        .disabled(discovery == nil || finishing)
     }
 
     // MARK: Actions
 
     private var automaticRules: [any TidyRule] {
-        TidyEngine.rules.filter {
-            tidy.policy.mode(for: $0) == .automatic
-                || automatic && worktrees && Self.worktreeRules.contains($0.id)
-        }
+        var policy = tidy.policy
+        SetupSelection.setWorktrees(automatic && worktrees, in: &policy)
+        return TidyEngine.rules.filter { policy.mode(for: $0) == .automatic }
     }
 
-    static let worktreeRules: Set = ["landed-agent-worktrees", "abandoned-agent-worktrees"]
-
-    /// Detects everything once. Suggested folders are only surveyed here; they're saved when the person finishes.
     private func begin() {
         guard !began else { return }
         began = true
+        if !(0...2).contains(step) || savedSelection == nil { step = 0 }
         let home = FileManager.default.homeDirectoryForCurrentUser
-        Task { await permissions.refresh() }
         Task {
             let found = await Task.detached(priority: .userInitiated) { Discovery.scan(home: home) }.value
+            let existing = UserDefaults.standard.object(forKey: "workspace.roots") == nil ? nil : session.roots
+            selection = SetupSelection.resume(
+                saved: savedSelection, existing: existing, found: found,
+                previouslyPaired: monitor.options?.bollard)
             discovery = found
-            useBollard = found.bollard
-            var seen = Set<String>()
-            folders = (studio.catalog.roots + found.projectFolders).filter {
-                seen.insert(Discovery.identity($0)).inserted
-            }
-            if monitor.options == nil {
-                var options = MonitorOptions()
-                options.bollard = found.bollard
-                monitor.configure(options)
-            }
-            tidy.refresh(projectFolders: folders)
+            tidy.surveyIfDue()
         }
     }
 
-    private func applyBackground() async {
-        await permissions.setLogin(login)
-        await permissions.setBackground(background)
-    }
-
-    private func finish() {
-        tidy.acknowledge(automaticRules)
-        tidy.update {
-            $0.automatic = automatic
-            $0.graceHours = grace
-            if automatic && worktrees {
-                for id in Self.worktreeRules { $0.modes[id] = .automatic }
+    private func finish() async {
+        guard !finishing, discovery != nil else { return }
+        finishing = true
+        defer { finishing = false }
+        let customized = step == 2
+        let unattended = customized && automatic
+        // The first screen covers Sweep. Scheduling still requires the separate opt-in.
+        let ids = automaticRules.filter { unattended || NukeLevel.sweep.includes($0.id) }.map(\.id)
+        session.setRoots(selection.folders)
+        let saved = tidy.update { policy in
+            policy.automatic = unattended
+            if unattended { policy.graceHours = grace }
+            SetupSelection.setWorktrees(unattended && worktrees, in: &policy)
+            policy.consented = Array(Set(policy.consented).union(ids)).sorted()
+        }
+        guard saved else { problem = tidy.notice; return }
+        if customized {
+            if selection.login {
+                await permissions.setLogin(true)
+                if let error = permissions.problem { problem = error; return }
+            }
+            if unattended && background {
+                await permissions.setBackground(true)
+                if let error = permissions.problem { problem = error; return }
             }
         }
         var options = monitor.options ?? MonitorOptions()
-        options.bollard = useBollard && discovery?.bollard == true
-        options.alerts = permissions.notificationsAllowed
+        options.bollard = selection.bollard
+        options.alerts = customized && permissions.notificationsAllowed
         options.menuBar = true
         monitor.configure(options)
-        if folders != studio.catalog.roots {
-            studio.catalog.configure(folders, github: studio.catalog.connected)
-        }
-        studio.section = .tidy
+        session.section = .tidy
         step = 0
+        savedSelection = nil
         onboarded = true
+        tidy.surveyIfDue()
     }
 
     private func addFolders() {
@@ -457,13 +547,9 @@ struct Onboarding: View {
         panel.allowsMultipleSelection = true
         panel.prompt = "Add"
         guard panel.runModal() == .OK else { return }
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        for url in panel.urls where !Discovery.contains(folders, url) {
-            guard url.pathComponents.count > 2, !home.pathComponents.starts(with: url.pathComponents) else {
-                continue
-            }
-            folders.append(url)
-        }
+        let valid = panel.urls.filter(Discovery.canAdd)
+        folderWarning = valid.count != panel.urls.count
+        selection.folders = Discovery.cleanupFolders(selection.folders + valid)
     }
 }
 

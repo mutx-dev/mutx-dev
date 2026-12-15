@@ -361,7 +361,8 @@ package final class SharedIndex: @unchecked Sendable {
 enum SharedLayout {
     static let magicValue = UInt64(
         littleEndian: Array("MUTXSHIX".utf8).withUnsafeBytes { $0.load(as: UInt64.self) })
-    static let versionValue: UInt32 = 1
+    // An older resident indexer cannot vouch for the new keep flags.
+    static let versionValue: UInt32 = 2
     static let page = 16_384
     static let line = 128
     static let headerSize = page

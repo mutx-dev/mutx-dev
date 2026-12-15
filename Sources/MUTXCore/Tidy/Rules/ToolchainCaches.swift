@@ -24,10 +24,13 @@ struct CacheTool: Sendable {
         Self(
             owner: "uv", title: "Prune the uv cache", cache: ".cache/uv",
             candidates: ["/opt/homebrew/bin/uv", "~/.local/bin/uv"], arguments: ["cache", "prune"],
+            environment: ["UV_CACHE_DIR": "~/.cache/uv"],
             detail: "uv cache prune removes entries no environment uses. uv downloads them again when needed."),
         Self(
             owner: "npm", title: "Prune the npm cache", cache: ".npm/_cacache",
             candidates: ["/opt/homebrew/bin/npm", "/usr/local/bin/npm"], arguments: ["cache", "verify"],
+            // npm appends _cacache to its configured cache root. Don't let a user's .npmrc redirect the check.
+            environment: ["npm_config_cache": "~/.npm"],
             detail:
                 "npm cache verify removes unreferenced and corrupt data. npm downloads packages again when needed."
         ),
@@ -153,17 +156,17 @@ struct CacheToolRule: TidyRule, TidyActionKinds {
     }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        tools.compactMap { try? evaluate($0, context: context, measure: true) }
+        tools.compactMap { try? evaluate($0, context: context) }
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
         guard finding.rule == id, let tool = tools.first(where: { $0.owner == finding.owner }) else {
             throw Failure("This finding belongs to another rule.")
         }
-        try Toolchain.confirm(try evaluate(tool, context: context, measure: false), matches: finding)
+        try Toolchain.confirm(try evaluate(tool, context: context), matches: finding)
     }
 
-    func evaluate(_ tool: CacheTool, context: TidyContext, measure: Bool) throws -> TidyFinding {
+    func evaluate(_ tool: CacheTool, context: TidyContext) throws -> TidyFinding {
         guard !context.liveness.running(tool.users) else { throw Failure("\(tool.owner) is running.") }
         let action: TidyAction
         if tool.candidates.isEmpty {
@@ -184,7 +187,7 @@ struct CacheToolRule: TidyRule, TidyActionKinds {
             return finding
         }
         try Toolchain.check(cache, context)
-        let stats = measure ? TreeStats.measure(cache, deadline: Date().addingTimeInterval(20)) : TreeStats()
+        let stats = try TreeStats.forRemoval(cache)
         return TidyFinding(
             rule: id, path: cache.path, title: tool.title, detail: tool.detail, bytes: stats.bytes,
             lastActivity: stats.newest, owner: tool.owner, action: action,

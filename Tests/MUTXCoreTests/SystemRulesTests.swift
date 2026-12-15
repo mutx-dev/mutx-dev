@@ -96,6 +96,22 @@ struct SystemRulesTests {
         }
     }
 
+    @Test func systemActionsRequireReviewEvenForOldExplicitAutomaticPolicies() {
+        var policy = TidyPolicy()
+        policy.automatic = true
+        let rules = TidyEngine.systemRules.compactMap { $0 as? SystemCleanupRule }
+        #expect(!rules.isEmpty)
+        for rule in rules {
+            policy.modes[rule.id] = .automatic
+            policy.consented.append(rule.id)
+            #expect(!rule.permitsAutomatic)
+            #expect(policy.mode(for: rule) == .review)
+            #expect(policy.unattendedMode(for: rule) == .review)
+            policy.modes[rule.id] = .off
+            #expect(policy.mode(for: rule) == .off)
+        }
+    }
+
     @Test func systemRulesFindNothingWhileTheHelperIsOff() async throws {
         let f = try Fixture()
         f.helper.update { $0.available = false }

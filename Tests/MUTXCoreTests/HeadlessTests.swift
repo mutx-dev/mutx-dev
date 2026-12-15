@@ -165,6 +165,11 @@ struct HeadlessTests {
     // MARK: Arguments
 
     @Test func argumentsParseStrictlyAndLeaveAppLaunchesAlone() throws {
+        #expect(!Headless.requestsCommand(["-appearance", "light"]))
+        #expect(Headless.requestsCommand(["--sample"]))
+        #expect(throws: Failure.self) { try Headless.parse(["--sample"]) }
+        #expect(Headless.requestsCommand(["--sample", "--tidy"]))
+        #expect(Headless.requestsCommand(["--status"]))
         #expect(try Headless.parse([]) == nil)
         #expect(try Headless.parse(["-NSDocumentRevisionsDebugMode", "YES"]) == nil)
         #expect(try Headless.parse(["-h"]) == .help)
@@ -179,6 +184,13 @@ struct HeadlessTests {
             try Headless.parse(["--apply", "0123456789abcdef", "--json"])
                 == .apply("0123456789abcdef", json: true))
         #expect(try Headless.parse(["--tidy"]) == .tidy(.cli, scope: nil, json: false))
+        #expect(try Headless.parse(["--recovery"]) == .recovery(nil, json: false))
+        #expect(try Headless.parse(["--recovery", "--json"]) == .recovery(nil, json: true))
+        #expect(try Headless.parse(["--recovery", "run-1", "--json"]) == .recovery("run-1", json: true))
+        #expect(try Headless.parse(["--undo", "run-1"]) == .undo("run-1", json: false))
+        #expect(
+            try Headless.parse(["--undo", "run-1", "--json", "--entry", "abc"])
+                == .undo("run-1", entry: "abc", json: true))
         #expect(
             try Headless.parse(["--tidy", "--trigger", "hook", "--scope", "/p"])
                 == .tidy(.hook, scope: "/p", json: false))
@@ -211,6 +223,8 @@ struct HeadlessTests {
             try Headless.parse(["--forget-corrections", "scratch", "--json"])
                 == .forgetCorrections("scratch", json: true))
         for invalid in [
+            ["--recovery", "one", "two"], ["--recovery", "--entry", "one"],
+            ["--undo", "run-1", "--entry"], ["--undo", "run-1", "--entry", "a", "--entry", "b"],
             ["--tidy", "--trigger", "mcp"], ["--tidy", "--trigger", "manual"], ["--apply"],
             ["--apply", "--json"],
             ["--status", "--rule", "x"], ["--plan", "--scope", "/a", "--scope", "/b"], ["--frobnicate"],
@@ -348,6 +362,33 @@ struct HeadlessTests {
 
     // MARK: Plans
 
+    @Test func reportsStayInListingsAndOutOfFreshAndCachedPlans() async throws {
+        let fixture = try Fixture()
+        var environment = fixture.environment
+        let context = await environment.context()
+        let kept = TidyFinding(
+            rule: "checkouts", path: fixture.scratch.path, title: "Work",
+            detail: "Local edits", bytes: 50_000, lastActivity: nil, owner: "Dot",
+            action: .report, fingerprint: "fixture")
+        let survey = TidySurvey(
+            date: context.now,
+            outcomes: [
+                .init(rule: "checkouts", findings: [kept], problem: nil, seconds: 0)
+            ], liveness: context.liveness.summary)
+        environment.saved = { survey }
+        environment.survey = { _, _ in survey }
+        let tidier = Tidier(environment: environment)
+        #expect(await tidier.worktrees().text.contains(fixture.scratch.path))
+        for cached in [false, true] {
+            let report = await tidier.plan(rules: [], scope: nil, creator: .cli, cached: cached)
+            let result = try object(report)
+            #expect(report.code == HeadlessReport.nothing)
+            #expect(result["plan"] is NSNull)
+            #expect(result["bytes"] as? Int == 0)
+            #expect(result["freeable"] as? Int == 0)
+        }
+    }
+
     @Test func plansRoundTripExpireAndRejectTampering() throws {
         let fixture = try Fixture()
         let plan = TidyPlan(findings: fixture.findings, created: fixture.now)
@@ -447,6 +488,19 @@ struct HeadlessTests {
         let whole = await fixture.tidier.plan(rules: [], scope: nil, creator: .script)
         #expect(try object(whole)["creator"] as? String == "script")
         #expect(TidyStatus.read(from: fixture.support)?.pending.items == 3)
+    }
+
+    @Test func confirmationListsEveryItemWhenAutomaticIsOff() async throws {
+        let fixture = try Fixture(automatic: false)
+        let report = await fixture.tidier.plan(rules: [], scope: nil, creator: .cli)
+        let id = try #require(try object(report)["plan"] as? String)
+        #expect(await fixture.tidier.apply(id, by: .commandLine).code == HeadlessReport.refused)
+        fixture.attended = true
+        #expect(await fixture.tidier.apply(id, by: .commandLine).code == HeadlessReport.refused)
+        let prompt = try #require(fixture.calls.prompts.last)
+        #expect(prompt.contains("checkouts") && prompt.contains(".build"))
+        #expect(fixture.calls.applied.isEmpty)
+        #expect(fixture.calls.approved.isEmpty)
     }
 
     @Test func onlyPeopleApproveReviewFindings() async throws {
@@ -583,6 +637,160 @@ struct HeadlessTests {
         #expect(fixture.calls.restored == ["/x/one"])
     }
 
+    @Test func recoveryOnlyReadsReceiptsAndMCPCanRestoreOneExactEntry() async throws {
+        let fixture = try Fixture()
+        #expect(await fixture.tidier.recovery().code == HeadlessReport.nothing)
+        var run = TidyRun(id: "run-a", trigger: .manual, started: fixture.now)
+        let revision = String(repeating: "a", count: 40)
+        let tree = TidyEntry.Worktree(common: "/workspace/app/.git", head: revision, branch: nil)
+        run.entries = [
+            TidyEntry(
+                id: "one", run: run.id, rule: "idle-dependencies", original: "/project/node_modules",
+                trashed: "/Trash/one", bytes: 42, date: fixture.now, state: .trashed, restore: "never-echo"),
+            TidyEntry(
+                id: "two", run: run.id, rule: "scratch", original: "/scratch", trashed: "/Trash/two",
+                bytes: 4, date: fixture.now, state: .trashed, restore: nil),
+            TidyEntry(
+                id: "three", run: run.id, rule: "landed-agent-worktrees", original: "/workspace/old",
+                trashed: "/Trash/gone", bytes: 17, date: fixture.now, state: .purged,
+                restore: "never-echo", worktree: tree),
+            TidyEntry(
+                id: "four", run: run.id, rule: "toolchain", original: "/bin/tool never-echo",
+                trashed: nil, bytes: 1, date: fixture.now, state: .removed, restore: nil),
+        ]
+        let history = TidyRun(id: "old", trigger: .hook, started: fixture.now)
+        fixture.runs = [run, history]
+        var environment = fixture.environment
+        environment.undoable = { _ in ["one", "two"] }
+        let tidier = Tidier(environment: environment)
+        let report = await tidier.recovery()
+        let runs = try #require(try object(report)["runs"] as? [[String: Any]])
+        #expect(runs.count == 1 && runs.first?["run"] as? String == run.id)
+        let entries = try #require(runs.first?["entries"] as? [[String: Any]])
+        #expect(entries.count == 4)
+        #expect(entries[0]["undoable"] as? Bool == true)
+        #expect(entries[0]["undo"] as? [String] == ["mutx", "--undo", run.id, "--entry", "one"])
+        #expect(entries[2]["undoable"] as? Bool == false && entries[2]["undo"] is NSNull)
+        let saved = try #require(entries[2]["worktree"] as? [String: Any])
+        #expect(saved["head"] as? String == revision && saved["branch"] is NSNull)
+        #expect(saved["common"] as? String == tree.common && entries[3]["path"] is NSNull)
+        #expect(!report.json.contains("never-echo") && !report.text.contains("never-echo"))
+        #expect(await tidier.recovery("no-such-run").code == HeadlessReport.error)
+        #expect(await tidier.recovery(history.id).code == HeadlessReport.nothing)
+        let response = await MCPServer.call("recovery", ["run_id": run.id], tidier)
+        let text = try #require((response["content"] as? [[String: Any]])?.first?["text"] as? String)
+        #expect(text == report.json && response["isError"] as? Bool == false)
+        #expect(fixture.calls.contexts == 0 && fixture.calls.surveyed.isEmpty && fixture.calls.restored.isEmpty)
+        let invalid = await MCPServer.call("recovery", ["run_id": false], tidier)
+        #expect(invalid["isError"] as? Bool == true)
+        let blanket = await MCPServer.call("tidy_undo", ["run_id": run.id], tidier)
+        #expect(blanket["isError"] as? Bool == true)
+        let missing = await MCPServer.call("tidy_undo", ["run_id": run.id, "entry_id": "unknown"], tidier)
+        #expect(missing["isError"] as? Bool == true)
+        #expect(await tidier.undo(run.id, entry: "three").code == HeadlessReport.nothing)
+        #expect(fixture.calls.restored.isEmpty)
+        let selected = await MCPServer.call("tidy_undo", ["run_id": run.id, "entry_id": "two"], tidier)
+        #expect(selected["isError"] as? Bool == false && fixture.calls.restored == ["/scratch"])
+        #expect(await tidier.undo(run.id, entry: "one").code == HeadlessReport.done)
+        #expect(fixture.calls.restored == ["/scratch", "/project/node_modules"])
+    }
+
+    @Test func recoveryGivesDeveloperRebuildStepsWithoutReadingProjectsOrReceiptCommands() async throws {
+        let fixture = try Fixture()
+        var run = TidyRun(id: "dev", trigger: .manual, started: fixture.now)
+        func receipt(_ rule: String, _ path: String, tree: TidyEntry.Worktree? = nil) -> TidyEntry {
+            TidyEntry(
+                id: path, run: "dev", rule: rule, original: path, trashed: "/Trash/absent", bytes: 42,
+                date: fixture.now, state: .trashed, restore: "do-not-run", worktree: tree)
+        }
+        let tree = TidyEntry.Worktree(
+            common: "/code/main/.git", head: String(repeating: "a", count: 40), branch: "experiment")
+        run.entries = [
+            receipt("developer-outputs", "/code/app/src/__pycache__"),
+            receipt("developer-caches", "/home/user/.npm/_cacache"),
+            receipt("developer-caches", "/home/user/Library/Caches/Chromium/Default/Cache"),
+            receipt("developer-caches", "/home/user/Library/Caches/new-tool"),
+            receipt("developer-worktrees", "/code/test", tree: tree),
+        ]
+        fixture.runs = [run]
+        let report = await fixture.tidier.recovery()
+        let runs = try #require(try object(report)["runs"] as? [[String: Any]])
+        let entries = try #require(runs.first?["entries"] as? [[String: Any]])
+        let steps = entries.compactMap { $0["recreate"] as? [String: Any] }
+        #expect(
+            steps.compactMap { $0["kind"] as? String } == [
+                "developer-output", "cache", "cache", "cache", "linked-worktree",
+            ])
+        #expect(steps.allSatisfy { ($0["steps"] as? [String])?.isEmpty == false })
+        #expect(report.text.contains("Python") && report.text.contains("npm"))
+        #expect(report.text.contains("web assets") && report.text.contains("owning tool"))
+        #expect(report.text.contains("branch") && report.text.contains("recorded commit"))
+        #expect(!report.text.contains("do-not-run") && !report.json.contains("do-not-run"))
+        #expect(fixture.calls.contexts == 0 && fixture.calls.surveyed.isEmpty && fixture.calls.restored.isEmpty)
+    }
+
+    @Test func recoveryChecksTheTrashIdentityAndKeepsTheVerifiedRevisionAfterRemoval() async throws {
+        let fixture = try TidyFixture()
+        let project = try fixture.folder("home/project")
+        _ = try fixture.file("home/project/README")
+        let rule = StubRule(id: "verified-github-checkouts", safety: .irreplaceable)
+        let revision = String(repeating: "b", count: 40)
+        let finding = try fixture.finding(
+            project, rule: rule.id, action: TidyAction(.trash, ["octo", "project", "main", revision]))
+        let executor = fixture.executor([rule])
+        let run = await executor.apply(
+            TidyPlan(findings: [finding], created: Date()), trigger: .manual, context: fixture.context())
+        let entry = try #require(run.entries.first)
+        let target = URL(filePath: try #require(entry.trashed))
+        let receipt = TidyEntry.Repository(owner: "octo", name: "project", branch: "main", head: revision)
+        #expect(entry.repository == receipt)
+        let journal = TidyJournal(directory: fixture.support)
+        #expect(await journal.runs().first?.entries.first?.repository == receipt)
+        #expect(await journal.undoable([entry]) == [entry.id])
+        let support = fixture.support.appending(path: "journal.jsonl")
+        let contents = try Data(contentsOf: support)
+        let manager = FileManager.default
+        try manager.createDirectory(at: project, withIntermediateDirectories: false)
+        #expect(await journal.undoable([entry]).isEmpty)
+        try manager.removeItem(at: project)
+        let moved = fixture.trash.appending(path: "different")
+        try manager.moveItem(at: target, to: moved)
+        try manager.createDirectory(at: target, withIntermediateDirectories: false)
+        #expect(await journal.undoable([entry]).isEmpty)
+        var environment = HeadlessEnvironment.live
+        environment.runs = { await journal.runs() }
+        environment.undoable = { await journal.undoable($0) }
+        let report = await Tidier(environment: environment).recovery(run.id)
+        let rows = try #require(try object(report)["runs"] as? [[String: Any]])
+        let row = try #require((rows.first?["entries"] as? [[String: Any]])?.first)
+        #expect(row["undoable"] as? Bool == false && row["undo"] is NSNull)
+        #expect(
+            row["repository"] as? [String: String] == [
+                "owner": "octo", "name": "project", "branch": "main", "head": revision,
+            ])
+        #expect(!report.json.contains("https://") && report.text.contains(revision))
+        #expect(try Data(contentsOf: support) == contents)
+        #expect(!manager.fileExists(atPath: project.path))
+        try manager.removeItem(at: target)
+        try manager.moveItem(at: moved, to: target)
+        #expect(await executor.restore([entry]).isEmpty)
+        #expect(await journal.undoable([entry]).isEmpty)
+        #expect(await journal.redoable([entry.id]) == false)
+        let redo = await executor.redo([entry], context: fixture.context())
+        #expect(redo.entries.isEmpty && redo.skipped.first?.reason.contains("GitHub") == true)
+        #expect(manager.fileExists(atPath: project.path))
+    }
+
+    @Test func oldCleanupReceiptsStillDecodeWithoutGitMetadata() throws {
+        let old = Data(
+            #"{"id":"x","run":"r","rule":"scratch","original":"/local/path","date":0,"state":"trashed","bytes":2}"#
+                .utf8)
+        let entry = try JSONDecoder().decode(TidyEntry.self, from: old)
+        #expect(entry.worktree == nil && entry.repository == nil && entry.original == "/local/path")
+        let encoded = try JSONEncoder().encode(entry)
+        #expect(try JSONDecoder().decode(TidyEntry.self, from: encoded) == entry)
+    }
+
     @Test func explainChecksTheGivenPathAndWorktreesListTheirGroup() async throws {
         let fixture = try Fixture()
         let link = fixture.root.appending(path: "link")
@@ -607,6 +815,45 @@ struct HeadlessTests {
             JSONSerialization.jsonObject(with: Data(await fixture.tidier.worktrees().json.utf8))
                 as? [[String: Any]])
         #expect(worktrees.map { $0["id"] as? String } == ["checkouts"])
+    }
+
+    @Test func partialWorktreeListingsKeepTheArrayAndNameMissingEvidence() async throws {
+        let fixture = try Fixture()
+        var environment = fixture.environment
+        environment.survey = { context, _ in
+            TidySurvey(
+                date: context.now,
+                outcomes: [
+                    .init(rule: "checkouts", findings: [], problem: "Inspection timed out.", seconds: 1)
+                ], liveness: Liveness(holders: [], programs: [], complete: false).summary)
+        }
+        let report = await Tidier(environment: environment).worktrees()
+        let groups = try #require(
+            JSONSerialization.jsonObject(with: Data(report.json.utf8)) as? [[String: Any]])
+        #expect(report.code == HeadlessReport.refused && groups.count == 1)
+        #expect(groups.first?["problem"] as? String == "Inspection timed out.")
+        #expect(groups.first?["census"] as? Bool == false && report.text.contains(Tidier.censusNote))
+        #expect(!report.text.contains("No worktree findings"))
+        environment.survey = { context, _ in
+            TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
+        }
+        let cancelled = await Tidier(environment: environment).worktrees()
+        #expect(
+            cancelled.code == HeadlessReport.refused && cancelled.json.contains("Inspection didn’t finish."))
+        #expect(!cancelled.text.contains("No worktree findings"))
+        let held = TidyFinding(
+            rule: "checkouts", path: fixture.scratch.path, title: "Work",
+            detail: "Held because of ignored proof.", bytes: 700, lastActivity: nil, owner: "Dot",
+            action: .report, fingerprint: "fixture")
+        environment.survey = { context, _ in
+            TidySurvey(
+                date: context.now,
+                outcomes: [
+                    .init(rule: "checkouts", findings: [held], problem: nil, seconds: 1)
+                ], liveness: context.liveness.summary)
+        }
+        let complete = await Tidier(environment: environment).worktrees()
+        #expect(complete.code == HeadlessReport.done && complete.text.contains(held.detail))
     }
 
     @Test func protectKeepsAHandEditedPolicyAndRefusesAnUnreadableOne() throws {
@@ -784,13 +1031,15 @@ struct HeadlessTests {
         #expect(
             Set(tools.compactMap { $0["name"] as? String }) == [
                 "tidy_status", "tidy_plan", "tidy_apply", "explain_path", "protect_path", "list_rules",
-                "worktrees", "usage_summary", "folder_usage", "disk_coverage",
+                "worktrees", "usage_summary", "folder_usage", "disk_coverage", "recovery", "tidy_undo",
             ])
         for tool in tools {
             #expect((tool["inputSchema"] as? [String: Any])?["additionalProperties"] as? Bool == false)
         }
         let apply = try #require(tools.first { $0["name"] as? String == "tidy_apply" })
         #expect((apply["annotations"] as? [String: Any])?["destructiveHint"] as? Bool == true)
+        let recovery = try #require(tools.first { $0["name"] as? String == "recovery" })
+        #expect((recovery["annotations"] as? [String: Any])?["readOnlyHint"] as? Bool == true)
 
         let (planText, planError) = try await call(3, "tidy_plan", ["rules": ["checkouts"]])
         #expect(!planError)

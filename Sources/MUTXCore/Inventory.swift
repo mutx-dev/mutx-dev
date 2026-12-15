@@ -558,6 +558,7 @@ private final class Scan: @unchecked Sendable {
         return root.review != .none && !root.groupBuilds && path != "/private/tmp"
             && !path.hasPrefix("/private/tmp/")
             && !root.url.pathComponents.contains { Walker.protectedFolders.contains($0.lowercased()) }
+            && TidyPolicy.permitsReview(of: root.url)
             && !Inventory.insideGitWorkTree(root.url)
     }
 

@@ -23,6 +23,10 @@ notarize() {
 }
 
 Tools/build.sh release
+[[ -s "$app/Contents/Resources/Cleanup.metallib" ]] || {
+  echo 'Release requires the Metal Toolchain. Install it with xcodebuild -downloadComponent MetalToolchain.' >&2
+  exit 1
+}
 mkdir -p "$output" "$state"
 # The helper, and with ES_PROFILE the Endpoint Security extension, are signed before the app that contains them.
 Tools/sign.sh "$app" "$SIGNING_IDENTITY" --options runtime --timestamp

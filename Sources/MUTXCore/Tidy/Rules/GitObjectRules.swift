@@ -31,8 +31,17 @@ struct GitTempObjectsRule: TidyRule {
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
         var findings = [TidyFinding]()
-        for repository in try await WorktreeCensus.survey(context, shared: shared).repositories {
-            for url in Self.candidates(repository.commonDir) {
+        var skipped = 0
+        for hint in try await WorktreeCensus.survey(context, shared: shared).repositories {
+            try Task.checkCancellation()
+            let candidates = Self.candidates(hint.commonDir)
+            guard !candidates.isEmpty else { continue }
+            guard let repository = try? await WorktreeCensus.verified(hint) else {
+                try Task.checkCancellation()
+                skipped += 1
+                continue
+            }
+            for url in candidates {
                 try Task.checkCancellation()
                 guard let fingerprint = try? Fingerprint.of(url) else { continue }
                 let stats = TreeStats.measure(url, deadline: Date().addingTimeInterval(30))
@@ -46,6 +55,14 @@ struct GitTempObjectsRule: TidyRule {
                         bytes: stats.bytes, lastActivity: stats.newest, owner: "Git", action: .trash,
                         fingerprint: fingerprint))
             }
+        }
+        if skipped > 0 {
+            let count = skipped == 1 ? "one repository" : "\(skipped) repositories"
+            findings.append(
+                TidyFinding(
+                    rule: id, path: nil, title: "Incomplete Git object check",
+                    detail: "Git couldn’t verify temporary objects in \(count).", bytes: 0, lastActivity: nil,
+                    owner: "Git", action: .report, fingerprint: ""))
         }
         return findings
     }

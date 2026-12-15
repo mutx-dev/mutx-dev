@@ -34,27 +34,66 @@ final class SurveyMemo<Value: Sendable>: Sendable {
         let task: Task<Value, any Error>
         var value: Value?
     }
-    private let entry = OSAllocatedUnfairLock<Entry?>(initialState: nil)
+    private struct State: Sendable {
+        var current: Entry?
+        // A newer survey can replace the cached entry before the old survey's last caller cancels.
+        var waiting = [Task<Value, any Error>: Int]()
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var waitingCount: Int { state.withLock { $0.waiting.values.reduce(0, +) } }
 
     func value(_ key: String, _ make: @escaping @Sendable () async throws -> Value) async throws -> Value {
-        let task = entry.withLock { entry in
-            if let current = entry, current.key == key, current.made.duration(to: .now) < .seconds(120) {
-                return current.task
+        try Task.checkCancellation()
+        let task = state.withLock { state in
+            let task: Task<Value, any Error>
+            if let current = state.current, current.key == key, !current.task.isCancelled,
+                current.made.duration(to: .now) < .seconds(120)
+            {
+                task = current.task
+            } else {
+                let cache = SurveyCache.current
+                task = Task.detached {
+                    try Task.checkCancellation()
+                    let value = try await SurveyCache.$current.withValue(cache) { try await make() }
+                    try Task.checkCancellation()
+                    return value
+                }
+                state.current = Entry(key: key, made: .now, task: task)
             }
-            let cache = SurveyCache.current
-            let task = Task.detached { try await SurveyCache.$current.withValue(cache) { try await make() } }
-            entry = Entry(key: key, made: .now, task: task)
+            state.waiting[task, default: 0] += 1
             return task
         }
-        let value = try await task.value
-        entry.withLock { if $0?.key == key { $0?.value = value } }
-        return value
+        let result = await withTaskCancellationHandler {
+            await task.result
+        } onCancel: {
+            let stop = state.withLock { state in
+                guard let count = state.waiting[task] else { return false }
+                if count > 1 {
+                    state.waiting[task] = count - 1
+                    return false
+                }
+                state.waiting[task] = nil
+                if state.current?.task == task { state.current = nil }
+                return true
+            }
+            if stop { task.cancel() }
+        }
+        state.withLock { state in
+            state.waiting[task] = nil
+            if state.current?.task == task, case .success(let value) = result { state.current?.value = value }
+        }
+        try Task.checkCancellation()
+        return try result.get()
     }
 
     /// The value for `key` if it already finished.
     func finished(_ key: String) -> Value? {
-        entry.withLock {
-            $0?.key == key && $0.map({ $0.made.duration(to: .now) < .seconds(120) }) == true ? $0?.value : nil
+        state.withLock {
+            guard let current = $0.current, current.key == key,
+                current.made.duration(to: .now) < .seconds(120)
+            else { return nil }
+            return current.value
         }
     }
 }
@@ -67,8 +106,9 @@ enum Toolchain {
 
     /// Entries sorted by name, filtered by name and `d_type` before any stat. Empty when `url` is missing,
     /// unreadable or reached through a symbolic link.
-    static func list(_ url: URL, where include: (String, Int32) -> Bool = { _, _ in true }) -> [ToolchainEntry]
-    {
+    static func list(
+        _ url: URL, untilCancelled: Bool = false, where include: (String, Int32) -> Bool = { _, _ in true }
+    ) -> [ToolchainEntry] {
         guard !AppData.closed(url.path) else { return [] }
         let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard fd >= 0 else { return [] }
@@ -81,6 +121,7 @@ enum Toolchain {
         guard fstat(fd, &root) == 0 else { return [] }
         var entries = [ToolchainEntry]()
         while let entry = readdir(stream) {
+            if untilCancelled && Task.isCancelled { return [] }
             let length = Int(entry.pointee.d_namlen)
             let decoded = withUnsafeBytes(of: &entry.pointee.d_name) {
                 String(bytes: $0.prefix(length), encoding: .utf8)
@@ -152,8 +193,8 @@ enum Toolchain {
         try check(url, context)
         guard isDirectory(url) else { throw Failure("It’s no longer a folder.") }
         let fingerprint = try Fingerprint.of(url)
-        let stats = TreeStats.measure(url, deadline: Date().addingTimeInterval(20))
-        guard stats.complete, let newest = stats.newest else {
+        let stats = try TreeStats.forRemoval(url)
+        guard let newest = stats.newest else {
             throw Failure("MUTX couldn’t read everything inside it.")
         }
         guard newest <= cutoff(rule, context) else {

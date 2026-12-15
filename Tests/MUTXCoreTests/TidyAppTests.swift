@@ -165,7 +165,9 @@ struct TidyModelTests {
         let journal = TidyJournal(directory: fixture.support)
         let actions = TidyActions(
             context: { _, _ in fixture.context() },
-            survey: { TidySurvey(date: $0.now, outcomes: [], liveness: $0.liveness.summary) },
+            survey: { context, _, _ in
+                TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
+            },
             apply: { await executor.apply($0, trigger: .manual, context: $1) },
             restore: { await executor.restore($0) }, redo: { await executor.redo($0, context: $1) },
             reconcile: { await executor.reconcile() }, journal: journal)
@@ -183,6 +185,7 @@ struct TidyModelTests {
         defaults.set(["scratch", "pytest"], forKey: "tidy.consented")
 
         let model = self.model(fixture, rules: [], defaults: defaults)
+        defer { model.stop() }
 
         #expect(model.policy.consented == ["kept", "pytest", "scratch"])
         #expect(TidyPolicy.load(from: file).consented == ["kept", "pytest", "scratch"])
@@ -199,6 +202,7 @@ struct TidyModelTests {
         defaults.set(["scratch"], forKey: "tidy.consented")
 
         let model = self.model(fixture, rules: [], defaults: defaults)
+        defer { model.stop() }
         #expect(model.policyProblem != nil)
         #expect(!model.update { $0.automatic = true })
         #expect(defaults.stringArray(forKey: "tidy.consented") == ["scratch"])
@@ -228,15 +232,16 @@ struct TidyModelTests {
         let surveys = SurveyCount()
         let actions = TidyActions(
             context: { _, _ in fixture.context() },
-            survey: {
+            survey: { context, _, _ in
                 await surveys.add()
-                return TidySurvey(date: $0.now, outcomes: [], liveness: $0.liveness.summary)
+                return TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
             },
             apply: { _, _ in fatalError("Nothing is applied.") }, restore: { _ in [:] },
             redo: { _, _ in fatalError("Nothing is redone.") }, reconcile: {},
             journal: TidyJournal(directory: fixture.support))
         let model = TidyModel(
             defaults: defaults, policyFile: fixture.support.appending(path: "policy.json"), actions: actions)
+        defer { model.stop() }
         model.minutes = { 30 }
         func settle() async throws {
             for _ in 0..<200 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
@@ -266,6 +271,113 @@ struct TidyModelTests {
         model.surveyIfDue(now: later)
         try await settle()
         #expect(await surveys.count == 3)
+    }
+
+    @Test func quickCleanupCannotLaunchProjectRulesOrFullDiskSurveys() {
+        let quick = SurveyScope.sweep.rules
+        let fastIDs = Set(quick.map(\.id))
+        let deepIDs = Set(SurveyScope.deep.rules.map(\.id))
+        let worktrees = SurveyScope.worktrees.rules
+        #expect(!quick.isEmpty && quick.allSatisfy { NukeLevel.sweep.includes($0.id) })
+        #expect(quick.allSatisfy { $0.safety == .regenerable })
+        #expect(fastIDs.isSubset(of: deepIDs))
+        #expect(
+            fastIDs.isDisjoint(with: [
+                "worktree-report", "landed-agent-worktrees", "idle-dependencies", "idle-build-outputs",
+            ]))
+        #expect(deepIDs.isSuperset(of: ["idle-dependencies", "idle-build-outputs", "dot-worktrees"]))
+        #expect(worktrees.contains { $0.id == "worktree-report" })
+        #expect(worktrees.allSatisfy { $0.group == .worktrees })
+        #expect(SurveyScope.all.rules.map(\.id) == TidyEngine.rules.map(\.id))
+        #expect(!SurveyScope.sweep.covers(.deep))
+        #expect(SurveyScope.deep.covers(.sweep))
+        #expect(!SurveyScope.deep.covers(.worktrees))
+        #expect(!SurveyScope.worktrees.covers(.all))
+    }
+
+    @Test func onlyTheVisibleViewRequestsMoreRulesAndBroaderResultsAreReusable() async throws {
+        let fixture = try TidyFixture()
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = model(fixture, rules: [], defaults: defaults)
+        defer { model.stop() }
+        let requested = OSAllocatedUnfairLock(initialState: [SurveyScope]())
+        model.actions.survey = { context, scope, _ in
+            requested.withLock { $0.append(scope) }
+            return TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
+        }
+        model.minutes = { 0 }
+        model.attend(true)
+        await model.settled()
+        #expect(model.surveyScope == .sweep && model.canReviewSurvey)
+        model.intensity = .deep
+        #expect(!model.canReviewSurvey)
+        model.scopeChanged()
+        #expect(model.survey == nil)
+        await model.settled()
+        model.intensity = .sweep
+        model.scopeChanged()
+        #expect(!model.busy && model.canReviewSurvey)
+        model.intensity = .moab
+        model.scopeChanged()
+        #expect(model.requestedScope == nil && !model.canReviewSurvey)
+        model.refreshTab()
+        #expect(model.moabRefresh == 1 && !model.busy)
+        for tab in [TidyTab.activity, .coverage] {
+            model.tab = tab
+            model.scopeChanged()
+            await model.tick(now: .now.addingTimeInterval(3600))
+            #expect(model.requestedScope == nil && !model.busy)
+        }
+        model.tab = .worktrees
+        model.scopeChanged()
+        await model.settled()
+        #expect(model.surveyScope == .worktrees)
+        model.tab = .rules
+        model.scopeChanged()
+        await model.settled()
+        #expect(model.surveyScope == .all && model.canReviewSurvey)
+        model.tab = .overview
+        model.intensity = .deep
+        model.scopeChanged()
+        #expect(!model.busy && model.canReviewSurvey)
+        model.inCleanup = { false }
+        model.scopeChanged()
+        #expect(!model.canReviewSurvey && model.requestedScope == nil)
+        model.projectFolders = { [fixture.root] }
+        model.inCleanup = { true }
+        model.scopeChanged()
+        #expect(model.survey == nil)
+        await model.settled()
+        #expect(requested.withLock { $0 } == [.sweep, .deep, .worktrees, .all, .deep])
+    }
+
+    @Test func changingViewsDiscardsALateSurvey() async throws {
+        let fixture = try TidyFixture()
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = model(fixture, rules: [], defaults: defaults)
+        defer { model.stop() }
+        let (events, signal) = AsyncStream<String>.makeStream()
+        var received = events.makeAsyncIterator()
+        model.actions.survey = { context, scope, _ in
+            if scope == .all {
+                signal.yield("running")
+                do { try await Task.sleep(for: .seconds(60)) } catch { signal.yield("stopped") }
+            }
+            return TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
+        }
+        model.tab = .rules
+        model.attend(true)
+        #expect(await received.next() == "running")
+        model.tab = .overview
+        model.scopeChanged()
+        #expect(await received.next() == "stopped")
+        await model.settled()
+        #expect(model.surveyScope == .sweep && !model.busy)
+        signal.finish()
     }
 
     @Test func freeSpaceIsSavedOnceAnHour() throws {
@@ -298,6 +410,7 @@ struct TidyModelTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = model(fixture, rules: [StubRule(id: "scratch")], defaults: defaults)
+        defer { model.stop() }
         let first = try fixture.file("home/scratch/first.log", "first")
         let second = try fixture.file("home/scratch/second.log", "second")
         let manager = UndoManager()
@@ -349,7 +462,7 @@ struct TidyModelTests {
         let executor = fixture.executor([StubRule(id: "scratch")])
         let actions = TidyActions(
             context: { _, _ in fixture.context() },
-            survey: { context in
+            survey: { context, _, _ in
                 let present = findings.filter { FileManager.default.fileExists(atPath: $0.path ?? "") }
                 return TidySurvey(
                     date: context.now,
@@ -361,6 +474,7 @@ struct TidyModelTests {
             reconcile: { await executor.reconcile() }, journal: TidyJournal(directory: fixture.support))
         let model = TidyModel(
             defaults: defaults, policyFile: fixture.support.appending(path: "policy.json"), actions: actions)
+        defer { model.stop() }
         model.refresh(projectFolders: [])
         for _ in 0..<200 where model.busy { try await Task.sleep(for: .milliseconds(10)) }
         #expect(model.survey?.findings.count == 2)
@@ -377,6 +491,7 @@ struct TidyModelTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = model(fixture, rules: [StubRule(id: "scratch")], defaults: defaults)
+        defer { model.stop() }
         let item = try fixture.file("home/scratch/a.log", "a")
         await model.apply([try fixture.finding(item, rule: "scratch")], report: false)
         #expect(model.report == nil && model.banner != nil)
@@ -393,6 +508,7 @@ struct TidyModelTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = model(fixture, rules: [StubRule(id: "scratch")], defaults: defaults)
+        defer { model.stop() }
         let first = try fixture.file("home/scratch/first.log")
         let second = try fixture.file("home/scratch/second.log")
         let run = try #require(
@@ -411,6 +527,30 @@ struct TidyModelTests {
 }
 
 struct TidyOverviewTests {
+    @Test func reportsExplainWhatIsKeptWithoutInflatingEitherAction() {
+        let rules: [any TidyRule] = [
+            FakeRule(id: "scratch"),
+            FakeRule(id: "worktrees", group: .worktrees, safety: .irreplaceable),
+        ]
+        let held = TidyFinding(
+            rule: "worktrees", path: "/kept", title: "Keep", detail: "Local edits",
+            bytes: 42_000_000_000, lastActivity: nil, owner: "Dot", action: .report, fingerprint: "kept")
+        let empty = finding("scratch", "empty", 0)
+        let survey = TidySurvey(
+            date: .now,
+            outcomes: [
+                .init(rule: "scratch", findings: [empty], problem: nil, seconds: 0),
+                .init(rule: "worktrees", findings: [held], problem: nil, seconds: 0),
+            ], liveness: Liveness.Summary(processes: 1, paths: 1, complete: true, bollard: false))
+        let overview = TidyOverview(rules: rules, policy: TidyPolicy(), survey: survey)
+        #expect(overview.total == 0)
+        #expect(overview.automaticFindings == [empty])
+        #expect(overview.reviewFindings.isEmpty)
+        #expect(overview.reports == [held])
+        #expect(overview.findings == survey.candidates)
+        #expect(ReviewRequest(title: "Review", findings: [held, empty]).findings == [empty])
+    }
+
     @Test func splitsAutomaticAndReviewAndIgnoresRulesThatAreOff() {
         let rules: [any TidyRule] = [
             FakeRule(id: "scratch"),

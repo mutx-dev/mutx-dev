@@ -2,6 +2,7 @@ import Foundation
 import MUTXCore
 import Observation
 import UserNotifications
+import os
 
 struct MonitorOptions: Codable, Equatable, Sendable {
     var groups: Set<StorageGroup> = [.codex, .claude, .captures, .temporary, .builds]
@@ -28,8 +29,35 @@ struct StorageProgress: Equatable, Sendable {
     var entries = 0
 }
 
+/// Index hits arrive in bursts. Build partial reports on the worker, using the walk's own progress
+/// callbacks to flush any waiting rows while a slower folder is being measured.
+struct StorageUpdates {
+    let locations: [StorageLocation]
+    let earlier: StorageSnapshot?
+    private var fresh = [StorageRow]()
+    private var published = 0
+    private var nextUpdate: ContinuousClock.Instant?
+
+    init(locations: [StorageLocation], earlier: StorageSnapshot?) {
+        self.locations = locations
+        self.earlier = earlier
+    }
+
+    mutating func partial(adding row: StorageRow? = nil, now: ContinuousClock.Instant = .now)
+        -> StorageSnapshot?
+    {
+        if let row { fresh.append(row) }
+        // The worker returns the complete snapshot with its volume sizes and history separately.
+        guard fresh.count > published, fresh.count < locations.count else { return nil }
+        if let nextUpdate, now < nextUpdate { return nil }
+        published = fresh.count
+        nextUpdate = now.advanced(by: .milliseconds(100))
+        return .progress(fresh, over: earlier, locations: locations, date: .now)
+    }
+}
+
 private enum StorageEvent: Sendable {
-    case row(StorageRow)
+    case snapshot(StorageSnapshot)
     case progress(String, InventoryProgress)
 }
 
@@ -68,27 +96,32 @@ private actor StorageWorker {
 
     nonisolated var indexFolder: URL { DiskIndex.directory(default: summaryFile.deletingLastPathComponent()) }
 
-    /// Sizes come from the disk index when one is kept, brought up to date in about a second. Without one, every
-    /// location is scanned, streaming rows as they finish, and `indexed` is false so the caller can build the index
-    /// for next time.
+    /// Reuse existing indexes. A cold scan only walks selected locations.
     func measure(
-        _ options: MonitorOptions, clear: Bool, events: @escaping @Sendable (StorageEvent) -> Void
-    ) async throws -> (snapshot: StorageSnapshot, history: StorageHistory, issue: String?, indexed: Bool) {
-        let locations = locations(options)
+        _ locations: [StorageLocation], over earlier: StorageSnapshot?, clear: Bool,
+        events: @escaping @Sendable (StorageEvent) -> Void
+    ) async throws -> (snapshot: StorageSnapshot, history: StorageHistory, issue: String?) {
         let names = Dictionary(uniqueKeysWithValues: locations.map { ($0.id, $0.name) })
-        let detail: @Sendable (InventoryProgress) -> Void = {
-            events(.progress(names[$0.root] ?? "Storage", $0))
+        let updates = OSAllocatedUnfairLock(
+            initialState: StorageUpdates(locations: locations, earlier: earlier))
+        func completed(_ row: StorageRow) {
+            if let snapshot = updates.withLock({ $0.partial(adding: row) }) { events(.snapshot(snapshot)) }
         }
-        let index = try? await DiskIndex.open(indexScope, in: indexFolder, rebuild: false)?.0
+        func detail(_ progress: InventoryProgress) {
+            if let snapshot = updates.withLock({ $0.partial() }) { events(.snapshot(snapshot)) }
+            events(.progress(names[progress.root] ?? "Storage", progress))
+        }
+        let index =
+            locations.isEmpty ? nil : try? await DiskIndex.open(indexScope, in: indexFolder, rebuild: false)?.0
         try Task.checkCancellation()
         let scan =
             try index.map {
                 try StorageSnapshot(
                     at: Date(), locations: locations, index: $0, disk: home, detail: detail,
-                    completed: { events(.row($0)) })
+                    completed: completed)
             }
             ?? StorageSnapshot(
-                at: Date(), locations: locations, disk: home, detail: detail, completed: { events(.row($0)) })
+                at: Date(), locations: locations, disk: home, detail: detail, completed: completed)
         try Task.checkCancellation()
         var history = StorageHistory()
         do {
@@ -100,14 +133,9 @@ private actor StorageWorker {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            return (scan, history, "Couldn’t update disk history. \(error.localizedDescription)", index != nil)
+            return (scan, history, "Couldn’t update disk history. \(error.localizedDescription)")
         }
-        return (scan, history, nil, index != nil)
-    }
-
-    /// Walks home and the temporary folders once so later scans can read the index. Low priority: nothing waits.
-    func prepareIndex() async {
-        _ = try? await DiskIndex.open(indexScope, in: indexFolder, rebuild: true)
+        return (scan, history, nil)
     }
 
     func clear() throws {
@@ -127,12 +155,15 @@ final class Monitor {
     private let defaults: UserDefaults
     private let home: URL
     private let worker: StorageWorker
+    private let readBollard: @Sendable () async throws -> BollardActivity
     private var reader: UsageReader?
     @ObservationIgnored private var scan: Task<Void, Never>?
     /// Usage is read beside the storage scan, not after it, so the Usage page never waits on disk measurement.
     @ObservationIgnored private var usageScan: Task<Void, Never>?
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var attended = false
+    @ObservationIgnored private var storageDeferred = false
+    @ObservationIgnored private var waitingForStorage = false
     /// When the last storage scan began.
     @ObservationIgnored private(set) var scanned: Date?
     private var ticket = 0
@@ -140,17 +171,19 @@ final class Monitor {
     private var pressure = StoragePressure()
     private var clearBeforeScan = false
     private(set) var options: MonitorOptions?
-    /// The latest measurement. While a scan runs it combines rows measured so far with the previous scan's.
-    private(set) var storage: StorageSnapshot?
+    /// Dropping the partial report on cancellation or failure reveals the previous complete scan.
+    private var completedStorage: StorageSnapshot?
+    private var partialStorage: StorageSnapshot?
+    var storage: StorageSnapshot? { partialStorage ?? completedStorage }
     private(set) var progress: StorageProgress?
-    @ObservationIgnored private var streamed:
-        (earlier: StorageSnapshot?, locations: [StorageLocation], fresh: [StorageRow]) = (nil, [], [])
     private(set) var history = StorageHistory()
     private(set) var usage: UsageSnapshot?
+    private(set) var readingUsage = false
     private(set) var rates: [String: ModelRate]
     private(set) var activity: BollardActivity?
     private(set) var bollardError: String?
-    private(set) var phase: String?
+    private var stage: String?
+    var phase: String? { progress?.name.map { "Measuring \($0)" } ?? stage }
     private(set) var warnings: [String] = []
     private(set) var freeBytes: Int64?
     private(set) var moving = false
@@ -160,15 +193,17 @@ final class Monitor {
     var storageFilter: StorageGroup?
     var usageFilter: AgentProvider?
     var menuBarEnabled: Bool { options?.menuBar == true }
-    var active: Bool { phase != nil || moving }
+    var active: Bool { stage != nil || moving }
 
     init(
         defaults: UserDefaults = .standard, home: URL = FileManager.default.homeDirectoryForCurrentUser,
         historyFile: URL? = nil, temporary: URL = FileManager.default.temporaryDirectory,
-        shared: URL = URL(filePath: "/private/tmp")
+        shared: URL = URL(filePath: "/private/tmp"),
+        readBollard: @escaping @Sendable () async throws -> BollardActivity = BollardActivity.read
     ) {
         self.defaults = defaults
         self.home = home
+        self.readBollard = readBollard
         let identifier = TidyJournal.identifier
         let file =
             historyFile
@@ -185,46 +220,59 @@ final class Monitor {
                 try? JSONDecoder().decode([String: ModelRate].self, from: $0)
             } ?? [:]
         // A small file; reading it here lets the first frame show the last numbers instead of a spinner.
-        if let options { storage = worker.restore(options) }
+        if let options { completedStorage = worker.restore(options) }
     }
 
     func start() {
         guard !started else { return }
         started = true
         schedule()
-        if attended || options?.alerts == true { refresh() }
+        if attended || options?.alerts == true { refresh(automatically: true) }
     }
 
     /// Whether someone can see MUTX. Growth alerts need scans regardless; otherwise a scan waits for someone.
-    func attend(_ present: Bool) {
+    func attend(_ present: Bool, deferringStorage: Bool = false) {
         attended = present
-        guard present, started, let options, !active else { return }
-        if Schedule.due(since: scanned, minutes: options.minutes, now: .now) { refresh() }
+        storageDeferred = deferringStorage
+        if present { refreshIfDue(automatically: true) }
+    }
+
+    /// Delay directory scans until Storage is visible, unless the user enabled growth alerts.
+    func deferStorage(_ deferred: Bool) {
+        storageDeferred = deferred
+        if !deferred, attended, waitingForStorage { refresh(automatically: true) }
+    }
+
+    /// Explicit refreshes may request storage even if the main window is in the background.
+    func refreshIfDue(automatically: Bool = false) {
+        guard started, let options, !active else { return }
+        if Schedule.due(since: scanned, minutes: options.minutes, now: .now) {
+            refresh(automatically: automatically)
+        }
     }
 
     func stop() {
         ticket += 1
         scan?.cancel()
         usageScan?.cancel()
+        readingUsage = false
         timer?.cancel()
-        phase = nil
+        stage = nil
+        scanned = nil
+        waitingForStorage = false
+        endProgress()
         started = false
     }
 
     func configure(_ next: MonitorOptions) {
         guard next.canScan, !moving else { return }
         if let options, options.selected != next.selected || options.folders != next.folders {
-            storage = worker.restore(next)
+            completedStorage = worker.restore(next)
             history = StorageHistory()
             storageFilter = nil
             clearBeforeScan = true
         }
-        if !next.usage {
-            usage = nil
-            reader = nil
-            usageFilter = nil
-            if options?.usage == true { UsageReader.forget() }
-        }
+        if !next.usage, options?.usage == true { clearUsage() }
         if !next.bollard { activity = nil; bollardError = nil }
         if next.alerts != options?.alerts || next.freeGB != options?.freeGB
             || next.growthGB != options?.growthGB
@@ -242,6 +290,7 @@ final class Monitor {
             start()
         } else {
             schedule()
+            if next.alerts, waitingForStorage { refresh(automatically: true) }
         }
     }
 
@@ -264,13 +313,9 @@ final class Monitor {
         stop()
         options = nil
         defaults.removeObject(forKey: "monitor.options")
-        usage = nil
-        reader = nil
-        UsageReader.forget()
-        storage = nil
-        progress = nil
+        clearUsage()
+        completedStorage = nil
         storageFilter = nil
-        usageFilter = nil
         activity = nil
         bollardError = nil
         freeBytes = nil
@@ -283,24 +328,34 @@ final class Monitor {
         try await worker.clear()
     }
 
-    func refresh() {
+    func refresh(automatically: Bool = false) {
         guard let options, !active else { return }
-        ticket += 1
+        // A deferred measurement and its usage read share one ticket. A manual refresh after the
+        // read finished should still pick up new tokens.
+        if waitingForStorage, automatically, options.usage,
+            Schedule.due(since: usage?.scannedAt, minutes: options.minutes, now: .now)
+        {
+            refreshUsage()
+        }
+        if !waitingForStorage || (!automatically && !readingUsage) {
+            ticket += 1
+            warnings = []
+            if freeBytes == nil { freeBytes = storage?.available }
+            if options.usage { readUsage(ticket: ticket) }
+        }
+        waitingForStorage = automatically && storageDeferred && !options.alerts && !options.selected.isEmpty
+        guard !waitingForStorage else { return }
         let id = ticket
         scanned = .now
-        warnings = []
-        phase = "Measuring storage"
+        stage = "Measuring storage"
         let locations = worker.locations(options)
-        let earlier = storage
-        streamed = (earlier, locations, [])
+        let earlier = completedStorage
         progress = StorageProgress(total: locations.count)
-        if freeBytes == nil { freeBytes = earlier?.available }
-        if options.usage { readUsage(ticket: id) }
         scan = Task(priority: .utility) {
             defer {
                 if id == ticket {
-                    phase = nil
-                    progress = nil
+                    stage = nil
+                    endProgress()
                 }
                 relieveMemory()
             }
@@ -309,41 +364,52 @@ final class Monitor {
                 if id == ticket, freeBytes == nil { freeBytes = free }
             }
             do {
-                let (snapshot, log, issue, indexed) = try await worker.measure(options, clear: clearBeforeScan)
-                {
-                    event in
-                    Task { @MainActor in self.receive(event, ticket: id) }
+                let (snapshot, log, issue) = try await worker.measure(
+                    locations, over: earlier, clear: clearBeforeScan
+                ) { event in
+                    DispatchQueue.main.async { self.receive(event, ticket: id) }
                 }
-                if !indexed { Task.detached(priority: .background) { [worker] in await worker.prepareIndex() } }
                 try Task.checkCancellation()
                 guard id == ticket else { return }
                 clearBeforeScan = false
-                progress = nil
-                storage = snapshot
+                completedStorage = snapshot
+                endProgress()
                 freeBytes = snapshot.available
                 history = log
                 if let issue { warnings.append(issue) }
                 if options.alerts { await checkPressure() }
                 try Task.checkCancellation()
-                if options.bollard {
-                    phase = "Checking active folders"
+                if self.options?.bollard == true {
+                    stage = "Checking active folders"
                     do {
-                        let current = try await BollardActivity.read()
-                        try Task.checkCancellation()
+                        let current = try await readBollard()
+                        guard id == ticket, self.options?.bollard == true else { return }
                         activity = current
                         bollardError = nil
                     } catch {
-                        try Task.checkCancellation()
+                        guard id == ticket, self.options?.bollard == true else { return }
                         activity = nil
                         bollardError = error.localizedDescription
                     }
                 }
             } catch {
                 if !Task.isCancelled, id == ticket { warnings.append(error.localizedDescription) }
-                // A failed scan must not leave half-measured rows labelled as current.
-                if id == ticket, storage?.pending.isEmpty == false { storage = earlier }
             }
         }
+    }
+
+    func refreshUsage() {
+        guard started, options?.usage == true, !readingUsage else { return }
+        readUsage(ticket: ticket)
+    }
+
+    private func clearUsage() {
+        usageScan?.cancel()
+        readingUsage = false
+        reader = nil
+        usage = nil
+        usageFilter = nil
+        UsageReader.forget(cache: UsageReader.defaultCache(home: home))
     }
 
     /// Shows the persisted totals at once, streams partial totals only when there are none, then the full read.
@@ -351,20 +417,31 @@ final class Monitor {
         let source = reader ?? UsageReader(home: home)
         reader = source
         usageScan?.cancel()
+        readingUsage = true
         usageScan = Task(priority: .utility) {
+            defer {
+                if id == ticket, reader === source { readingUsage = false }
+            }
+            guard !Task.isCancelled else { return }
             if usage == nil, let stored = await source.cached() {
-                guard id == ticket else { return }
+                guard id == ticket, reader === source else { return }
                 usage = stored
             }
             do {
-                let snapshot = try await source.read { partial in
-                    Task { @MainActor in
-                        guard id == self.ticket, self.usage?.isLoading != false else { return }
-                        self.usage = partial
+                let progress: (@Sendable (UsageSnapshot) -> Void)?
+                if usage == nil {
+                    progress = { partial in
+                        Task { @MainActor in
+                            guard id == self.ticket, self.reader === source, self.readingUsage else { return }
+                            self.usage = partial
+                        }
                     }
+                } else {
+                    progress = nil
                 }
+                let snapshot = try await source.read(progress: progress)
                 try Task.checkCancellation()
-                guard id == ticket else { return }
+                guard id == ticket, reader === source else { return }
                 usage = snapshot
             } catch {
                 if !Task.isCancelled, id == ticket { warnings.append(error.localizedDescription) }
@@ -372,16 +449,22 @@ final class Monitor {
         }
     }
 
-    /// Shows each location as soon as it is measured, over the previous scan's rows for the rest.
+    func settled() async {
+        await scan?.value
+        await usageScan?.value
+    }
+
+    private func endProgress() {
+        if progress != nil { progress = nil }
+        if partialStorage != nil { partialStorage = nil }
+    }
+
     private func receive(_ event: StorageEvent, ticket id: Int) {
-        guard ticket == id, phase != nil else { return }
+        guard ticket == id, progress != nil else { return }
         switch event {
-        case .row(let row):
-            streamed.fresh.append(row)
-            storage = .progress(
-                streamed.fresh, over: streamed.earlier, locations: streamed.locations, date: .now)
+        case .snapshot(let snapshot):
+            partialStorage = snapshot
         case .progress(let name, let detail):
-            phase = "Measuring \(name)"
             progress = StorageProgress(
                 finished: detail.finished, total: detail.total, name: name, bytes: detail.bytes,
                 entries: detail.entries)
@@ -397,7 +480,7 @@ final class Monitor {
                 do { try await Task.sleep(for: .seconds(delay), tolerance: .seconds(5)) } catch { return }
                 guard let self, !Task.isCancelled else { return }
                 if Schedule.due(since: self.scanned, minutes: options.minutes, now: .now) {
-                    if !self.active, self.attended || options.alerts { self.refresh() }
+                    if !self.active, self.attended || options.alerts { self.refresh(automatically: true) }
                 } else if options.alerts {
                     let free = await self.worker.available()
                     guard !Task.isCancelled else { return }

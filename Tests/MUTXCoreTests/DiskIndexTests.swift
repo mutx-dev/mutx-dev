@@ -74,6 +74,34 @@ private func lostEvents(_ status: DiskIndexStatus) -> Bool {
 /// FSEvents history is shared by the whole Mac, so these run one at a time to keep replays short.
 @Suite(.serialized)
 struct DiskIndexTests {
+    @Test func anOptionalIndexNeverWaitsForAnotherBuilder() throws {
+        let f = try IndexFixture()
+        let scope = f.scope
+        _ = try f.open()
+        let lock = Darwin.open(f.support.appending(path: "disk-index-\(scope.key).lock").path, O_RDWR)
+        try #require(lock >= 0)
+        defer { close(lock) }
+        try #require(flock(lock, LOCK_EX | LOCK_NB) == 0)
+
+        // Release the lock even if a regression makes the probe block. A passing test never waits.
+        let finished = DispatchSemaphore(value: 0)
+        let timedOut = DispatchSemaphore(value: 0)
+        let watchdog = DispatchGroup()
+        DispatchQueue.global().async(group: watchdog) {
+            if finished.wait(timeout: .now() + 5) == .timedOut {
+                timedOut.signal()
+                flock(lock, LOCK_UN)
+            }
+        }
+        defer {
+            finished.signal()
+            watchdog.wait()
+        }
+        let result = try DiskIndex.openBlocking(scope, in: f.support, rebuild: false)
+        #expect(result == nil)
+        #expect(timedOut.wait(timeout: .now()) == .timedOut)
+    }
+
     @Test func aColdBuildEqualsAWalkOfEveryFolder() throws {
         let f = try IndexFixture()
         try f.write("home/a/b/c/deep.bin", bytes: 70_000)

@@ -5,10 +5,10 @@ enum Ink {
     static let accent = Color(rgb: 0xFF5818)
     static let orange = adaptive(0xBE3D06, 0xFF7843)
     static let paper = adaptive(0xFCFCFB, 0x191A1C)
-    static let dashboard = adaptive(0xFFFFFF, 0x0F1011)
-    static let panel = adaptive(0xF5F5F3, 0x212225)
+    static let dashboard = adaptive(0xFCFBF8, 0x111112)
+    static let panel = adaptive(0xF1F0EC, 0x232326)
     static let well = adaptive(0xEFEEEB, 0x121315)
-    static let line = adaptive(0xDDDCDA, 0x353639)
+    static let line = adaptive(0xDFDED9, 0x303034)
     static let muted = adaptive(0x666762, 0xACADAE)
     static let faint = adaptive(0x797A75, 0x97989B)
     static let positive = adaptive(0x147957, 0x61D6A9)
@@ -47,54 +47,59 @@ extension Color {
     init(rgb: Int) { self.init(nsColor: NSColor(rgb: rgb)) }
 }
 
-struct Brand: View {
-    var size: CGFloat = 22
+/// Keep the native checkbox and focus ring. Unchecked boxes otherwise disappear into dark rows.
+struct ReviewCheckbox: View {
+    let title: String
+    @Binding var isOn: Bool
+    @Environment(\.isEnabled) private var enabled
 
     var body: some View {
-        Group {
-            if let url = Bundle.main.url(forResource: "Mark", withExtension: "png"),
-                let image = NSImage(contentsOf: url)
-            {
-                Image(nsImage: image).resizable()
-            } else {
-                Image(systemName: "arrow.triangle.merge").resizable().foregroundStyle(Ink.accent)
+        Toggle(title, isOn: $isOn)
+            .toggleStyle(.checkbox).labelsHidden()
+            .overlay {
+                if enabled && !isOn {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .strokeBorder(Ink.faint.opacity(0.85), lineWidth: 1)
+                        .frame(width: 16, height: 16)
+                        .allowsHitTesting(false)
+                }
             }
-        }
-        .aspectRatio(1, contentMode: .fit)
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
+            .accessibilityLabel(title)
     }
-}
-
-struct Frost: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let result = NSVisualEffectView()
-        result.blendingMode = .behindWindow
-        result.material = .sidebar
-        result.state = .followsWindowActiveState
-        return result
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
 
 struct PrimaryAction: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
-    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
     var emphasized = false
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return configuration.label
             .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(emphasized ? Color.black : Color.white)
+            .foregroundStyle(enabled ? (emphasized ? Color(rgb: 0x241006) : Color.white) : Ink.muted)
             .padding(.horizontal, 15)
             .frame(height: 32)
             .background {
-                Capsule().fill(emphasized ? Ink.accent : Color(rgb: 0x242526))
-                Capsule().stroke(.white.opacity(scheme == .dark ? 0.16 : 0.07), lineWidth: 0.75)
+                if enabled {
+                    let colors =
+                        emphasized
+                        ? [Color(rgb: 0xFF884A), Color(rgb: 0xFF6D2B)]
+                        : [Color(rgb: 0x393A3D), Color(rgb: 0x27282B)]
+                    shape.fill(LinearGradient(colors: colors, startPoint: .top, endPoint: .bottom))
+                        .overlay { shape.strokeBorder(.white.opacity(0.18), lineWidth: 0.75) }
+                } else {
+                    shape.fill(Ink.selected.opacity(0.62))
+                        .overlay { shape.strokeBorder(Ink.line, lineWidth: 0.7) }
+                }
             }
-            .opacity(enabled ? (configuration.isPressed ? 0.72 : 1) : 0.45)
-            .contentShape(Capsule())
+            .brightness(enabled && hovered && !configuration.isPressed ? 0.04 : 0)
+            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.84 : 1)
+            .contentShape(shape)
+            .onHover { hovered = $0 }
+            .animation(reduceMotion ? nil : .smooth(duration: 0.14), value: configuration.isPressed)
     }
 }
 

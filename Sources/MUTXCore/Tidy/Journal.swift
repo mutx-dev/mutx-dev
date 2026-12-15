@@ -18,8 +18,8 @@ package actor TidyJournal {
     }
 
     /// Where an item went in Trash, so it can be put back or purged only while it is still the same item.
-    /// Matched by device and inode of the item and of the Trash folder holding it, never by change time: Finder
-    /// writes `.DS_Store` into a trashed folder when someone looks at it, and that must not break Undo.
+    /// Undo matches the device and inode of the item and its Trash folder. Even when Finder adds a
+    /// `.DS_Store` and further changes block a purge, the person can still put the folder back.
     struct Identity: Codable, Sendable, Hashable {
         let device: Int64
         let inode: UInt64
@@ -27,6 +27,14 @@ package actor TidyJournal {
         let parentInode: UInt64
         let trashDevice: Int64
         let trashInode: UInt64
+        // Capture after the rename changes ctime. ISO 8601 receipt dates lose subsecond precision.
+        // Older and crash-recovered receipts can still be undone, but lack proof for automatic deletion.
+        var movedAtNanoseconds: UInt64? = clock_gettime_nsec_np(CLOCK_REALTIME)
+
+        func covers(_ seconds: Int, _ nanoseconds: Int) -> Bool {
+            guard let time = movedAtNanoseconds, time > 0 else { return false }
+            return (seconds, nanoseconds) <= (Int(time / 1_000_000_000), Int(time % 1_000_000_000))
+        }
     }
 
     /// Where a target was right before MUTX acted on it, so a crash between acting and recording can be resolved.
@@ -79,6 +87,8 @@ package actor TidyJournal {
         var restore: String?
         /// What the action promised to free.
         var freeable: Int64?
+        var worktree: TidyEntry.Worktree?
+        var repository: TidyEntry.Repository?
     }
 
     /// Why an intended action didn't happen. `failed` is false when MUTX stopped before acting.
@@ -155,6 +165,56 @@ package actor TidyJournal {
         .prefix(max(0, limit)).map { $0 }
     }
 
+    /// Read-only preflight for ordinary Trash. The system helper verifies its own items during restoration.
+    /// Undo always checks again under the tidy lock, including both halves of a linked worktree.
+    package func undoable(_ entries: [TidyEntry]) -> Set<String> {
+        refresh()
+        var available = Set<String>()
+        for entry in entries where entry.state == .trashed {
+            guard let item = items[entry.id], item.entry.run == entry.run,
+                item.entry.original == entry.original,
+                item.entry.state == .trashed, let trashed = item.entry.trashed, let identity = item.identity,
+                Self.canRestore(trashed, to: item.entry.original, identity, rule: item.entry.rule)
+            else { continue }
+            if let admin = item.admin, let moved = admin.trashed {
+                guard let identity = admin.identity, Self.canRestore(moved, to: admin.original, identity)
+                else { continue }
+            }
+            available.insert(entry.id)
+        }
+        return available
+    }
+
+    /// Only the shared parent can be owned by macOS. The selected app and its Trash entry
+    /// must still belong to this user and pass the same identity checks as other moves.
+    static func originalParent(of url: URL, rule: String?) throws -> (Int32, DiskKey) {
+        let folder = url.deletingLastPathComponent()
+        guard rule == MacAppRule.ruleID, folder.path == "/Applications", url.pathExtension == "app" else {
+            return try openRoot(folder)
+        }
+        let (fd, key) = try openRoot(folder, anyOwner: true)
+        guard faccessat(fd, ".", W_OK | X_OK, 0) == 0 else {
+            close(fd)
+            throw POSIXError(.EACCES)
+        }
+        return (fd, key)
+    }
+
+    private static func canRestore(
+        _ trashed: String, to path: String, _ identity: Identity, rule: String? = nil
+    ) -> Bool {
+        let target = URL(filePath: trashed)
+        let original = URL(filePath: path)
+        guard let (from, _) = try? openRoot(target.deletingLastPathComponent()) else { return false }
+        defer { close(from) }
+        guard let (to, parent) = try? originalParent(of: original, rule: rule) else { return false }
+        defer { close(to) }
+        var info = stat()
+        return Int64(parent.device) == identity.parentDevice && UInt64(parent.inode) == identity.parentInode
+            && matches(from, target.lastPathComponent, identity)
+            && fstatat(to, original.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT
+    }
+
     /// Put a trashed entry back where it was. Never overwrites, and only if the item in Trash is still the one
     /// MUTX moved and the original folder is still the same folder. A worktree's Git folder comes back first, then
     /// the worktree, then `git worktree repair` relinks them.
@@ -173,7 +233,7 @@ package actor TidyJournal {
         let original = URL(filePath: item.entry.original)
         let (from, _) = try openRoot(target.deletingLastPathComponent())
         defer { close(from) }
-        let (to, parent) = try openRoot(original.deletingLastPathComponent())
+        let (to, parent) = try Self.originalParent(of: original, rule: item.entry.rule)
         defer { close(to) }
         guard Int64(parent.device) == identity.parentDevice, UInt64(parent.inode) == identity.parentInode,
             Self.matches(from, target.lastPathComponent, identity)
@@ -240,12 +300,40 @@ package actor TidyJournal {
     ///
     /// Held system items are purged after the grace period whoever approved them: there is no Trash to empty by
     /// hand. With `heldOnly`, Trash is left alone.
-    package func purge(graceHours: Int, now: Date, heldOnly: Bool = false, shorter: [String: Int] = [:]) async
+    package func purge(
+        graceHours: Int, now: Date, heldOnly: Bool = false, shorter: [String: Int] = [:],
+        permitted: @Sendable () -> Bool = { true }
+    ) async
         -> (
             items: Int, promised: Int64
         )
     {
         guard graceHours > 0 else { return (0, 0) }
+        // Trash can rename an item, and new files can arrive without changing the folder's inode.
+        func safeToPurge(_ path: String, original: String, identity: Identity) -> Bool {
+            let target = URL(filePath: path)
+            guard !Task.isCancelled, path.hasPrefix("/"), !path.utf8.contains(0),
+                !original.split(separator: "/").contains(where: { TidyPolicy.keeps(String($0)) }),
+                !TidyPolicy.keeps(target.lastPathComponent),
+                let (fd, _) = try? openRoot(target.deletingLastPathComponent())
+            else { return false }
+            defer { close(fd) }
+            guard Self.matches(fd, target.lastPathComponent, identity, purging: true),
+                !SystemKeep.marked(above: path)
+            else {
+                return false
+            }
+            if PythonEnvironment.isNamed((original as NSString).lastPathComponent),
+                !PythonEnvironment.isStandard(target)
+            {
+                return false
+            }
+            let walk = TreeWalk.walk(target, limit: 5_000_000, deadline: Date().addingTimeInterval(30))
+            guard walk.complete, !walk.dataless, !walk.kept, !Task.isCancelled,
+                let seconds = walk.newestSeconds
+            else { return false }
+            return identity.covers(seconds, walk.newestNanoseconds)
+        }
         refresh()
         var purged = 0
         var bytes: Int64 = 0
@@ -254,6 +342,7 @@ package actor TidyJournal {
             let grace = min(graceHours, shorter[item.entry.rule] ?? graceHours)
             guard item.entry.date <= now.addingTimeInterval(-Double(grace) * 3600) else { continue }
             if item.held {
+                guard permitted() else { break }
                 guard (try? await helper.purge(id, graceHours: graceHours)) != nil,
                     (try? append(Line(change: Change(id: id, state: .purged, date: now)))) != nil
                 else { continue }
@@ -262,9 +351,18 @@ package actor TidyJournal {
                 continue
             }
             guard !heldOnly, item.unattended, let trashed = item.entry.trashed, let identity = item.identity,
-                Self.remove(URL(filePath: trashed), identity)
+                safeToPurge(trashed, original: item.entry.original, identity: identity)
             else { continue }
-            if let admin = item.admin, let trashed = admin.trashed, let identity = admin.identity {
+            // Keep Undo viable for both halves when either one contains protected work.
+            if let admin = item.admin, let path = admin.trashed {
+                guard let identity = admin.identity,
+                    safeToPurge(path, original: admin.original, identity: identity)
+                else { continue }
+            }
+            guard permitted() else { break }
+            guard Self.remove(URL(filePath: trashed), identity) else { continue }
+            // Still journal the completed move if permission changes between the two removals.
+            if let admin = item.admin, let trashed = admin.trashed, let identity = admin.identity, permitted() {
                 _ = Self.remove(URL(filePath: trashed), identity)
             }
             guard (try? append(Line(change: Change(id: id, state: .purged, date: now)))) != nil else {
@@ -279,7 +377,7 @@ package actor TidyJournal {
     /// Deletes `target` only while it is still the item MUTX moved there.
     private static func remove(_ target: URL, _ identity: Identity) -> Bool {
         guard let (fd, _) = try? openRoot(target.deletingLastPathComponent()) else { return false }
-        let same = matches(fd, target.lastPathComponent, identity)
+        let same = matches(fd, target.lastPathComponent, identity, purging: true)
         close(fd)
         return same && (try? FileManager.default.removeItem(at: target)) != nil
     }
@@ -304,6 +402,7 @@ package actor TidyJournal {
         return !ids.isEmpty
             && ids.allSatisfy { id in
                 guard let item = items[id], item.entry.state == .restored, let identity = item.identity,
+                    item.entry.repository == nil, TidyExecutor.manualActions[item.entry.rule] == nil,
                     let spot = Spot(URL(filePath: item.entry.original))
                 else { return false }
                 return spot.device == identity.device && spot.inode == identity.inode
@@ -353,7 +452,8 @@ package actor TidyJournal {
                             entry: TidyEntry(
                                 id: intent.id, run: run, rule: intent.rule ?? "", original: target.path,
                                 trashed: found.path, bytes: intent.bytes ?? 0, date: Date(), state: .trashed,
-                                restore: intent.restore, freeable: intent.freeable),
+                                restore: intent.restore, freeable: intent.freeable, worktree: intent.worktree,
+                                repository: intent.repository),
                             identity: identity, unattended: intent.unattended, admin: admin)
                     } else {
                         line = Line(
@@ -390,7 +490,9 @@ package actor TidyJournal {
                 trash.appending(path: name),
                 Identity(
                     device: spot.device, inode: spot.inode, parentDevice: spot.parentDevice,
-                    parentInode: spot.parentInode, trashDevice: Int64(bin.device), trashInode: UInt64(bin.inode)
+                    parentInode: spot.parentInode, trashDevice: Int64(bin.device),
+                    trashInode: UInt64(bin.inode),
+                    movedAtNanoseconds: nil
                 )
             )
         }
@@ -428,11 +530,20 @@ package actor TidyJournal {
     func finish(_ run: TidyRun) throws { try begin(run) }
 
     /// `folder` must be the open Trash folder the item went to.
-    private static func matches(_ folder: Int32, _ name: String, _ identity: Identity) -> Bool {
+    private static func matches(_ folder: Int32, _ name: String, _ identity: Identity, purging: Bool = false)
+        -> Bool
+    {
         var trash = stat()
         var info = stat()
         guard fstat(folder, &trash) == 0, fstatat(folder, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
             return false
+        }
+        if purging {
+            let modified = info.st_mtimespec
+            let changed = info.st_ctimespec
+            guard identity.covers(modified.tv_sec, modified.tv_nsec),
+                identity.covers(changed.tv_sec, changed.tv_nsec)
+            else { return false }
         }
         return Int64(trash.st_dev) == identity.trashDevice && UInt64(trash.st_ino) == identity.trashInode
             && Int64(info.st_dev) == identity.device && UInt64(info.st_ino) == identity.inode

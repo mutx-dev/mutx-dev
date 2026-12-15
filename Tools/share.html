@@ -3,48 +3,42 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<title>MUTX for Mac — Storage and cleanup</title>
 <style>
   @font-face { font-family: Geist; src: url(../Site/fonts/Geist.woff2) format("woff2"); font-weight: 100 900 }
-  html, body { margin: 0; width: 1200px; height: 630px; overflow: hidden }
-  body {
-    position: relative;
-    background: #f6f5f0;
-    color: #1c1d1b;
-    font-family: Geist, sans-serif;
-    -webkit-font-smoothing: antialiased;
-  }
-  svg.weave { position: absolute; inset: 0; width: 1200px; height: 630px; fill: none; stroke-linecap: butt }
-  .brand { position: absolute; left: 56px; top: 56px; display: flex; align-items: center; gap: 12px;
-    font-size: 25px; font-weight: 760; letter-spacing: .035em }
-  h1 { position: absolute; left: 52px; top: 152px; margin: 0; font-size: 94px; font-weight: 560;
-    letter-spacing: -.06em; line-height: 1.02 }
+  html, body { margin: 0; width: 1200px; height: 630px; overflow: hidden; color-scheme: dark }
+  body { position: relative; background: #111112; color: #fcfbf8; font: 16px/1.5 Geist, sans-serif; -webkit-font-smoothing: antialiased }
+  .weave { position: absolute; inset: 0; width: 1200px; height: 630px; fill: none }
+  .brand { position: absolute; left: 63px; top: 56px; width: 175px }
+  h1 { position: absolute; left: 60px; top: 167px; margin: 0; font-size: 112px; font-weight: 595; letter-spacing: -.055em; line-height: .98 }
   h1 span { color: #ff4d00 }
-  p { position: absolute; left: 56px; top: 382px; width: 600px; margin: 0; font-size: 27px; line-height: 1.38;
-    letter-spacing: -.02em; color: #3d3e38 }
-  code { font: 500 25px ui-monospace, Menlo, monospace; letter-spacing: -.03em }
-  .icon { position: absolute; left: 712px; top: 122px; width: 360px; filter: drop-shadow(0 22px 34px #1c1d1b30) }
+  p { position: absolute; left: 65px; top: 415px; margin: 0; font-size: 32px; font-weight: 430; letter-spacing: -.046em; color: #d3d2d0 }
+  .icon { position: absolute; left: 701px; top: 104px; width: 402px }
 </style>
 </head>
 <body>
-  <svg class="weave" viewBox="0 0 1200 630"></svg>
-  <div class="brand"><img src="../Site/mark.svg" width="36" height="36" alt="">MUTX</div>
-  <h1>Clean up after<br>your agents<span>.</span></h1>
-  <p>Removes the worktrees, <code>/tmp</code> folders<br>and caches agents leave behind.<br>No tokens spent. Undo for every step.</p>
+  <svg class="weave" viewBox="0 0 1200 630" aria-hidden="true"></svg>
+  <img class="brand" src="../Site/wordmark.svg" alt="MUTX">
+  <h1>Make room<br>to build<span>.</span></h1>
+  <p>Storage and cleanup for Mac.</p>
   <img class="icon" src="../Site/icon.png" alt="">
   <script>
-    // The site's weave, swept in from the lower left and out past the icon.
     const art = document.querySelector('.weave')
-    for (const [layer, color] of ['#9f9481', '#ff4d00', '#f89748'].entries()) {
-      for (let i = 0; i < 32; i++) {
-        const t = i / 31
-        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
-        const y = 520 + 34 * layer + t * 70
-        const end = 150 + 120 * layer - t * 110
-        path.setAttribute('stroke', color)
-        path.setAttribute('stroke-width', layer === 0 ? '.8' : '1.3')
-        path.setAttribute('d', `M-20 ${y} C 300 ${y} 420 ${600 - 90 * t} 760 ${520 - 40 * layer} S 1080 ${end + 90} 1230 ${end}`)
-        art.append(path)
+    for (const [layer, color] of ['#a69a82', '#ff620d', '#ff9853'].entries()) {
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path')
+      const strands = []
+      for (let i = 0; i < 21; i++) {
+        const t = i / 20
+        const start = 526 + layer * 51 + 83 * t
+        const middle = 333 + layer * 18 + 30 * t
+        const end = 16 + 121 * t + layer * 122
+        strands.push('M-10 ' + start + ' C 330 ' + (598 + layer * 54 - 134 * t) + ' 620 ' +
+          (580 - 32 * layer - 112 * t) + ' 884 ' + middle + ' S 1150 ' + (70 + 225 * t + layer * 60) + ' 1230 ' + end)
       }
+      path.setAttribute('stroke', color)
+      path.setAttribute('stroke-width', [1.15, 1.75, 1.25][layer])
+      path.setAttribute('d', strands.join(' '))
+      art.append(path)
     }
   </script>
 </body>

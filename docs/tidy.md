@@ -1,21 +1,31 @@
-# Tidy: deterministic cleanup for machines that run agents
+# How MUTX measures and cleans up Mac storage
 
-MUTX keeps a Mac that runs coding agents around the clock tidy without asking an AI to clean up. Rules are code. The same inputs always give the same plan. Nothing spends tokens, and every action can be explained, replayed and undone.
+MUTX finds unused files with local rules. Each finding explains why it qualifies. A scan leaves files in place. Cleanup rechecks each item before acting, and Activity records what happened.
 
-Bollard shows what is running. MUTX removes what running things left behind, using Bollard and its own process census to avoid anything still in use.
+MUTX checks open files and active processes. The optional signed [Bollard](https://getbollard.pages.dev/) app also reports active project folders. When that protection is enabled, cleanup stops if MUTX can’t verify Bollard or read its report.
 
-## Why
+## Cleanup levels
 
-Agents leave work behind in places no single harness owns:
+The [three levels](guide.md#choose-what-to-move) are one-time previews. Changing levels leaves saved rules, idle times and schedules unchanged. All three use Trash. Permanent tool commands and system helper actions are separate.
 
-- `mktemp` workspaces in `/private/tmp`, many of them linked Git worktrees (measured here: 62 GiB, growing about 19 GiB a day)
-- harness worktrees in `~/.codex/worktrees`, `<repo>/.claude/worktrees`, `~/.cursor/worktrees` and `~/.t3`
-- dependency folders such as `node_modules`, `.venv`, `.build` and `target`, repeated in every worktree
-- `pytest-of-$USER` base temps, Node's compile cache, Playwright profiles and screenshots
-- session logs, transcripts and debug output
-- simulators, DeviceSupport, DerivedData and Playwright browser revisions
+- **Sweep** includes disposable tool caches, logs, diagnostic reports, temporary tool files and empty Codex worktree folders. Only eligible `regenerable` items can move immediately. A review requirement or a previous correction keeps an item out of Sweep. The button works with scheduling off.
+- **Deep** adds idle builds, dependencies, finished worktrees, downloaded tool components and caches from closed browsers. It rechecks generated files with the `developer-outputs` rule. You select and confirm what moves.
+- **MOAB** can include more folders for this scan, generated output outside Git, additional developer caches and idle linked worktrees. It shortens some default idle times to one hour while keeping custom waits. You select and confirm what moves.
 
-Each harness cleans only its own data, if it cleans at all. MUTX gives one deterministic view across all of them and reports what it cannot explain.
+**Browser caches** in Deep and MOAB cover known web and code cache layouts under `~/Library/Caches` for supported Chromium browsers and Firefox. The `browser-caches` rule checks for a closed browser, an idle profile and 24 hours of inactivity by default. It skips unrecognized cache contents. History, cookies, logins and site data stay in place.
+
+**Whole projects** require a separate [GitHub check](guide.md#review-whole-projects) in MOAB. Only explicitly chosen projects can trigger a remote check. MUTX checks local files and history, then uses Git and GitHub CLI to compare branch and tag IDs over HTTPS. Local edits, ignored files, extra worktrees or unverified history block the move. Verification uploads no files and creates no backup. Each verified project needs its own selection. MUTX repeats the checks before moving it.
+
+### Apps, files and iCloud
+
+These [optional reviews](guide.md#review-personal-files) open separately in MOAB. Nothing starts selected. They never enter a scheduled cleanup or developer batch.
+
+| Review | What MUTX checks | What can move |
+|---|---|---|
+| **Files & iCloud** | Large files and collections from 500 MB. Checks local metadata, ownership, activity, project markers and protections. | Selected local media, media-only folders and eligible installers. Mixed collections offer separate choices. Documents, managed libraries, mail and iCloud storage get advice only. |
+| **Copies** | Names and sizes suggest pairs in Downloads, Movies, Music and Pictures. **Compare** streams just the chosen local pair in 256 KiB chunks. | A checkbox becomes available only after a byte-for-byte match. MUTX rechecks both files’ identities and activity before moving the selected file. The other file stays. Archives are suggestions only. |
+| **Apps** | Standalone, user-owned apps in `~/Applications` and `/Applications`. MUTX reads bundle metadata and checks the layout, ownership and activity. The default idle time is 24 hours. | Each eligible bundle and verified download cache is a separate choice. Only `fsCachedData` linked to one eligible app can qualify as a cache. Settings, databases, accounts and saved projects stay. |
+| **AI & tools** | Local model weights, datasets, virtual disks, agent data and installed toolchains. | Suggestions only. Use the owning tool to manage shared files and virtual disks. |
 
 ## Safety model
 
@@ -31,17 +41,17 @@ Every rule declares a **safety class**. The class caps what the rule may do.
 
 - **off:** the rule doesn't run.
 - **review:** findings are listed and a person confirms them.
-- **automatic:** scheduled runs, the CLI's `--tidy`, MCP `tidy` and hooks act on findings without asking, once the master switch `policy.automatic` is on.
+- **automatic:** scheduled runs, the CLI's `--tidy`, MCP `tidy_apply` without a plan ID and hooks act on findings without asking, once the master switch `policy.automatic` is on.
 
-A finding qualifies only if all of these hold:
+For an ordinary file or folder to qualify, MUTX checks the following conditions.
 
 1. **Owned and local.** It belongs to the current user, is on the data volume, and its path contains no symlinks (`O_NOFOLLOW_ANY`). The scanner never follows mounts, so `devicefs`, network and iCloud-only placeholders (dataless files) don't count.
 2. **Not protected:**
    - not on the policy's protected list
    - no `.mutx-keep` file in it or any ancestor
-   - not inside an iCloud-synced folder (`~/Desktop`, `~/Documents`, `~/Library/Mobile Documents`)
+   - outside Desktop, Documents, `~/Library/Mobile Documents` and `~/Library/CloudStorage`, even when sync is off
    - not a Time Machine or Archives folder
-   - not a Git-tracked path
+   - generated output in a Git checkout must be ignored and untracked
 3. **Not live.** No process of the user has its working directory or an open file at or under the path, and no Bollard workload runs there. If the census is incomplete, everything counts as live. Rules that wait for a program by name also see tools that run under an interpreter: the census names `node`, `python`, `ruby`, `perl`, `bun`, `deno` and `java` processes by their script or main class as well, without a script extension or version suffix. So `yarn.js` counts as `yarn`, `pip3.12` and `python -m pip` as `pip`, and a Gradle daemon (`java … GradleDaemon`) as `GradleDaemon`.
 4. **Idle.** The newest modification inside the item is older than the rule's idle time.
 5. **Rule evidence.** The rule's own test passes. For example, a pytest base temp that isn't the newest three, a clean agent worktree whose changes landed, or a Playwright revision no install references.
@@ -56,19 +66,27 @@ A finding qualifies only if all of these hold:
 - `command`: a short allowlist of vendor commands, such as `xcrun simctl delete <udid>`.
 - `system`: a root-owned item that the optional system helper checks again as root and moves into its holding folder. See [System areas and Endpoint Security](#system-areas-and-endpoint-security).
 
-**Agent worktrees.** Removal loses only what exists nowhere else, so MUTX keeps a worktree only for that:
+**Agent worktrees.** MUTX keeps a checkout for any of the following reasons.
 
 - uncommitted or untracked files, hidden edits, a paused Git operation, nested repositories, unpushed submodules
-- ignored files it can't rebuild, such as `.env` or notes. Dependency and build output, and ignored entries that hold nothing but symbolic links (agents link `.context` and `node_modules` to the main checkout), lose nothing.
+- ignored files it can't rebuild, such as `.env`, notes or test evidence saved alongside a Python install. An ignored `.venv` or `venv` with unexpected top-level entries such as `dot-ui-evidence` or `dot-release-checks` keeps the worktree. Removing a link to the main checkout's `.context` or `node_modules` leaves its target intact.
 - a lock, a process using it, an active T3 thread or a protection
 - unpushed commits only when the repository itself is in a temporary folder. Otherwise the commits stay on their branch, and the executor pins a detached HEAD under `refs/mutx/` before removal.
 
 Landed worktrees qualify after 24 idle hours and the rest after a week, or after 48 hours in a temporary folder, where macOS starts deleting files untouched for three days. Both rules are `recoverable`, so they run automatically only once the person turns them on.
 
+**Dot worktrees always require review.** In your chosen project folders, MUTX checks that Git links the checkout to a sibling repository and that each points back to the other. The folder must follow `<project>-dot-<task>` and the checked-out branch must follow `<namespace>/dot-<task>`. The two task names can differ. The Dot rule waits for the longer of its own idle period and the applicable landed or abandoned period, by default 24 hours after landing or seven days otherwise. Enabling automatic cleanup for other agent worktrees leaves Dot in review.
+
+**Kept worktrees** shows recent checkouts and why others are held. In ordinary surveys, a linked checkout with no verified agent owner is listed for inspection only. This includes a Dot-shaped folder with a detached HEAD or a branch that does not match.
+
+**MOAB can also review ordinary linked worktrees.** The one-time `developer-worktrees` rule uses Git’s registration, independent of the checkout’s folder and branch names. Both the checkout and its Git records must be in the chosen project folders, outside temporary storage. MUTX checks that the two point to each other, that the checkout has been idle for at least an hour and that the same file, Git and activity checks above pass. The main checkout stays in place. A local branch keeps its commits, and MUTX pins a detached commit under `refs/mutx/` before moving the folder. Undo restores the checkout and Git record together.
+
+MUTX checks processes again after Git verification, including Bollard workloads when enabled. It keeps an item if that check fails. A new protection inside a worktree’s Git records blocks removing those records, including when pruning missing worktrees.
+
 **Dependencies and build output.** Two rules share one walk of the project folders and the same evidence for every folder. Git ignores it and tracks nothing inside it. Git tracks the manifest beside it (`package.json`, `Package.swift`, `Cargo.toml`, …). Where the kind has lockfiles, one pins what an install would restore. No process works anywhere in the checkout or in a worktree that links to the folder. The checkout has no edit, index change or untracked file newer than the rule's idle time. For build output, MUTX read the whole tree, so its newest write counts as activity.
 
 - `idle-dependencies` (`recoverable`, two weeks): `node_modules`, `.venv`, `venv`, `Pods`, `.terraform` and `.pixi`. Restoring them takes a lockfile install (`npm ci`, `uv sync`, `pod install`), which the finding names. Packages installed by hand don't come back.
-- `idle-build-outputs` (`regenerable`, 72 hours): `.build`, `target`, `DerivedData` inside a checkout, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.gradle`, `.angular`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.tox`, `.nox`, `.zig-cache`, `zig-cache`, `.stack-work` and `dist-newstyle`. The build command people already run recreates them with no extra step, so they're tidied automatically. 72 hours outlasts a weekend away (Friday evening to Monday morning is about 63 hours), so returning to a checkout doesn't start with a full rebuild, and it matches macOS's own three-day cleanup of temporary files. 48 hours would empty most build folders every weekend. A week would hardly differ from dependencies. A Rust `target` can take long to rebuild; raise the rule's hours or protect the checkout where that matters. Build folders are often the largest items MUTX removes, and a build brings them back, so items this rule trashed in an automatic run skip the grace period: the next unattended run empties them from Trash, an hour later on the hourly schedule. Until then Undo still puts them back. Deleting them outright instead would bypass the journal's identity checks and receipts for a saving of one hour.
+- `idle-build-outputs` (`regenerable`, 72 hours): `.build`, `target`, `DerivedData` inside a checkout, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.gradle`, `.angular`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.tox`, `.nox`, `.zig-cache`, `zig-cache`, `.stack-work` and `dist-newstyle`. The next build recreates them. These folders must be idle for three days by default. The scan and the final check both keep nested checkouts. The selected Trash period applies to these builds too.
 - `build-caches` still takes stale compiler and bundler caches inside the build folders of checkouts in use.
 
 **Tool caches.** A cache in home that one tool owns is cleared with that tool's own command when it has one that works outside a project, and moved to Trash otherwise. Each command is on the executor's allowlist, runs from `/` with a fixed environment, and names the cache folder explicitly, so a location in the tool's own configuration can't send it somewhere MUTX didn't check. A Corepack shim never counts as the tool, because it may download a package manager first. Each cache waits while a program that writes it runs.
@@ -88,7 +106,7 @@ A command's removal can't be undone from Trash. The journal records it as remove
 
 **New rules:** a rule an update adds that is `regenerable` joins automatic tidying when the master switch is on, and the app names it. Any other new rule suggests until the person chooses.
 
-**Grace:** items trashed by automatic runs stay in Trash for `policy.graceHours` (72 by default), or for a rule's own shorter `graceHours` (0 for `idle-build-outputs`). After that, MUTX permanently removes only the items it moved itself, matched by identity. Items a person trashed after review stay until the person empties Trash. Items the system helper holds have no Trash to empty, so they are deleted after the grace period whoever approved them, even with automatic tidying off.
+**Trash and recovery.** Automatic moves stay in Trash for at least `policy.graceHours` (72 hours by default). Zero leaves them there until you empty Trash. MUTX only purges an automatic move if its identity still matches and the folder and its contents have stayed unchanged since the move. Missing timestamps, including older receipts, keep the item in Trash. Manual moves stay until you empty it. The optional helper holds system items separately. Those expire after the configured period even with automatic cleanup off, subject to the helper’s minimum hold. Vendor commands bypass Trash. Deleting any simulator requires individual review because its apps and data cannot be recovered.
 
 **Corrections:** MUTX learns from the person without a model. Putting back an item a rule removed (Undo, `mutx --undo`), or protecting a path a rule found in the last survey, records a correction for that rule in `policy.json` under `corrections`, with the item, its scope and the date. The scope is the item's folder, or for worktree removals the repository (its common Git directory). Corrections only ever make a rule ask first:
 
@@ -102,11 +120,13 @@ A command's removal can't be undone from Trash. The journal records it as remove
 
 **Survey cache:** a survey keeps what it measured in `survey-cache.plist` beside the journal: tree sizes and dates, folder listings and per-worktree Git results, each with the folders it depends on. The next survey replays FSEvents from the saved event id and measures again only what changed below those folders. Lost or wrapped event history, another volume's history, an event id from the future or a cache over a day old starts over. It holds paths, sizes, dates, file identities and Git-derived names and counts, never file contents. Only finding reads it. Acting checks every item from scratch.
 
-**Snapshot:** a survey of every shipped rule is saved to `survey.json`. The app shows it at launch, marked "Updating…" until the new survey finishes, and `mutx --plan --cached` plans from it at once. A plan is as old as its survey, so one from a survey over an hour old can't be applied.
+**Snapshot.** A full survey of enabled rules is saved to `survey.json`. The command `mutx --plan --cached` can reuse it. Saved command-line plans expire one hour after the survey. The app requires a fresh cleanup preview after four hours.
+
+**Session data.** The `claude-orphan-transcripts` rule looks for `cwd` and `relocatedCwd` in the first 64 KiB of each of the three newest transcripts available per Claude Code project. This can run with Usage off. The rule only proposes review if it finds recorded folders and all of them are missing. It never saves transcript text. Separately, [Usage](guide.md#local-by-design) reads local Codex and Claude Code logs for counts and estimates only after opt-in.
 
 ## Rules
 
-Every shipped rule, in the order the engine runs them. **Idle** is the default idle time; policy can change it. Rules that act by `report` list what they find with its size and never act.
+These are the standard rules available to a full survey. **Idle** gives the default wait. Policy can change it. A `report` lists sizes without offering a cleanup action. The [one-time reviews](#cleanup-levels) have additional checks and use separate rules.
 
 | Rule | Class | Default | Idle | Acts by | What qualifies |
 |---|---|---|---|---|---|
@@ -128,16 +148,17 @@ Every shipped rule, in the order the engine runs them. **Idle** is the default i
 | `prunable-worktrees` | regenerable | automatic | — | pruneWorktrees | Git entries for linked worktrees whose folders no longer exist. Pruning removes only Git's records. |
 | `landed-agent-worktrees` | recoverable | review | 24 h | removeWorktree | Clean agent worktrees whose changes are already in the default branch, including squash merges. |
 | `abandoned-agent-worktrees` | recoverable | review | 7 d | removeWorktree | Clean agent worktrees that never landed, idle for a week. Their commits stay on their branch in the repository. |
+| `dot-worktrees` | irreplaceable | review | 24 h or 7 d | removeWorktree | Clean linked siblings in chosen project folders with Dot folder and branch names. Always requires review. |
 | `orphan-worktree-folders` | irreplaceable | review | 3 d | trash | Agent worktree folders whose Git link is broken. Review their files before removing them. |
 | `git-temp-objects` | regenerable | automatic | 1 h | trash | Half-written packs and quarantine folders that a stopped fetch, push or gc left in a repository's object store. |
-| `worktree-report` | irreplaceable | review | — | report | Agent worktrees with uncommitted or precious files, unpushed commits in a temporary repository, a paused Git operation, an active T3 thread, a lock or a process using them. Listed for their size only. |
+| `worktree-report` | irreplaceable | review | — | report | Recent, busy, protected or otherwise held worktrees and project worktrees without a verified agent owner. Listed for inspection only. |
 | `idle-dependencies` | recoverable | review | 14 d | trash | node_modules, virtual environments and other lockfile installs that Git ignores, in checkouts nobody touched for two weeks. |
 | `idle-build-outputs` | regenerable | automatic | 72 h | trash | Build output and tool caches that Git ignores and the next build recreates, in checkouts nobody touched for three days. |
 | `build-caches` | regenerable | automatic | 14 d | trash | Next.js, Turborepo, SwiftPM module and Rust incremental caches that Git ignores and nobody used for two weeks. |
 | `xcode-derived-data` | regenerable | automatic | 14 d | trash | Per-project build products in Xcode's DerivedData that no build touched for two weeks. |
 | `xcode-device-support` | recoverable | review | 30 d | trash | Symbols Xcode copied from older OS versions, keeping the two newest per platform. |
-| `unavailable-simulators` | regenerable | automatic | 24 h | command | Shut-down simulators whose runtime is no longer installed, so they can't boot. |
-| `simulators` | recoverable | review | 30 d | command | Shut-down simulators not booted for a month, including ones never booted. |
+| `unavailable-simulators` | irreplaceable | review | 24 h | command | Shut-down simulators whose runtime is no longer installed, so they can't boot. |
+| `simulators` | irreplaceable | review | 30 d | command | Shut-down simulators not booted for a month, including ones never booted. |
 | `playwright-browsers` | recoverable | review | 14 d | trash | Browser revisions no installed Playwright needs, always keeping the newest of each browser. |
 | `puppeteer-browsers` | recoverable | review | 14 d | trash | Browser builds no installed Puppeteer pins, always keeping the newest of each browser. |
 | `package-manager-caches` | recoverable | review | — | command | Runs uv's and npm's own cache maintenance, which keeps what installs still need. |
@@ -161,8 +182,8 @@ Every shipped rule, in the order the engine runs them. **Idle** is the default i
 | `electron-app-caches` | regenerable | automatic | 7 d | trash | Browser-engine caches of other Electron apps, such as Slack, Discord or Postman, unused for a week while the app is closed. |
 | `xcode-archives` | irreplaceable | review | 90 d | trash | Archived builds in Xcode's Organizer not touched for 90 days. Keep the ones for builds you still ship. |
 | `ios-backups` | irreplaceable | review | 90 d | trash | Local iPhone and iPad backups not updated for 90 days. Finder can also list and delete them. |
-| `local-models` | irreplaceable | review | — | report | Models that LM Studio, Ollama, Hugging Face, PyTorch and Whisper downloaded. Listed for their size. |
-| `vm-disks` | irreplaceable | review | — | report | Disk images of agent sandboxes and container VMs, with each vendor's own way to shrink them. |
+| `local-models` | irreplaceable | review | — | report | Local models, weights and datasets, including LM Studio, Ollama, Hugging Face, llama.cpp, GPT4All, Jan, PyTorch and Whisper. Manage them in the tool that downloaded them. |
+| `vm-disks` | irreplaceable | review | — | report | Agent sandboxes, virtual machines, container disks and emulator data. Review them in the owning app. |
 | `installed-toolchains` | recoverable | review | — | report | Language runtimes, CLI tools, editor extensions and agent runtimes. Listed for their size. |
 | `agent-app-data` | irreplaceable | review | — | report | History, state and plugin data of coding agents and their apps. Listed for their size; the apps manage them. |
 | `system-installers` | recoverable | review | 30 d | system | Install macOS apps in /Applications for a macOS older than the one running. |
@@ -174,7 +195,7 @@ Every shipped rule, in the order the engine runs them. **Idle** is the default i
 
 The `system-` rules find nothing until the system helper is on, and always ask first, whatever their class.
 
-The tool folders among these use the same evidence: a tracked manifest beside the folder, Git ignores the folder, and a lockfile where one pins the restore. `.terraform` and `.pixi` are installs from a lockfile, so `idle-dependencies` keeps them; the rest are rebuilt by the tool that made them, so they're build output.
+The standard `idle-dependencies` and `idle-build-outputs` rules check for a tracked manifest beside an ignored folder and a lockfile where the install needs one. The one-time `developer-outputs` rule also checks the files inside. A generic name such as `build` or `obj` alone never qualifies a folder.
 
 ### Compared with other cleaners
 
@@ -182,7 +203,7 @@ Checked on 2026-12-13 against the sources of [kondo](https://github.com/tbilling
 
 | Others target | MUTX |
 |---|---|
-| Project build and dependency folders (kondo, npkill, Mole `purge`) | `idle-dependencies`, `build-caches`. Not `build`, `bin`, `obj`, `vendor`, `deps` or Unity and Unreal folders: the names are too generic to tell from source. |
+| Project build and dependency folders (kondo, npkill, Mole `purge`) | `idle-dependencies`, `idle-build-outputs`, `build-caches`. MOAB can also review verified CMake `build` and .NET `obj` output. |
 | Xcode DerivedData, DeviceSupport, Archives, documentation cache (DevCleaner, Mole, CleanMyMac) | `xcode-derived-data`, `xcode-device-support`, `xcode-archives` (review only), `xcode-caches` |
 | Simulators and runtimes (`simctl delete unavailable`, `simctl runtime delete`, Mole) | `unavailable-simulators`, `simulators`, `simulator-runtimes` (through `simctl runtime delete`) |
 | `brew cleanup`: old kegs, downloads, logs | `homebrew-old-versions`, `homebrew-cache`, Homebrew logs in `dev-tool-logs`. Old cask versions stay. |
@@ -191,7 +212,7 @@ Checked on 2026-12-13 against the sources of [kondo](https://github.com/tbilling
 | Android SDK, emulators, Gradle daemons (Mole) | `android-system-images`, Android and Gradle caches in `app-caches` and `download-caches`, virtual devices in `vm-disks` |
 | JetBrains, VS Code and Electron app caches and logs (Mole, CleanMyMac) | `ide-caches`, `dev-tool-logs`, `app-caches`, `electron-app-caches` |
 | iOS device backups, crash reports (CleanMyMac) | `ios-backups` (review only), `diagnostic-reports` |
-| Browser caches, mail downloads, language files, app leftovers (CleanMyMac, Pearcleaner, Mole) | Out of scope: not what developer tools or agents leave. |
+| Browser caches, mail downloads, language files, app leftovers (CleanMyMac, Pearcleaner, Mole) | Deep and MOAB review idle browser caches. MOAB offers eligible app bundles and verified download caches separately. Mail downloads and unmatched caches get advice only. MUTX leaves language files in place. |
 
 ## System areas and Endpoint Security
 
@@ -248,19 +269,37 @@ Once a minute it appends one record per user to `/Library/Application Support/MU
 
 ## Surfaces
 
-- **App:** a Tidy section that shows how much space was reclaimed and what is next, plus the rule list with per-rule modes, the worktree census, coverage, and activity with Undo. The app surveys when it comes to the front or the menu bar panel opens, at most once per monitoring interval. In the background it surveys nothing and only rereads the journal for notices, so a closed window costs no CPU; the LaunchAgent keeps `status.json` current.
-- **Menu bar:** free space, reclaimed today, the next run and the last run's result.
+- **Cleanup** shows the amount eligible at the selected level and the largest categories. **Storage** measures folders. **Activity** records what was moved and offers Undo where possible.
+- **Tools** contains worktree review, rules, coverage, optional usage estimates, settings and a shortcut to Bollard when installed.
+- **General settings** sets the developer folders for cleanup. The locations in **Monitoring** are for measuring storage. Removing a developer folder from cleanup leaves the folder and its files intact.
+- **Menu bar** shows free space, the latest scan and recent activity. Expand the details for the next run.
 - **Schedule:** a LaunchAgent (`SMAppService.agent`) runs `MUTX --tidy --trigger scheduled` hourly, even when the app is closed. It has no UI and makes no network calls.
 - **CLI** (bundle executable, symlinked as `mutx` by the user):
-  - `--status`, `--plan [--cached]`, `--apply <plan-id>`, `--tidy`, `--undo <run-id>`, `--protect <path>`, `--explain <path>`, `--forget-corrections [rule]`, `--rules`, `--worktrees`, `--coverage`, `--usage`, `--hook-snippet claude|codex`
+  - `--status`, `--plan [--cached]`, `--apply <plan-id>`, `--tidy`, `--recovery [run-id]`, `--undo <run-id> [--entry <entry-id>]`, `--protect <path>`, `--explain <path>`, `--forget-corrections [rule]`, `--rules`, `--worktrees`, `--coverage`, `--usage`, `--hook-snippet claude|codex`
   - `--index [--verify | --bench]`, `--size <path> [--since <generation>]`, `--resident [--seconds <n> | --enable | --disable]` (see [Disk index](#disk-index))
   - `--json` everywhere
   - Exit codes: 0 done, 2 refused or partial, 3 nothing to do, 1 error
 - **MCP** (`MUTX --mcp`, stdio):
   - `tidy_status`, `tidy_plan`, `tidy_apply` (automatic findings only, unless a plan id from a person is given)
-  - `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary`, `disk_coverage`, `folder_usage`
+  - `recovery` (read-only), `tidy_undo` (one item), `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary`, `disk_coverage`, `folder_usage`
 - **Hooks:** a harness can run `mutx --tidy --trigger hook --scope <cwd>` when a session ends. That cleans what the session left behind, deterministically, with no model call.
-- **Bollard:** MUTX reads `bollard --json` workload directories, including project roots and every member's working directory. Bollard can read `~/Library/Application Support/dev.mutx.desktop/status.json` to show reclaimable bytes per project.
+- **Bollard** is optional. MUTX checks the signature and executable of `/Applications/Bollard.app` before requesting its local `--json` report. The report can include project roots and the working folders of individual processes.
+
+### Recovery for people and agents
+
+`mutx --recovery --json` lists runs with items still recorded in Trash or purged by MUTX. Pass a run ID to inspect a particular run, including items already put back. The read-only MCP tool `recovery` accepts the same optional `run_id`. Neither interface opens a project, runs a project command or contacts GitHub.
+
+Each entry includes its ID, original path, cleanup rule, state and recovery guidance. For ordinary Trash, `undoable` checks the identity of the item, its Trash folder and its original parent, that the destination is free, and the same checks for a worktree’s trashed Git record. A missing or replaced copy fails the check. For a held system item the value is `null` because the system helper must verify it. Command actions have no Trash copy and omit their arguments.
+
+Use `mutx --undo <run-id> --entry <entry-id>` to put back just one item. The CLI without `--entry` retains its existing run-wide Undo. The MCP tool `tidy_undo` accepts `run_id` and `entry_id`, and requires the latter whenever more than one item remains in Trash. Undo rechecks identity under the tidy lock and never replaces an existing path.
+
+New worktree receipts include the local Git directory, branch if attached and full commit ID. A verified GitHub checkout receipt includes the owner, repository name, branch and full commit ID, without the remote URL. If the Trash copy is gone, these fields identify the revision to look for. The branch may have moved or access may have changed since cleanup. Older receipts may lack these fields.
+
+When MUTX knows how the item can be recreated, `recreate.kind` identifies the recovery method and `recreate.steps` describes it. These steps cover linked worktrees, verified GitHub checkouts, generated developer output, dependencies and known caches. MUTX supplies these instructions from its own rules and never executes them. If the method is unknown, `recreate` is `null`.
+
+One-time actions require a new selection in the app after Undo. These include `browser-caches` and `developer-outputs` in Deep or MOAB, plus `developer-worktrees`, `developer-caches`, `verified-github-checkouts`, `personal-media`, `personal-copies` and `personal-apps` in MOAB. Schedules, command-line plans, MCP approvals and Redo cannot repeat those actions. Keep the Trash copy of personal files you may want back.
+
+`mutx --worktrees` shows removal evidence and the reasons MUTX keeps each checkout. Its JSON output remains an array of rule groups. A partial survey returns exit code 2 with a `problem` on affected groups or `census: false` for an incomplete process check. The MCP `worktrees` tool returns the same results.
 
 ## Coverage
 
@@ -270,7 +309,7 @@ The Coverage view measures the whole data volume without root: home, `$TMPDIR`, 
 | --- | --- |
 | **Explained by rules** | Inside a rule's territory or a storage location MUTX tracks. |
 | **Known project work** | Inside a Git checkout (a folder with a `.git` folder or file) or a bare repository (`HEAD`, `objects` and `refs`) that no rule explains. Dependency and build folders inside checkouts stay with their rules. A walk root is never a checkout itself, so a dotfiles repository in home doesn't claim all of home. |
-| **Your files** | Desktop, Documents, Downloads, Movies, Music, Pictures, Public, iCloud Drive (`Library/Mobile Documents`), `Library/CloudStorage`, media libraries (`.photoslibrary`, `.musiclibrary`, `.tvlibrary`, `.imovielibrary`, `.fcpbundle`, `.logicx`, `.band`, `.aplibrary`, `.lrdata`, `.sparsebundle`) and folders in home named `archive*` or `backup*`. They're recognised by place and folder type; MUTX never reads their contents. |
+| **Your files** | Desktop, Documents, Downloads, Movies, Music, Pictures, Public, iCloud Drive (`Library/Mobile Documents`), `Library/CloudStorage`, media libraries (`.photoslibrary`, `.musiclibrary`, `.tvlibrary`, `.imovielibrary`, `.fcpbundle`, `.logicx`, `.band`, `.aplibrary`, `.lrdata`, `.sparsebundle`) and folders in home named `archive*` or `backup*`. Coverage identifies them by location and folder type without reading file contents. |
 | **Apps and system data** | `~/Applications`, `~/Library`, everything outside home on the data volume, and other users' files in shared temporary folders. |
 | **Unexplained** | Measured, but none of the above. The report lists the largest such folders. |
 
@@ -302,9 +341,9 @@ Some folders macOS denies to every app, such as `$TMPDIR/TemporaryItems`. Granti
 
 A folder's size isn't what deleting it returns. APFS clones share blocks, hard links keep a file alive elsewhere, and local snapshots keep deleted blocks. At plan time, for findings that move a path to Trash or remove a worktree, MUTX measures what each frees with `ATTR_CMNEXT_PRIVATESIZE`, the clone reference count and hard-link counts. A clone group or hard-linked file counts only when every copy is inside the finding. Each finding gets 3 seconds and a plan 30 seconds in all; when time runs out, the finding falls back to its full size with a note. Plans, the review sheet and finding rows show both when they differ by more than 1 % and 1 MiB, for example "8.2 GB, frees 1.1 GB: the rest is shared with clones". The plan id doesn't depend on it.
 
-Runs record the volume's free and purgeable space before and after, and each entry's promised bytes. Since items go to Trash first, space returns when Trash is emptied, so a run records how much it left there, and a purge records the items it emptied, what they promised and the change in free space. Reports, `--status`, `status.json` (`promised`, `inTrash`, `freed` on the last run) and Activity show "Promised X · free space +Y during the run · Z returns when Trash is emptied". Free space also moves with everything else on the Mac, so Y is evidence, not proof.
+Runs record free and purgeable space before and after cleanup. **Activity → Show chart** separates the **Cleanup estimate** from **Free space**. Restored items drop out of the estimate. Items in Trash still occupy space until deletion. The volume’s free space reflects every app on the Mac. The last run in `status.json` includes `promised`, `inTrash` and, when available, `freed`.
 
-Rules that explain without acting (`.report` findings) list what they keep with its size: `local-models` (LM Studio, Ollama, Hugging Face, PyTorch, Whisper), `vm-disks` (Claude's VM bundle, OrbStack, Colima, Lima, Tart), `installed-toolchains` (rustup toolchains other than the default, uv, pipx, pnpm, Go modules, editor extensions, agent runtimes) and `agent-app-data` (agent histories and app profiles). Each names the vendor's own way to shrink it. `docker-volumes` reports the same way. Reports never count toward pending bytes. `app-caches` (browser-engine and compiler caches of agent and editor apps, a week idle with the app closed), `download-caches` (pipx, `~/Library/Caches/bun`, Yarn 2's global cache, Deno, CocoaPods, Cargo, Gradle wrapper downloads, Poetry, PDM, Composer, conda and app update downloads, a month idle) and `agent-app-logs` (the Codex and Claude apps' logs) act. The pip, Yarn 1, Bun install, Gradle, SwiftPM and Go caches belong to the tool cache rules above.
+Report-only findings never count toward pending cleanup bytes. These include local models, virtual disks, installed toolchains, agent profiles and Docker volumes. Separate [cache and log rules](#rules) can act on verified tool output.
 
 ### Temporary folders on macOS
 
@@ -316,7 +355,7 @@ Verified on macOS 27.2.1 (26B131) on 2026-12-12:
 
 So the worktree report adds the keep reason `volatile` to kept worktrees in `/private/tmp` or `$TMPDIR` with uncommitted or untracked files, or with unpushed commits when their repository is there too, for example "In /private/tmp: uncommitted work is lost when macOS clears it". It only flags them; MUTX never moves work out of a temporary folder.
 
-Storage shows the largest name families in temporary folders, such as `pytest-of-*`, `node-compile-cache`, `archon-*` mktemp workspaces and `claude-<uid>`. **Explain** names the rules whose territory holds a family, closest first, and what the latest survey found there.
+Storage groups temporary files by name, including `pytest-of-*`, `node-compile-cache` and `claude-<uid>`. **Explain** shows which rules cover each group and what the latest survey found there.
 
 ## Disk index
 
@@ -375,78 +414,13 @@ Each one is optional. Onboarding shows all of them on one step, with what you lo
 |---|---|---|
 | Full Disk Access | Coverage can measure all of home, including Desktop, Documents and other apps' data, with no prompt per folder. The hourly LaunchAgent inherits it, so unattended runs never stop at a prompt. | Those folders are skipped and listed as unreadable. Storage and rules work as before. |
 | Notifications | Low disk space, fast growth and what a scheduled tidy reclaimed. | Status shows only in the app and menu bar. |
-| Background item | The hourly LaunchAgent (`SMAppService.agent`) that runs `MUTX --tidy --trigger scheduled`. macOS lists it under Login Items → Allow in the Background. | Nothing is tidied unless you click Tidy Now or an agent runs `mutx --tidy`. |
+| Background item | The hourly LaunchAgent (`SMAppService.agent`) that runs `MUTX --tidy --trigger scheduled`. macOS lists it under Login Items → Allow in the Background. | No hourly cleanup runs. You can still clean up manually. |
 | Login item | Opens MUTX at login, so free space and the last tidy stay in the menu bar. | Open MUTX yourself after a restart. |
 | System helper | Measures root-only areas and moves old installers, Xcode copies, simulator files and caches you approve into a holding folder (`SMAppService.daemon`). Approved in Login Items. | System areas stay unmeasured and untouched. |
 | Endpoint Security | Only in builds with an Endpoint Security profile. Shows which agent wrote what, and where. Approved in Login Items & Extensions, plus Full Disk Access for the extension. | MUTX sees folder sizes, not who wrote them. |
 
 MUTX detects Full Disk Access by opening files only that permission allows, such as `~/Library/Safari/Bookmarks.plist` and the system `TCC.db`. These fail with `EPERM` and never prompt. Recent macOS versions keep no per-user `TCC.db`, so it isn't used as a probe. When macOS offers to quit and reopen MUTX after the switch is turned on, onboarding resumes at the same step.
 
-Storage and discovery never ask for anything. Storage reads agent folders, `~/Pictures/Screenshots`, build caches and temporary folders. Discovery reads only folder names in conventional code folders and never follows symbolic links. Desktop, Documents and Downloads are read only when you add a folder there yourself.
+First-launch discovery checks folder names in conventional code locations, skips symbolic links and stays out of Desktop, Documents and Downloads. Storage measures agent folders, `~/Pictures/Screenshots`, build caches and temporary folders. With Full Disk Access, Coverage and the optional personal review can also measure restricted locations. [Files & iCloud](#apps-files-and-icloud) keeps Desktop, Documents and iCloud items advisory. Copies skips Downloads without Full Disk Access.
 
 The deep links are `x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles` for Full Disk Access, `x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=<bundle id>` for notifications, and `SMAppService.openSystemSettingsLoginItems()` for the background and login items.
-
-## Proposal: tiers, restore and the agents line
-
-Status: proposal, not built. It adapts Bollard's cleanup tiers. Bollard no longer tidies: MUTX is the one cleanup engine, and Bollard reports which processes use which folders (`bollard --who-uses`).
-
-MUTX and Bollard should take up no space themselves, so none of this adds caches, walks or files: only lines in the existing journal and policy. Bollard stays a process report and never deletes; MUTX lists no processes beyond its own liveness check and stops none.
-
-### Tiers
-
-Each tier is defined by who puts a removed item back. Tiers are presets over the existing safety classes, modes and master switch, not a new mechanism:
-
-| Tier | Policy | Restored by | Effect on coding |
-|---|---|---|---|
-| Watch | `policy.automatic` off. Every rule stays `off` or `review`, so nothing is removed unless a person approves it. | — | none |
-| Tidy | `policy.automatic` on. `regenerable` rules automatic, everything else `review`. | the command people already run: build, dev, install | the next build is slower |
-| Deep | Tidy, plus `recoverable` rules turned on for automatic one by one, as today | `mutx --restore`, or the agent as told by the agents line | the first agent or person in a checkout runs one command |
-
-`irreplaceable` rules stay `review` in every tier. If MUTX can't name how an item comes back, its rule isn't `recoverable`. A rule an update adds keeps following the tier: `regenerable` rules join Tidy, as they already do.
-
-### Onboarding
-
-1. The survey onboarding already runs is read-only and takes seconds.
-2. Onboarding shows three cards with numbers measured on this Mac by that survey, such as **Watch: 0 GB**, **Tidy: frees 38 GB** and **Deep: frees 112 GB**, each with the largest items it would remove. Tidy counts the `regenerable` findings, Deep adds the `recoverable` ones.
-3. The Deep card says plainly that agents need one line in their instructions and offers to add it ([The agents line](#the-agents-line)). Deep without the line is allowed; the card keeps a reminder.
-4. Settings can change the tier later. Lowering it never restores anything. Raising it shows the survey again. Editing a single rule's mode afterwards shows the tier as Custom.
-
-From Bollard's version, MUTX keeps its own safety model instead: items go to Trash with a grace period and Undo rather than being deleted outright, idle time is measured on the whole checkout rather than a two-hour window, and runs are hourly rather than only on low free space. A low-space trigger is an open question below.
-
-### Restore
-
-Today a receipt (`TidyEntry.restore`) carries a recovery line only for worktrees (`git worktree add …`). Dependency and build-output findings name their restore command in their detail text only ("Restore it with npm ci").
-
-- **Receipts.** When a dependency or build-output finding is acted on, record its rebuild command as an argument list with the folder it runs in, plus a hash of the lockfile it restores from. The command comes from MUTX's fixed table (`DependencyKind.locks` and `rebuild`), never from repository content.
-- **`mutx --restore [directory] [--json]`.** Defaults to the current checkout. It finds receipts for items removed from it, skips items that exist again, points to Undo for items still in Trash (cheaper than reinstalling), and refuses an entry whose lockfile changed since the removal. With no receipt it falls back to detecting lockfiles with the same table, so it also helps in checkouts MUTX never tidied. Exit codes follow the CLI: 0 done, 2 refused or partial, 3 nothing to do, 1 error.
-- **Who runs the commands.** Installs run project code and use the network, and MUTX promises neither. So `--restore` prints the commands in order and the agent or person runs them. A `--run` flag that executes them would need the same explicit confirmation as a user-confirmed check, and never runs from the schedule, hooks or MCP.
-- **MCP.** A read-only `restore_plan` tool returns the same commands, so agents connected over MCP don't need a shell to find them.
-
-### The agents line
-
-```md
-<!-- mutx:restore v1 -->
-If dependencies or build output are missing in a repository, run `mutx --restore` there and run the commands it prints before other work. If `mutx` isn't installed, install from the lockfile.
-<!-- /mutx:restore -->
-```
-
-The second sentence keeps the line useful in cloud sandboxes and on machines without MUTX. The markers let MUTX update or remove its own block without touching anything else in the file.
-
-**Command:** `mutx --agents-line` prints a plan for the recommended targets and asks to confirm. `--global` covers only user-wide files, `--all` every agent file found in the project folders, and `<path>…` specific checkouts or files. `--dry-run` shows the diff for every target without writing. `--remove` removes the block everywhere MUTX wrote it. Onboarding uses the same engine behind a checklist.
-
-**Targets, in order:**
-
-1. User-wide files, which cover every checkout without changing a repository: `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/AGENTS.md` or `~/CLAUDE.md` when they exist. In most setups this is enough, so it's the default.
-2. Checkouts the journal shows MUTX removed `recoverable` items from. An agent that doesn't read the user-wide files (another harness, a cloud run, another account) needs the line there.
-3. Anything else only with `--all` or an explicit path.
-
-**Discovery** stays within the chosen project folders and their linked worktrees. It finds `AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md` and `.github/copilot-instructions.md` and writes the block once per checkout. If `CLAUDE.md` only imports `AGENTS.md` (`@AGENTS.md`), it writes `AGENTS.md`. If both have their own content, it writes both. Worktrees share tracked files, so it writes in the main checkout and lists the worktrees as covered. A file that already has the marker, or a restore instruction a phrase match finds, is reported as already covered.
-
-**Tracked files.** Editing a tracked `AGENTS.md` changes the repository for everyone who pulls it. By default MUTX writes a local file Git ignores instead: `CLAUDE.local.md` plus an entry in `.git/info/exclude` for Claude Code. Codex has no per-checkout local file, so it relies on `~/.codex/AGENTS.md`. Check which local override files each agent reads before building this. `--tracked` edits the tracked file and leaves the change unstaged. MUTX never commits and skips a file that already has uncommitted changes. Files outside Git are edited in place.
-
-**Safety.** Writes only ever touch the marker block, so removing the block restores the file and MUTX keeps no copies. The journal records each write (file and block hash), so Undo and `--remove` know where the block is. The plan lists each file, why it was chosen (user-wide, tidied, explicit) and the exact diff, and a person approves it: the schedule, hooks and MCP never write instruction files. `--remove` deletes only the block and leaves the rest of each file byte for byte. A symbolic link is edited at its target and reported once. iCloud conflict copies (`AGENTS 2.md`) are skipped and reported.
-
-### Open questions
-
-- Should a low free-space threshold, such as 15%, run Tidy between hourly runs?
-- Deep's idle times are per rule. Should pinned projects, or folders with `.mutx-keep`, also opt a checkout out of Deep while it stays in Tidy?

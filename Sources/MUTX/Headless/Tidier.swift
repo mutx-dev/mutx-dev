@@ -17,6 +17,8 @@ struct HeadlessEnvironment: Sendable {
     var apply: @Sendable (TidyPlan, TidyTrigger, TidyContext) async -> TidyRun
     var tidy: @Sendable (TidyTrigger, TidyContext) async -> (TidySurvey, TidyRun)
     var runs: @Sendable () async -> [TidyRun]
+    /// Entry ids whose identity and original location still check out in ordinary Trash.
+    var undoable: @Sendable ([TidyEntry]) async -> Set<String> = { _ in [] }
     /// Puts entries back under the tidy lock. Returns why each failure happened, by entry id.
     var restore: @Sendable ([TidyEntry]) async -> [String: String]
     /// Records that a person approved exactly this plan, so the engine applies its review findings once.
@@ -57,15 +59,11 @@ struct HeadlessEnvironment: Sendable {
 
     /// Whether Bollard is on and which folders the person chose. The CLI and both LaunchAgents share the app's
     /// defaults domain, so they see the same folders.
-    static func settings() -> (bollard: Bool, folders: [URL]) {
-        let defaults = UserDefaults.standard
-        let roots = (defaults.stringArray(forKey: "workspace.roots") ?? []).map {
-            URL(filePath: $0, directoryHint: .isDirectory)
-        }
+    static func settings(defaults: UserDefaults = .standard) -> (bollard: Bool, folders: [URL]) {
         let options = defaults.data(forKey: "monitor.options").flatMap {
             try? JSONDecoder().decode(MonitorOptions.self, from: $0)
         }
-        return (options?.bollard ?? false, roots + (options?.folders ?? []))
+        return (options?.bollard ?? false, Discovery.savedFolders(in: defaults))
     }
 
     /// The context `TidyEngine.context` builds, around a census taken elsewhere.
@@ -92,7 +90,8 @@ struct HeadlessEnvironment: Sendable {
             status: { TidyStatus.read() },
             apply: { await TidyEngine.apply($0, trigger: $1, context: $2) },
             tidy: { await TidyEngine.tidy(trigger: $0, context: $1) },
-            runs: { await TidyJournal.shared.runs() },
+            runs: { await TidyJournal.shared.runs(limit: .max) },
+            undoable: { await TidyJournal.shared.undoable($0) },
             restore: { await TidyEngine.restore($0) },
             approve: { try TidyEngine.approve($0, for: 600) },
             reclaimed: { await TidyJournal.shared.reclaimed(since: $0) },
@@ -294,7 +293,14 @@ struct Tidier: Sendable {
         let context = await readingContext()
         let rules = active(context.policy).filter { $0.group == .worktrees }
         let survey = await environment.survey(context, rules)
-        return listing(survey, policy: context.policy, empty: "No worktree findings.")
+        // A cancelled survey may return no outcomes at all. Never report that as a completed empty scan.
+        let completed = Set(survey.outcomes.map(\.rule))
+        let missing = rules.filter { !completed.contains($0.id) }.map {
+            TidySurvey.Outcome(rule: $0.id, findings: [], problem: "Inspection didn’t finish.", seconds: 0)
+        }
+        let result = TidySurvey(
+            date: survey.date, outcomes: survey.outcomes + missing, liveness: survey.liveness)
+        return listing(result, policy: context.policy, empty: "No worktree findings.", worktrees: true)
     }
 
     /// Brings the disk index up to date, walking from scratch if it must, and reports its size, age and how long
@@ -537,7 +543,7 @@ struct Tidier: Sendable {
             if ids.isEmpty && bound == nil { await environment.publish(survey, context) }
             created = environment.now()
         }
-        var findings = survey.findings.filter { Self.inside($0, bound) }
+        var findings = survey.candidates.filter { Self.inside($0, bound) }
         // What each item frees, apart from its apparent size. A cached plan stays instant and shows apparent sizes.
         if !cached { findings = await environment.freeable(findings) }
         let plan = TidyPlan(findings: findings, created: created)
@@ -603,7 +609,9 @@ struct Tidier: Sendable {
         let policy = TidyPolicy.load(from: environment.policyFile)
         let rules = environment.rules()
         let review = saved.plan.findings.filter { finding in
-            rules.first { $0.id == finding.rule }.map { policy.unattendedMode(for: $0) != .automatic } ?? true
+            guard policy.automatic else { return true }
+            return rules.first { $0.id == finding.rule }.map { policy.unattendedMode(for: $0) != .automatic }
+                ?? true
                 || policy.held(finding) != nil
         }
         switch applier {
@@ -663,7 +671,7 @@ struct Tidier: Sendable {
         if let bound {
             // A session-end hook pays only for the rules that can find something under its scope.
             survey = await environment.survey(context, overlapping(active(context.policy), bound, context))
-            let automatic = survey.findings.filter { finding in
+            let automatic = survey.candidates.filter { finding in
                 Self.inside(finding, bound)
                     && environment.rules().first { $0.id == finding.rule }.map {
                         context.policy.unattendedMode(for: $0) == .automatic
@@ -682,7 +690,7 @@ struct Tidier: Sendable {
         return run.busy ? busy(trigger) : outcome(run)
     }
 
-    func undo(_ id: String) async -> HeadlessReport {
+    func undo(_ id: String, entry requested: String? = nil, single: Bool = false) async -> HeadlessReport {
         let matches = await environment.runs().filter { $0.id == id }
         guard let run = matches.first else { return .failure("There’s no run \(id).") }
         guard matches.count == 1 else {
@@ -690,12 +698,23 @@ struct Tidier: Sendable {
                 "\(matches.count) runs share the id \(id), so MUTX can’t tell which to undo. Nothing was restored.",
                 code: HeadlessReport.refused)
         }
+        let selected = run.entries.filter { requested == nil || $0.id == requested }
+        if let requested, selected.count != 1 {
+            return .failure(
+                "Run \(id) has no unique entry \(requested). Nothing was restored.",
+                code: HeadlessReport.refused)
+        }
+        let entries = selected.filter { $0.state == .trashed }
+        guard !entries.isEmpty else {
+            let subject = requested.map { "Entry \($0)" } ?? "Run \(id)"
+            return .failure("\(subject) has nothing left in Trash to put back.", code: HeadlessReport.nothing)
+        }
+        guard !single || entries.count == 1 else {
+            return .failure(
+                "Choose one entry_id from recovery. Nothing was restored.", code: HeadlessReport.refused)
+        }
         guard idle() else { return busy(.cli) }
         let before = Set(TidyPolicy.load(from: environment.policyFile).demotions)
-        let entries = run.entries.filter { $0.state == .trashed }
-        guard !entries.isEmpty else {
-            return .failure("Run \(id) has nothing left in Trash to put back.", code: HeadlessReport.nothing)
-        }
         let failures = await environment.restore(entries)
         let restored = entries.filter { failures[$0.id] == nil }.map(\.original)
         let failed = entries.compactMap { entry in
@@ -826,35 +845,55 @@ struct Tidier: Sendable {
 
     /// Findings grouped by rule, in rule order.
     private func listing(
-        _ survey: TidySurvey, policy: TidyPolicy, empty: String, only: [TidyFinding]? = nil
+        _ survey: TidySurvey, policy: TidyPolicy, empty: String, only: [TidyFinding]? = nil,
+        worktrees: Bool = false
     ) -> HeadlessReport {
         let findings = only ?? survey.findings
         var groups: [[String: Any]] = []
         var lines: [String] = []
+        var partial = worktrees && !survey.liveness.complete
         for rule in environment.rules() {
             let items = findings.filter { $0.rule == rule.id }
-            guard !items.isEmpty else { continue }
+            let problem =
+                worktrees
+                ? survey.outcomes.first { $0.rule == rule.id }?.problem
+                    ?? items.first { $0.path == nil && $0.action.kind == .report }?.detail : nil
+            let showCensus =
+                worktrees && !survey.liveness.complete && rule.group == .worktrees && groups.isEmpty
+            guard !items.isEmpty || problem != nil || showCensus else { continue }
             let bytes = items.reduce(Int64(0)) { $0 &+ $1.bytes }
-            groups.append([
+            var group: [String: Any] = [
                 "id": rule.id, "title": rule.title, "safety": rule.safety.rawValue,
                 "mode": policy.mode(for: rule).rawValue, "bytes": bytes,
                 "findings": items.map { describe($0, policy) },
-            ])
+            ]
+            if let problem {
+                group["problem"] = problem
+                partial = true
+            }
+            if worktrees && !survey.liveness.complete { group["census"] = false }
+            groups.append(group)
+            guard !items.isEmpty else { continue }
             lines.append(
                 "\(rule.id)\t\(rule.title)\t\(rule.safety.rawValue)\t\(policy.mode(for: rule).rawValue)\t"
                     + "\(items.count) items\t\(Self.size(bytes))")
-            lines += items.map {
-                "  \(Self.sizes($0))\t\($0.path ?? $0.action.arguments.joined(separator: " "))"
-                    + (policy.held($0).map { "\tasks first: \($0)" } ?? "")
+            lines += items.map { item in
+                let target =
+                    item.path ?? (worktrees ? item.title : item.action.arguments.joined(separator: " "))
+                return "  \(Self.sizes(item))\t\(target)"
+                    + (worktrees ? "\t\(item.detail)" : "")
+                    + (policy.held(item).map { "\tasks first: \($0)" } ?? "")
             }
         }
-        if lines.isEmpty && !empty.isEmpty { lines.append(empty) }
+        if lines.isEmpty && !empty.isEmpty && !partial { lines.append(empty) }
         for outcome in survey.outcomes {
             if let problem = outcome.problem { lines.append("\(outcome.rule): \(problem)") }
         }
         if !survey.liveness.complete { lines.append(Self.censusNote) }
         return HeadlessReport(
-            code: groups.isEmpty ? HeadlessReport.nothing : HeadlessReport.done, object: groups,
+            code: partial
+                ? HeadlessReport.refused : groups.isEmpty ? HeadlessReport.nothing : HeadlessReport.done,
+            object: groups,
             text: lines.joined(separator: "\n"))
     }
 

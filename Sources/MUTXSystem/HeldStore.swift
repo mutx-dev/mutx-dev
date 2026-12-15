@@ -121,9 +121,15 @@ package struct HeldStore: Sendable {
             throw SystemRefusal("It has been held for less than \(hours) hours.")
         }
         let slot = try openSlot(item)
-        let same = matches(slot, (item.held as NSString).lastPathComponent, item)
-        close(slot)
-        guard same else { throw SystemRefusal("The held item changed. It’s in \(item.held).") }
+        defer { close(slot) }
+        let name = (item.held as NSString).lastPathComponent
+        guard matches(slot, name, item) else {
+            throw SystemRefusal("The held item changed. It’s in \(item.held).")
+        }
+        let tree = SystemTree.measure(item.held, deadline: Date().addingTimeInterval(30))
+        guard tree.complete, !tree.kept, !SystemKeep.marked(above: item.held), matches(slot, name, item) else {
+            throw SystemRefusal("The held item changed, is protected or couldn’t be fully checked.")
+        }
         do { try FileManager.default.removeItem(atPath: item.held) } catch {
             throw SystemRefusal("The helper couldn’t delete it: \(error.localizedDescription)")
         }

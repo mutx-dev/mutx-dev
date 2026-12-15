@@ -6,10 +6,8 @@ private enum StoragePlot: String, CaseIterable {
     case history = "History"
 }
 
-private enum StorageOrder: String, CaseIterable {
-    case size = "Size"
-    case growth = "Growth"
-    case recent = "Modified"
+private enum StorageOrder {
+    case size, growth, recent
 }
 
 private struct StorageBreakdown: Identifiable {
@@ -80,6 +78,7 @@ private struct StorageReport {
 
 struct StoragePanel: View {
     @Environment(Monitor.self) private var monitor
+    @Environment(TidyModel.self) private var tidy
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let snapshot: StorageSnapshot
     @Remembered("storage.plot") private var plot = StoragePlot.modified
@@ -87,19 +86,29 @@ struct StoragePanel: View {
     @Remembered("storage.detail") private var detail: (row: StorageRow, list: StorageDetailList)? = nil
     @State private var reviewing = false
     @State private var issues = false
+    @Remembered("storage.showTrends") private var showTrends = false
 
     var body: some View {
         let report = StorageReport(
             snapshot: snapshot, filter: monitor.storageFilter, range: monitor.range, history: monitor.history)
         VStack(alignment: .leading, spacing: 27) {
             if report.rows.isEmpty {
-                empty
-            } else {
-                HStack(alignment: .top, spacing: 49) {
-                    summary(report).frame(width: 290, alignment: .leading)
-                    timeline(report).frame(maxWidth: .infinity)
+                if monitor.active
+                    && (monitor.storageFilter.map(snapshot.isPending) ?? !snapshot.pending.isEmpty)
+                {
+                    StoragePlaceholder()
+                } else {
+                    empty
                 }
-                stats(report)
+            } else {
+                summary(report)
+                if showTrends {
+                    HStack(alignment: .top, spacing: 49) {
+                        sources(report).frame(width: 265, alignment: .leading)
+                        timeline(report).frame(maxWidth: .infinity)
+                    }
+                    stats(report)
+                }
                 breakdown(report)
                 let protected = report.rows.flatMap(\.summary.protected)
                 if !protected.isEmpty { ProtectedNote(paths: protected) }
@@ -131,7 +140,7 @@ struct StoragePanel: View {
     }
 
     private func summary(_ report: StorageReport) -> some View {
-        VStack(alignment: .leading, spacing: 17) {
+        HStack(alignment: .center, spacing: 20) {
             let count = report.rows.reduce(0) { $0 + $1.summary.fileCount }
             VStack(alignment: .leading, spacing: 9) {
                 ReadoutTitle(
@@ -141,29 +150,19 @@ struct StoragePanel: View {
                 )
                 if snapshot.updating {
                     StorageProgressLine(
-                        progress: monitor.progress,
                         fallback:
                             "Showing the scan from \(snapshot.date.formatted(date: .abbreviated, time: .shortened))"
                     )
                     .help("Rows marked with a clock still show the previous scan.")
                 }
             }
-            VStack(spacing: 9) {
-                ForEach(report.groups, id: \.self) { group in
-                    let bytes = report.rows.filter { $0.group == group }.reduce(Int64.zero) { $0 + $1.bytes }
-                    Button {
-                        monitor.storageFilter = monitor.storageFilter == group ? nil : group
-                    } label: {
-                        HStack(spacing: 9) {
-                            Swatch(color: group.tint)
-                            Text(group.label).fontWeight(.medium)
-                            Spacer()
-                            Text(Readout.size(bytes)).monospacedDigit()
-                        }.font(.system(size: 14)).padding(.vertical, 1).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                        .help(monitor.storageFilter == group ? "Show all sources" : "Filter by \(group.label)")
-                }
-            }
+            Spacer()
+            Button {
+                showTrends.toggle()
+            } label: {
+                Label(showTrends ? "Hide trends" : "Show trends", systemImage: "chart.xyaxis.line")
+            }.buttonStyle(.plain).foregroundStyle(Ink.muted)
+                .accessibilityValue(showTrends ? "Expanded" : "Collapsed")
             if !report.review.isEmpty {
                 Button {
                     reviewing = true
@@ -179,6 +178,25 @@ struct StoragePanel: View {
             }
         }
         .contentTransition(.numericText()).animation(figures, value: report.total)
+    }
+
+    private func sources(_ report: StorageReport) -> some View {
+        VStack(spacing: 9) {
+            ForEach(report.groups, id: \.self) { group in
+                let bytes = report.rows.filter { $0.group == group }.reduce(Int64.zero) { $0 + $1.bytes }
+                Button {
+                    monitor.storageFilter = monitor.storageFilter == group ? nil : group
+                } label: {
+                    HStack(spacing: 9) {
+                        Swatch(color: group.tint)
+                        Text(group.label).fontWeight(.medium)
+                        Spacer()
+                        Text(Readout.size(bytes)).monospacedDigit()
+                    }.font(.system(size: 14)).padding(.vertical, 1).contentShape(Rectangle())
+                }.buttonStyle(.plain)
+                    .help(monitor.storageFilter == group ? "Show all sources" : "Filter by \(group.label)")
+            }
+        }
     }
 
     /// Figures roll as locations finish, and simply change under Reduce Motion.
@@ -224,7 +242,9 @@ struct StoragePanel: View {
 
     private func stats(_ report: StorageReport) -> some View {
         HStack(spacing: 22) {
-            Metric("Mac available", monitor.freeBytes.map(Readout.size) ?? (monitor.active ? "Checking…" : "—"))
+            Metric(
+                "Mac available",
+                (tidy.free ?? monitor.freeBytes).map(Readout.size) ?? (monitor.active ? "Checking…" : "—"))
             Metric("Modified · \(monitor.range.label)", Readout.size(report.recent))
             Metric("Build folders", Readout.size(report.rows.reduce(Int64.zero) { $0 + $1.summary.buildBytes }))
             Metric(
@@ -239,6 +259,27 @@ struct StoragePanel: View {
             .contentTransition(.numericText()).animation(figures, value: report.total)
     }
 
+    private func sort(_ key: StorageOrder, _ title: String, width: CGFloat) -> some View {
+        let active = order == key
+        return Button {
+            order = key
+        } label: {
+            HStack(spacing: 5) {
+                if active {
+                    Image(systemName: "arrow.down").font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Ink.orange)
+                }
+                Text(title).foregroundStyle(active ? Color.primary : Ink.muted)
+            }
+            .frame(width: width, height: 25, alignment: .trailing)
+            .contentShape(Rectangle()).rowHover()
+        }
+        .buttonStyle(.plain)
+        .help("Sort by \(title), largest first")
+        .accessibilityLabel("Sort by \(title)")
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
     private func breakdown(_ report: StorageReport) -> some View {
         let rows = report.entries.sorted { a, b in
             switch order {
@@ -247,20 +288,18 @@ struct StoragePanel: View {
             case .recent: return a.modified > b.modified
             }
         }
+        let hasGrowth = order == .growth || rows.contains { $0.growth != nil }
         return VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("Locations").font(.system(size: 16, weight: .medium))
-                Spacer()
-                ChoiceStrip("Sort locations", StorageOrder.allCases, selected: $order) { $0.rawValue }
-            }.padding(.bottom, 14)
             HStack(spacing: 14) {
-                Text("Source").frame(maxWidth: .infinity, alignment: .leading)
+                Text("Location").frame(maxWidth: .infinity, alignment: .leading)
                 Text("Files").frame(width: 78, alignment: .trailing)
-                Text("Modified · \(monitor.range.label)").frame(width: 115, alignment: .trailing)
-                Text("Growth").frame(width: 102, alignment: .trailing)
-                Text("On disk").frame(width: 103, alignment: .trailing)
+                sort(.recent, "Modified · \(monitor.range.label)", width: 122)
+                if hasGrowth { sort(.growth, "Growth", width: 102) }
+                sort(.size, "On disk", width: 103)
                 Spacer().frame(width: 17)
-            }.font(.system(size: 12)).foregroundStyle(Ink.muted).padding(.bottom, 8)
+            }
+            .font(.system(size: 12, weight: .medium)).foregroundStyle(Ink.muted)
+            .padding(.bottom, 6)
             ForEach(rows) { item in
                 let row = item.source
                 let stale = snapshot.pending.contains(row.id)
@@ -269,37 +308,40 @@ struct StoragePanel: View {
                     detail = (row, .items)
                 } label: {
                     HStack(spacing: 14) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 9) {
-                                Swatch(color: row.group.tint)
-                                Text(row.location.name).fontWeight(.medium).truncationMode(.middle)
-                                if row.location.name != row.group.label {
-                                    Text(row.group.label).foregroundStyle(Ink.muted).font(.system(size: 12))
-                                }
-                                if !row.summary.candidates.isEmpty {
-                                    Image(systemName: "checklist").foregroundStyle(Ink.orange).help(
-                                        "Items available for review")
-                                }
-                                if !row.summary.isComplete {
-                                    Image(systemName: "exclamationmark.triangle").foregroundStyle(Ink.warning)
-                                }
-                                if stale {
-                                    Image(systemName: "clock").font(.system(size: 11)).foregroundStyle(
-                                        Ink.faint
-                                    )
-                                    .help("From the previous scan. Measuring again.")
-                                }
+                        HStack(spacing: 9) {
+                            Swatch(color: row.group.tint)
+                            Text(row.location.name).fontWeight(.medium).truncationMode(.middle)
+                            if row.location.name != row.group.label {
+                                Text(row.group.label).foregroundStyle(Ink.muted).font(.system(size: 12))
                             }
-                            ShareBar(
-                                fraction: Double(row.bytes) / Double(max(1, report.total)), tint: row.group.tint
-                            )
-                        }.frame(maxWidth: .infinity, alignment: .leading)
+                            if !row.summary.candidates.isEmpty {
+                                Image(systemName: "checklist").foregroundStyle(Ink.orange).help(
+                                    "Items available for review")
+                            }
+                            if !row.summary.isComplete {
+                                Image(systemName: "exclamationmark.triangle").foregroundStyle(Ink.warning)
+                            }
+                            if stale {
+                                Image(systemName: "clock").font(.system(size: 11)).foregroundStyle(
+                                    Ink.faint
+                                )
+                                .help("From the previous scan. Measuring again.")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        ShareBar(
+                            fraction: Double(row.bytes) / Double(max(1, report.total)), tint: row.group.tint
+                        )
+                        .frame(width: 85)
                         Text(row.summary.fileCount.formatted()).frame(width: 78, alignment: .trailing)
                             .foregroundStyle(Ink.muted)
-                        Text(Readout.size(item.modified)).frame(width: 115, alignment: .trailing)
-                        Text(Readout.delta(item.growth)).frame(width: 102, alignment: .trailing)
-                            .foregroundStyle((item.growth ?? 0) > 0 ? Ink.orange : Ink.muted)
-                        Text(Readout.size(row.bytes)).fontWeight(.medium).frame(
+                        Text(Readout.size(item.modified)).frame(width: 122, alignment: .trailing)
+                            .foregroundStyle(order == .recent ? Color.primary : Ink.muted)
+                        if hasGrowth {
+                            Text(Readout.delta(item.growth)).frame(width: 102, alignment: .trailing)
+                                .foregroundStyle((item.growth ?? 0) > 0 ? Ink.orange : Ink.muted)
+                        }
+                        Text(Readout.size(row.bytes)).fontWeight(.semibold).frame(
                             width: 103, alignment: .trailing
                         )
                         .foregroundStyle(stale ? Ink.muted : Color.primary)
@@ -311,7 +353,11 @@ struct StoragePanel: View {
                     )
                     .rowHover()
                 }.buttonStyle(.plain).help(row.location.root.url.shortPath)
-                if row.group == .temporary { families(row) }
+                if row.group == .temporary && !row.summary.families.isEmpty {
+                    DisclosureGroup("Temporary file groups") { families(row) }
+                        .font(.system(size: 12)).foregroundStyle(Ink.muted)
+                        .padding(.leading, 18).padding(.bottom, 8)
+                }
             }
             // Locations never measured before hold their place below the finished ones.
             let waiting =

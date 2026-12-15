@@ -22,6 +22,20 @@ package struct TreeStats: Sendable, Hashable {
     package static func measure(_ url: URL, limit: Int = 5_000_000, deadline: Date? = nil) -> TreeStats {
         TreeWalk.of(url, limit: limit, deadline: deadline).stats
     }
+
+    /// Also used by tool-owned cleanup commands, which can bypass Trash entirely.
+    static func forRemoval(_ url: URL, seconds: TimeInterval = 20, refusingCheckouts: Bool = false) throws
+        -> TreeStats
+    {
+        try Task.checkCancellation()
+        let walk = TreeWalk.of(url, deadline: Date().addingTimeInterval(seconds))
+        guard walk.complete, !walk.dataless else { throw Failure("MUTX couldn’t read everything inside it.") }
+        guard !walk.kept else { throw Failure("Something inside it is protected.") }
+        if refusingCheckouts && walk.checkout {
+            throw Failure("A nested Git checkout may have its own local changes.")
+        }
+        return walk.stats
+    }
 }
 
 /// What removing a tree would give back, apart from its apparent size: APFS clones share blocks, a local snapshot
@@ -291,16 +305,18 @@ struct TreeWalk: Codable, Sendable {
         stats.newest = newestSeconds.map {
             Date(timeIntervalSince1970: TimeInterval($0) + TimeInterval(newestNanoseconds) / 1e9)
         }
-        stats.complete = complete
+        stats.complete = complete && !dataless
         stats.kept = kept
         return stats
     }
 
     /// The walk for `url`, from the survey's cache when nothing changed since it was kept, else from the survey's
     /// disk index or the resident indexer's shared one when it can answer, else from the disk.
-    static func of(_ url: URL, limit: Int = 5_000_000, deadline: Date? = nil) -> TreeWalk {
+    static func of(
+        _ url: URL, limit: Int = 5_000_000, deadline: Date? = nil, idle: IdleSurvey? = nil
+    ) -> TreeWalk {
         guard let cache = SurveyCache.current, let place = cache.place(url.path) else {
-            return indexed(url, limit: limit) ?? walk(url, limit: limit, deadline: deadline)
+            return indexed(url, limit: limit) ?? walk(url, limit: limit, deadline: deadline, idle: idle)
         }
         if let kept = cache.walk(place.key), kept.root == place.identity, kept.entries <= limit,
             kept.links.unchanged(on: place.identity.device)
@@ -308,7 +324,7 @@ struct TreeWalk: Codable, Sendable {
             return kept
         }
         if let indexed = indexed(url, limit: limit) { return indexed }
-        var fresh = walk(url, limit: limit, deadline: deadline)
+        var fresh = walk(url, limit: limit, deadline: deadline, idle: idle)
         fresh.root = place.identity
         if fresh.complete && fresh.links.count <= SurveyCache.linkLimit { cache.remember(fresh, at: place.key) }
         return fresh
@@ -318,7 +334,14 @@ struct TreeWalk: Codable, Sendable {
         DiskIndex.current?.walk(url, limit: limit) ?? SharedIndex.current?.walk(url, limit: limit)
     }
 
-    static func walk(_ url: URL, limit: Int, deadline: Date?) -> TreeWalk {
+    /// Only discovery may stop at the first disqualifying entry. A partial walk is never a
+    /// measurement and cannot populate the survey cache.
+    struct IdleSurvey: Sendable {
+        let cutoff: TimeInterval
+        let refusesCheckouts: Bool
+    }
+
+    static func walk(_ url: URL, limit: Int, deadline: Date?, idle: IdleSurvey? = nil) -> TreeWalk {
         var walk = TreeWalk()
         let path = url.path
         guard path.hasPrefix("/"), !path.utf8.contains(0), !AppData.closed(path) else {
@@ -353,27 +376,46 @@ struct TreeWalk: Codable, Sendable {
             }
             let info = Int32(entry.pointee.fts_info)
             switch info {
-            case FTS_DNR, FTS_ERR, FTS_NS:
+            case FTS_DNR, FTS_ERR, FTS_NS, FTS_NSOK, FTS_DC:
                 walk.complete = false
                 continue
             case FTS_DP:
                 continue
             default: break
             }
-            if entry.pointee.fts_level > 0, let path = entry.pointee.fts_path {
-                let name = Self.name(path, Int(entry.pointee.fts_pathlen))
-                if TidyPolicy.keeps(name) { walk.kept = true }
-                if name == ".git" { walk.checkout = true }
+            if let path = entry.pointee.fts_path {
+                let name = Self.name(path, Int(entry.pointee.fts_pathlen), Int(entry.pointee.fts_namelen))
+                if entry.pointee.fts_level > 0 {
+                    if TidyPolicy.keeps(name) { walk.kept = true }
+                    if name == ".git" { walk.checkout = true }
+                }
+                if info == FTS_D, PythonEnvironment.isNamed(name),
+                    !PythonEnvironment.isStandard(
+                        URL(filePath: String(cString: path), directoryHint: .isDirectory))
+                {
+                    walk.kept = true
+                }
             }
-            guard let st = entry.pointee.fts_statp?.pointee else { continue }
-            if info == FTS_D && st.st_flags & UInt32(SF_DATALESS) != 0 {
-                fts_set(stream, entry, FTS_SKIP)
+            guard let st = entry.pointee.fts_statp?.pointee else {
+                walk.complete = false
+                continue
+            }
+            if st.st_flags & UInt32(SF_DATALESS) != 0 {
+                if info == FTS_D { fts_set(stream, entry, FTS_SKIP) }
                 walk.dataless = true
             }
             let modified = (Int(st.st_mtimespec.tv_sec), st.st_mtimespec.tv_nsec)
             let status = (Int(st.st_ctimespec.tv_sec), st.st_ctimespec.tv_nsec)
             let changed = status > modified ? status : modified
             if newest.map({ changed > $0 }) ?? true { newest = changed }
+            // AgentRule compares whole seconds. A successful discovery must still visit every entry.
+            if let idle,
+                Double(changed.0) > idle.cutoff || walk.kept || walk.dataless
+                    || (idle.refusesCheckouts && walk.checkout)
+            {
+                walk.complete = false
+                break
+            }
             if st.st_nlink > 1 && (st.st_mode & S_IFMT) != S_IFDIR {
                 guard seen.insert(UInt64(st.st_ino)).inserted else { continue }
                 if walk.links.count <= SurveyCache.linkLimit { walk.links.add(st) }
@@ -386,10 +428,17 @@ struct TreeWalk: Codable, Sendable {
         return walk
     }
 
-    private static func name(_ path: UnsafeMutablePointer<CChar>, _ length: Int) -> String {
-        let bytes = UnsafeRawBufferPointer(start: path, count: length)
-        let start = bytes.lastIndex(of: UInt8(ascii: "/")).map { $0 + 1 } ?? 0
-        return String(decoding: bytes[start...], as: UTF8.self)
+    static func name(_ path: UnsafeMutablePointer<CChar>, _ length: Int, _ nameLength: Int = 0) -> String {
+        // FTS supplies the basename length for descendants. The root can have the full path as its name.
+        let slash = CChar(UInt8(ascii: "/"))
+        var start = length
+        if nameLength > 0, nameLength < length, path[length - nameLength - 1] == slash {
+            start -= nameLength
+        } else {
+            while start > 0, path[start - 1] != slash { start -= 1 }
+        }
+        return String(
+            decoding: UnsafeRawBufferPointer(start: path + start, count: length - start), as: UTF8.self)
     }
 }
 

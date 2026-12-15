@@ -1,50 +1,86 @@
 # MUTX for Mac guide
 
-[Install MUTX](../README.md#install) · [Release notes](https://github.com/mutx-dev/mutx-dev/releases/latest)
+[Install MUTX](../README.md#install) · [Cleanup rules and safety](tidy.md) · [Release notes](https://github.com/mutx-dev/mutx-dev/releases/latest)
 
-## Keep your Mac tidy
+## First launch
 
-1. On first launch MUTX lists what it found: agent folders, worktrees, temporary workspaces and caches. It suggests the permissions that help and shows which rules would run on their own. **Tidy automatically** and **Also remove finished agent worktrees** are both on by default and can be turned off there.
-2. The **Tidy** section shows what's ready, why each item qualifies and what each rule does. **Tidy Now** acts on automatic findings. Review findings move to Trash only when you confirm them. **Activity** lists every run, with Undo per item or per run, also from **Edit → Undo** and the notification.
-3. To keep something forever, Control-click it and choose **Protect — Never Tidy This**, run `mutx --protect <path>`, or put a `.mutx-keep` file in the folder.
-4. **Coverage** measures your whole disk and sorts it into what the rules explain, project work, your own files, apps and system data, and what's unexplained. It adds those up to the space macOS reports as used, including what MUTX couldn't read. Cleanups show what they'll actually free beside each item's size, and Activity shows what each run promised and what free space did.
+Review the suggested developer folders, then click **Scan my Mac** for a manual cleanup. The scan moves nothing. You can add folders or protect paths later in **Settings → General**.
 
-Agents can call the same engine: run `mutx --plan` then `mutx --apply <id>`, or `mutx --tidy` for automatic rules only. `MUTX --mcp` serves `tidy_status`, `tidy_plan`, `tidy_apply`, `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary` and `disk_coverage`. `mutx --hook-snippet claude` or `codex` prints a session-end hook. See [how tidying works](tidy.md) for the safety model and every rule.
+To set up permissions or automation first, choose **Customize…**. Every permission is optional. Without Full Disk Access, MUTX skips restricted folders. Click **Continue** to choose [automatic rules and hourly cleanup](#set-up-automatic-cleanup), then **Start MUTX**.
 
-## Build your workspace
+## Use MUTX with Bollard
 
-1. Choose **Find my projects…** on first launch or press **⌘L**. Select the folders where you keep code. MUTX groups each repository with its linked worktrees, including detached Codex checkouts and worktrees outside those folders.
-2. Optionally install [GitHub CLI](https://cli.github.com/) and run `gh auth login --hostname github.com`. Enable **Include GitHub repositories** to browse the repositories your account can access. Filter by owner, select one or many and pick a destination. Each clone goes in `owner/repository`. Existing folders stay untouched. You can switch to a local project while the batch runs. If a clone fails, it stays selected for a retry.
-3. Search by project, path or branch. Pin frequently used projects. Select worktrees in order and choose **Rehearse**. With live refresh on, new repositories and linked worktrees appear automatically. While MUTX is in the background it reads nothing; what changed meanwhile appears when you come back. An empty project shows **Waiting for the first commit** until it has something to rehearse.
+MUTX checks for open files and active processes on its own. [Bollard](https://getbollard.pages.dev/) is an optional companion that also identifies project folders where apps, agents and servers are active. Install the signed app at `/Applications/Bollard.app` and check **Protect active folders with Bollard** during setup or in **Settings → Monitoring**.
 
-MUTX skips hidden directories, common build and dependency folders and symbolic links during discovery. You can explicitly add an individual project or a hidden worktree root. Use **File → Manage Workspace** to change folders or disconnect GitHub. Clearing the workspace leaves all files on your Mac.
+With that option on, MUTX blocks cleanup if it can’t verify Bollard or read its activity report. Check the installation or turn off the connection in **Settings → Monitoring**, then press **⌘R** to refresh.
 
-## Rehearse a change
+## Choose what to move
 
-You can also drop a local repository into MUTX, open one with **⌘O** or run `open -a MUTX .` inside a checkout. Keep working in Codex, Claude Code, T3 Code or your editor.
+Open **Storage** to compare folder sizes and growth over time. **Tools → Coverage** shows which parts of the disk MUTX can explain and which locations it couldn’t read.
 
-| You choose | What MUTX does |
-| --- | --- |
-| A base and an order | Starts at the committed base. Adds selected local branches, remote-tracking refs or detached worktrees in order. Drag a row to change the order. |
-| Which files to include | Takes the tracked files on disk, including staged additions and edits made after staging. Toggle local edits off for a commit alone. Untracked files are opt-in. The base’s own edits are a separate choice. |
-| What to inspect | Shows a combined diff and each input’s changes since its merge base. Filter shared paths or inspect a conflict. Shared paths alone don’t imply a conflict. |
-| A check you trust | Runs your command on the combined tree in a fresh temporary folder. On failure, optionally checks the base, individual inputs and pairs in order, stopping at the first failure. |
-| What to keep | Review a passing alternative, copy a Markdown report or export a binary-capable Git patch relative to the selected base. Applying or committing the patch is up to you. |
+In **Cleanup**, choose a level and open a category under **Included** to inspect its items. The buttons below show the actual item count in place of *N*.
 
-With live refresh enabled, MUTX watches selected working folders and local Git references. When an agent edits files during a check, **Changes Since Check** compares the checked tree with the current one. Use **⌘R** to refresh on demand.
+| Level | What it covers | How to proceed |
+| --- | --- | --- |
+| **Sweep** | Disposable tool caches, old logs and temporary files. Personal files and chat history stay in place. | **Nuke N items** moves eligible items to Trash immediately. Use **Review items…** to choose a subset. |
+| **Deep** | Adds idle builds, dependencies, finished worktrees and cached web assets from closed browsers. History, cookies and logins stay in place. | Choose **Review N items…**. Your next build, install or page load may take longer. |
+| **MOAB** | Adds more generated files, developer caches and idle worktrees. Some rules use shorter idle times for this scan. | Add developer folders for this scan if needed, then choose **Review N items…**. Projects and personal storage have the separate steps below. |
 
-## What a result means
+Each review starts with nothing selected. Click the info button beside an item to see why it qualifies. Choose **Always Keep This** to protect its path, or put a `.mutx-keep` file in a folder to protect everything inside. Changing the cleanup level leaves your saved rules and schedule alone.
 
-A pass belongs to a particular command, set of inputs and Git tree. A failure at the base can mean the environment needs setup. A failure on a pair tells you which combination reproduced the problem. A flaky test or a third input can still matter.
+Select the items you want to move and click **Nuke…**. Check the total before confirming, since filtering keeps earlier selections. MUTX rechecks each item and skips anything protected, changed or busy. If the process scan is incomplete, nothing moves. Use **Tools → Worktrees** to see why MUTX kept a worktree.
 
-- **Commands run with your Mac permissions.** A temporary folder keeps ordinary build products separate. It is not a sandbox. Commands can access other files, use the network and have side effects. Run trusted code only. Every run, including a comparison, gets a fresh copy.
-- **Bring the setup the project needs.** Checks use `/bin/zsh -f -o pipefail` with a minimal environment, standard macOS and Homebrew paths, and a ten-minute limit per run. Git metadata, untracked dependencies, ignored build products and submodule contents are absent. Include setup in your command as needed. Background helpers in the check’s process group are stopped when the command exits.
-- **Comparison is bounded.** For up to six inputs, failure isolation takes at most 22 additional runs. The two alternatives each leave one member of a failing pair out, reusing already tested combinations where possible. MUTX won’t label an untested alternative as passing.
-- **Local Git has the last word.** Rehearsals use Git’s merge engine, built-in attributes and locally available objects. No fetch, push, checkout or merge into your branches. External merge drivers, clean/smudge filters, Git LFS downloads and custom Git configuration aren’t reproduced. A repository with special tooling may produce a different result in its normal environment. Split indexes and unresolved working trees require commit-only mode.
-- **Review before sharing.** Reports include repository and branch names, object IDs, selected paths and check outcomes. The command is optional. Output and file contents stay out of the report. An exported patch contains actual changes, including any new files you selected.
+## Review whole projects
+
+This step is optional and available only in **MOAB**. It requires Git and [GitHub CLI](https://cli.github.com/) with access to the project.
+
+1. Click **Verify projects on GitHub…** beside the folder picker and select the projects to compare with GitHub.
+2. Click **Verify N on GitHub**. MUTX checks local files and Git history, then compares branch and tag IDs with GitHub. Local edits, ignored files, extra worktrees or unverified history keep the project in place. Verification alone moves nothing.
+3. Choose **Update preview**, then **Review N items…**. Select each whole project individually and confirm. MUTX verifies it against GitHub again before moving it to Trash.
+
+**Verification creates no backup.** Once the Trash copy is gone, recovering a project from GitHub depends on continued access to the repository and the recorded commit.
+
+## Review personal files
+
+In **MOAB**, open **Apps, files & iCloud…**. These choices stay separate from developer cleanup and never run automatically. Switching tabs clears your selection. Items marked **Suggestion only** stay in place.
+
+- **Files & iCloud** shows large files and collections from 500 MB. Choose eligible local media or installers. In a mixed collection, use **Review files** to select individual items. Manage Photos libraries in Photos. For iCloud Drive, verify the upload in Finder before choosing **Remove Download**.
+- **Copies** suggests pairs by name and size. Click **Compare** to read just that pair locally. The checkbox becomes available only if the contents match. Check both paths in Finder. The file identified as the other copy stays in place.
+- **Apps** lists idle, user-owned apps that MUTX can verify, alongside suggestions. Select an app bundle and any verified download cache separately. Settings, accounts and saved projects stay in place. Make sure you can reinstall the app.
+- **AI & tools** shows where models, virtual disks, agent data and toolchains use space. Manage them in the app that created them. This tab offers suggestions only.
+
+Choose **Review selection…**, read the paths and confirm with **Move to Trash**. Moving media can break projects or playlists even when an identical copy exists. Keep a backup before emptying Trash.
+
+## Recover an item
+
+**Cleanup** opens a report showing moved, kept and failed items. Use **Undo** (⌘Z) after a move, or reopen **Activity → Report…** later. Choose **Put Back** for one item or **Put Back All** for the run while copies are available. **Copy recovery command** gives you a read-only command that lists recovery options.
+
+**Storage** has a separate **Undo move** button. If you dismiss the notice, choose **Undo last move**. Both cover only the last Storage move in the current app session. For an earlier move or after quitting MUTX, look in Finder’s Trash.
+
+**System items** approved for cleanup go to the optional helper’s holding folder. You can put them back until their grace period expires.
+
+**Simulator deletion is permanent.** The rules for unused and unavailable simulators require review. Deleting a device also erases its apps and data without using Trash.
+
+Files in Trash still occupy space. Shared disk blocks can reduce what you recover after deletion. In **Activity → Show chart**, compare **Cleanup estimate** with **Free space**, which reflects changes from every app on the volume.
+
+## Set up automatic cleanup
+
+During setup, turn on **Allow automatic rules** to let agents and the command line run approved rules without asking. On the same screen, enable **Hourly cleanup** to run those rules even when MUTX is closed. Both start off. Finished agent worktrees require a separate opt-in.
+
+Choose how long MUTX keeps files it moves to Trash automatically. The same grace period applies to idle build output. Afterward, MUTX can permanently delete those items. **Until I empty it** leaves Trash alone. Some tools clear their caches permanently without using Trash.
+
+Later, use **Tools → Rules & Automation** to change the rules and **Settings → Access** for the hourly schedule. Scheduled cleanup excludes browser caches, whole projects and the separate **Apps, files & iCloud…** review.
+
+## Command line and agents
+
+The app’s executable is `/Applications/MUTX.app/Contents/MacOS/MUTX`. Run it with `--plan` to preview cleanup, `--explain <path>` to inspect one location or `--recovery` to see recovery options. Add `--json` for structured output. Use `--mcp` to start the local MCP server. See [how tidying works](tidy.md) for automatic runs, approvals and session hooks.
 
 ## Local by design
 
-Local projects work offline without a MUTX account. There is no analytics service. If you allow it, a background item runs `MUTX --tidy --trigger scheduled` once an hour; it shows no UI and makes no network calls. If you turn on **Measure and tidy system areas**, a helper approved in Login Items runs as root on demand: it measures system folders by size only and moves only the system items you approve into a holding folder, where Undo can put them back until the grace period ends. Builds with Endpoint Security can also record, on your Mac only, how much each program wrote and to which folders, never file names or contents. MUTX stores preferences, selected folders, pins and up to ten recent folder paths on your Mac. The tidy journal, policy and survey cache in `~/Library/Application Support/dev.mutx.desktop` hold paths, sizes, dates and identities, never file contents. Token usage, if you turn it on, reads your local Codex and Claude logs and keeps only hourly totals by provider, model and source. Clear recents from **File → Open Recent** or **Settings**. Check commands, output, selections and review history stay in the current repository session. Temporary Git data is cleaned up on close and normal quit. Large repositories and copies across volumes may require additional disk space.
+MUTX needs no account and sends no analytics. It measures sizes from file metadata. The disk index, cleanup policy, survey cache and journal live in `~/Library/Application Support/dev.mutx.desktop` in the release app. They include paths, sizes, dates and identifiers. The journal stores no file contents or transcripts.
 
-Optional GitHub access uses the signed-in GitHub CLI. While enabled, MUTX requests the [repository list](https://docs.github.com/en/rest/repos/repos#list-repositories-for-the-authenticated-user) when you connect, at launch, on refresh and every 15 minutes while open. It keeps names, visibility and archive status in memory. MUTX contacts GitHub to clone only repositories you select. It doesn’t upload your projects, store a GitHub token or receive your agent conversations.
+The cleanup rule for Claude Code transcripts of deleted folders looks for working directory fields in the first 64 KiB of up to three recent transcripts per project. This check can run even with Usage off. Moving transcripts always requires review.
+
+**Tools → Usage** reads local Codex and Claude Code logs for usage estimates only if you enable it. MUTX caches hourly counts, model names and hashed identifiers locally. It never saves or sends messages. See [how API estimates work](api-estimates.md).
+
+**Compare** reads the two selected files in chunks on your Mac. **Apps** reads bundle metadata. [Whole-project verification](#review-whole-projects) checks files locally and contacts GitHub only for projects you choose. It uploads no project files. The [system helper, background indexer and activity monitoring](tidy.md) are optional.
