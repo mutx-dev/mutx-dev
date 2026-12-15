@@ -1,29 +1,48 @@
-# MUTX
+# MUTX for Mac
 
-> MUTX is a free, open-source Mac app (macOS 14+) that cleans up after coding agents. It removes landed git worktrees, abandoned /tmp workspaces, test folders, old logs and build, browser and package caches using fixed rules, not a model. It skips anything a process has open or Bollard reports as running, moves everything to the Trash first and can undo every run.
+> MUTX 3.0.0 is a free, open-source storage and cleanup app for macOS 14 or later on Apple silicon and Intel. It runs locally without a MUTX account or analytics.
 
-Agents should ask MUTX what is safe to remove instead of deleting files themselves.
+Scanning moves nothing. Sweep finds disposable tool caches, logs and temporary files. Its Nuke button moves eligible items to Trash immediately. Review items lets you choose a subset first. Deep adds idle builds, dependencies, finished worktrees and caches from closed browsers. Browsing history, logins and cookies stay in place. MOAB can scan additional developer folders and review more generated files and idle worktrees. Deep and MOAB require selection and confirmation.
 
-MUTX keeps a disk index that follows FSEvents. A first look at 172 GB took 3.2 s, level with gdu; every look after takes about 40 ms. `mutx --size <path>` answers from it. Benchmarks: https://github.com/mutx-dev/mutx-dev/tree/main/docs/benchmarks
+In MOAB, whole projects require explicit GitHub verification and individual selection. MUTX checks local files and history, then compares branch and tag IDs with GitHub for the projects you choose. It repeats verification before moving a project. No project files are uploaded or backed up.
 
-## Use from an agent
+MOAB’s optional Apps, files & iCloud review stays separate from developer cleanup and never runs automatically.
 
-`mutx` is the app's executable (`/Applications/MUTX.app/Contents/MacOS/MUTX`), which users usually symlink onto their PATH.
+- Files & iCloud offers eligible local media and installers for selection. Mixed collections offer individual choices. iCloud files and managed libraries get advice only.
+- Copies suggests matches by name and size. Compare streams only the chosen local pair. A byte-for-byte match enables the checkbox for one file. The other file stays in place.
+- Apps offers eligible idle, user-owned app bundles and separately verified download caches. Settings, accounts and saved projects stay in place.
+- AI & tools reports local models, virtual disks, agent data and toolchains. Manage these in the app that created them.
 
-- `mutx --status`: what MUTX last found
-- `mutx --plan [--cached]`: what would be removed and why
-- `mutx --apply <plan-id>`: apply a plan the user approved
-- `mutx --tidy`: apply the automatic rules only
-- `mutx --explain <path>`: why a path would or wouldn't be removed
-- `mutx --protect <path>`: never tidy this path
-- `mutx --undo <run-id>`: restore a run
-- `mutx --coverage`: how much of the disk MUTX can explain
-- `mutx --hook-snippet claude|codex`: a session-end hook
-- `mutx --mcp`: an MCP server with `tidy_status`, `tidy_plan`, `tidy_apply`, `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary`
+MUTX checks for changes, protected paths and files in use. The optional signed [Bollard](https://getbollard.pages.dev/) app at `/Applications/Bollard.app` identifies active project folders to skip. Cleanup stops if that protection is enabled and MUTX cannot verify Bollard or read its report.
+
+Automatic rules and hourly cleanup are both off by default. Automatic moves can be deleted permanently after the chosen grace period. Check Activity for available recovery options. Emptying Trash ends Undo for those items. Simulator deletion and some tool cache commands are permanent.
+
+Storage measurements use file metadata. The cleanup rule for Claude Code projects whose folders are gone checks working directory fields in the first 64 KiB of up to three recent transcripts per project, even with Usage off. Moving transcripts always requires review. Reading Codex and Claude Code logs for usage estimates is a separate opt-in.
+
+## Disk index
+
+In December 2026 an earlier build indexed a 172 GB folder in 3.17 s. A repeat check took 35.57 ms and a check after an 8 MB write took 45.29 ms. These are medians of five runs with a warm file cache on an Apple M4. [Raw results](https://github.com/mutx-dev/mutx-dev/tree/main/docs/benchmarks/2026-12-13-0540-load8)
+
+## Storage and cleanup commands
+
+The app executable is `/Applications/MUTX.app/Contents/MacOS/MUTX`. The examples assume it’s on your PATH as `mutx`.
+
+- `mutx --status` shows disk space and pending findings.
+- `mutx --size <path>` reads folder sizes from the local disk index.
+- `mutx --plan [--cached]` saves a plan and explains each finding.
+- `mutx --apply <plan-id>` applies a saved plan within an hour of the survey. Review items need a person to confirm at the terminal.
+- `mutx --tidy` runs eligible automatic rules only if enabled.
+- `mutx --explain <path>` explains which rules and protections apply.
+- `mutx --protect <path>` protects a path and its contents from cleanup.
+- `mutx --recovery [run-id]` checks recovery options.
+- `mutx --undo <run-id> [--entry <entry-id>]` attempts to restore eligible items without overwriting existing files.
+- `mutx --coverage` reports how much of the disk MUTX can explain.
+- `mutx --hook-snippet claude|codex` prints a session-end hook.
+- `mutx --mcp` runs the local MCP server with `tidy_status`, `tidy_plan`, `tidy_apply`, `explain_path`, `protect_path`, `list_rules`, `worktrees`, `usage_summary`, `folder_usage`, `disk_coverage`, `recovery` and `tidy_undo`. Usage counts require opt-in access to local Codex and Claude Code logs.
 
 ## Links
 
 - [Download for Mac](https://mutx.dev/download/macos)
 - [Guide](https://github.com/mutx-dev/mutx-dev/blob/main/docs/guide.md)
-- [Tidy rules and safety model](https://github.com/mutx-dev/mutx-dev/blob/main/docs/tidy.md)
+- [Cleanup rules and safety](https://github.com/mutx-dev/mutx-dev/blob/main/docs/tidy.md)
 - [Source](https://github.com/mutx-dev/mutx-dev)
