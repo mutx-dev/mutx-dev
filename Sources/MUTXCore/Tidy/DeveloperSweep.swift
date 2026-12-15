@@ -101,6 +101,12 @@ struct DeveloperOutputRule: TidyRule {
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
+        _ = try await validateForMove(finding, in: context)
+    }
+
+    /// The content proof can be slow. Return every checkout that depends on the output
+    /// so the executor can check for new readers without repeating Git discovery.
+    func validateForMove(_ finding: TidyFinding, in context: TidyContext) async throws -> [URL] {
         guard finding.rule == id, finding.action.kind == .trash, let target = finding.url,
             context.policy.mode(for: self) != .off,
             let recipe = DeveloperRecipe.all.first(where: { $0.matches(target, finding) })
@@ -118,10 +124,14 @@ struct DeveloperOutputRule: TidyRule {
         let deep = finding.action.arguments.last == recipe.origin.id
         guard !deep || repo != nil else { throw Failure("The original checkout is no longer available.") }
         let links = try await OutputLinks.discover(context, checkouts: repo.map { [$0: [finding]] } ?? [:])
-        try await recipe.checkUsers(links.users(of: target), of: finding, in: context)
+        var users = try await recipe.checkUsers(links.users(of: target), of: finding, in: context)
         let fresh = try recipe.inspect(
             project, repo: repo, context: context, reader: DirectoryReader(), deep: deep)
         try Toolchain.confirm(fresh, matches: finding)
+        users.insert(target)
+        users.insert(project)
+        if let repo { users.insert(repo) }
+        return users.sorted { $0.path < $1.path }
     }
 
     fileprivate static func contains(_ project: URL, in context: TidyContext) -> Bool {
@@ -652,8 +662,9 @@ private struct DeveloperRecipe: Sendable {
             -3600 * Double(max(1, context.hours(for: DeveloperOutputRule()), wait)))
     }
 
-    func checkUsers(_ links: Set<URL>, of item: TidyFinding, in context: TidyContext) async throws {
-        guard !links.isEmpty else { return }
+    func checkUsers(_ links: Set<URL>, of item: TidyFinding, in context: TidyContext) async throws -> Set<URL> {
+        var roots = Set<URL>()
+        guard !links.isEmpty else { return roots }
         let idle = cutoff(context, deep: item.action.arguments.last == origin.id)
         for link in links {
             try Task.checkCancellation()
@@ -661,6 +672,7 @@ private struct DeveloperRecipe: Sendable {
             do {
                 let user = try await Checkout(containing: folder)
                 try Toolchain.check(user.root, context)
+                roots.insert(user.root)
                 guard let last = try await user.activity([link, folder]), last <= idle else {
                     throw Failure("A checkout sharing this folder was used recently.")
                 }
@@ -669,6 +681,7 @@ private struct DeveloperRecipe: Sendable {
                 throw Failure("A checkout sharing this folder is active, protected or couldn’t be checked.")
             }
         }
+        return roots
     }
 
     func inspect(_ project: URL, repo: URL?, context: TidyContext, reader: DirectoryReader, deep: Bool = false)

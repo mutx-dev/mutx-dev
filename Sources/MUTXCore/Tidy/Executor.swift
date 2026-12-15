@@ -442,7 +442,14 @@ struct TidyExecutor: Sendable {
         } else {
             reviewed = nil
         }
-        try await rule.revalidate(WorktreeState.stripped(finding), in: context)
+        let stripped = WorktreeState.stripped(finding)
+        let outputUsers: [URL]
+        if let output = rule as? DeveloperOutputRule {
+            outputUsers = try await output.validateForMove(stripped, in: context)
+        } else {
+            outputUsers = []
+            try await rule.revalidate(stripped, in: context)
+        }
 
         let repository: TidyEntry.Repository?
         if finding.rule == VerifiedCheckout.ruleID, kind == .trash {
@@ -503,6 +510,9 @@ struct TidyExecutor: Sendable {
                 try await rule.revalidate(finding, in: fresh)
             }
             try settled(url, hours: hours, planned: cutoff)
+            if !outputUsers.isEmpty {
+                try await recheckActivity(outputUsers, permission: permission, in: context)
+            }
             guard spot.present else { throw Failure("It changed after MUTX found it.") }
             try Fingerprint.verify(url, finding.fingerprint)
             try await intend(target: spot)

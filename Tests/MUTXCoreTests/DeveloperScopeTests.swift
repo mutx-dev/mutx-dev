@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import os
 
 @testable import MUTXCore
 
@@ -190,6 +191,42 @@ struct DeveloperScopeTests {
         let active = await DeveloperSweep.scan(project.context())
         #expect(active.findings.isEmpty)
         #expect(FileManager.default.fileExists(atPath: target.path))
+    }
+
+    @Test func checksBothCheckoutsAgainBeforeMovingASharedInstall() async throws {
+        let project = try DeveloperProject()
+        try await project.checkout()
+        let install = try #require(try project.install().url)
+        let user = project.files.home.appending(path: "linked", directoryHint: .isDirectory)
+        try await Git(at: project.root).text("worktree", "add", "-q", "-b", "shared", user.path, "main")
+        try FileManager.default.createSymbolicLink(
+            at: user.appending(path: "node_modules"), withDestinationURL: install)
+        let idle = project.context()
+        let preview = await DeveloperSweep.scan(idle)
+        let item = try #require(preview.findings.first { $0.path == install.path })
+        let plan = TidyPlan(findings: [item], created: idle.now)
+        var executor = project.files.executor([DeveloperOutputRule()])
+        executor.clock = { idle.now }
+        for checkout in [project.root, user] {
+            let editor = Liveness.Holder(
+                pid: 58, name: "IDE", path: checkout.appending(path: "Package.swift").path)
+            let captures = OSAllocatedUnfairLock(initialState: 0)
+            var busy = executor
+            busy.census = { _ in
+                let first = captures.withLock { count in
+                    count += 1
+                    return count == 1
+                }
+                return Liveness(holders: first ? [] : [editor], programs: [], complete: true)
+            }
+            let run = await busy.apply(plan, trigger: .manual, context: idle)
+            #expect(captures.withLock { $0 } == 2)
+            #expect(run.entries.isEmpty && run.skipped.count == 1)
+            #expect(FileManager.default.fileExists(atPath: install.path))
+            #expect(try FileManager.default.contentsOfDirectory(atPath: project.files.trash.path).isEmpty)
+        }
+        let cleared = await executor.apply(plan, trigger: .manual, context: idle)
+        #expect(cleared.entries.first?.original == install.path)
     }
 
     @Test func packageBelowTheDiscoveryDepthChecksItsCounterpartInALinkedWorktree() async throws {
