@@ -356,12 +356,12 @@ struct DiskKey: Hashable, Sendable {
 
 /// Opens a folder MUTX acts in or measures from, following no symbolic link anywhere in the path. It must belong to
 /// the person, except `/private/tmp` and, with `anyOwner`, folders only measured, such as the system's own.
-func openRoot(_ url: URL, anyOwner: Bool = false) throws -> (Int32, DiskKey) {
+func openRoot(_ url: URL, anyOwner: Bool = false, access: Int32 = O_RDONLY) throws -> (Int32, DiskKey) {
     let path = url.path
     guard url.isFileURL, url.host?.isEmpty != false, path.hasPrefix("/"), !path.utf8.contains(0),
         !path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." })
     else { throw POSIXError(.EINVAL) }
-    let fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+    let fd = open(path, access | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
     guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     var info = stat()
     guard fstat(fd, &info) == 0, anyOwner || info.st_uid == geteuid() || path == "/private/tmp" else {
@@ -369,6 +369,17 @@ func openRoot(_ url: URL, anyOwner: Bool = false) throws -> (Int32, DiskKey) {
         throw POSIXError(.EACCES)
     }
     return (fd, DiskKey(info))
+}
+
+/// Opens a Trash folder to check, put back or remove one item by name. Without Full Disk Access macOS refuses to
+/// open `~/.Trash` for reading, yet its owner may still search it, and that is all a named item needs. Reading the
+/// folder first keeps the usual path; search-only (`O_SEARCH`) is the fallback, and the folder can't be listed.
+func openTrash(_ url: URL) throws -> (Int32, DiskKey) {
+    do {
+        return try openRoot(url)
+    } catch let error as POSIXError where error.code == .EPERM || error.code == .EACCES {
+        return try openRoot(url, access: O_EXEC)
+    }
 }
 
 /// Built before the walk and only read during it.

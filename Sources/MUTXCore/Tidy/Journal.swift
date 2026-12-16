@@ -205,7 +205,7 @@ package actor TidyJournal {
     ) -> Bool {
         let target = URL(filePath: trashed)
         let original = URL(filePath: path)
-        guard let (from, _) = try? openRoot(target.deletingLastPathComponent()) else { return false }
+        guard let (from, _) = try? openTrash(target.deletingLastPathComponent()) else { return false }
         defer { close(from) }
         guard let (to, parent) = try? originalParent(of: original, rule: rule) else { return false }
         defer { close(to) }
@@ -231,7 +231,7 @@ package actor TidyJournal {
         else { throw Failure("Only items MUTX moved to Trash and hasn’t emptied can be put back.") }
         let target = URL(filePath: trashed)
         let original = URL(filePath: item.entry.original)
-        let (from, _) = try openRoot(target.deletingLastPathComponent())
+        let (from, _) = try openTrash(target.deletingLastPathComponent())
         defer { close(from) }
         let (to, parent) = try Self.originalParent(of: original, rule: item.entry.rule)
         defer { close(to) }
@@ -272,7 +272,7 @@ package actor TidyJournal {
         if mkdir(original.deletingLastPathComponent().path, 0o755) != 0 && errno != EEXIST {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        let (from, _) = try openRoot(target.deletingLastPathComponent())
+        let (from, _) = try openTrash(target.deletingLastPathComponent())
         defer { close(from) }
         let (to, parent) = try openRoot(original.deletingLastPathComponent())
         defer { close(to) }
@@ -355,7 +355,7 @@ package actor TidyJournal {
         guard !Task.isCancelled, path.hasPrefix("/"), !path.utf8.contains(0),
             !original.split(separator: "/").contains(where: { TidyPolicy.keeps(String($0)) }),
             !TidyPolicy.keeps(target.lastPathComponent),
-            let (fd, _) = try? openRoot(target.deletingLastPathComponent())
+            let (fd, _) = try? openTrash(target.deletingLastPathComponent())
         else { return false }
         defer { close(fd) }
         guard Self.matches(fd, target.lastPathComponent, identity, purging: true),
@@ -410,7 +410,7 @@ package actor TidyJournal {
 
     /// Deletes `target` only while it is still the item MUTX moved there.
     private static func remove(_ target: URL, _ identity: Identity) -> Bool {
-        guard let (fd, _) = try? openRoot(target.deletingLastPathComponent()) else { return false }
+        guard let (fd, _) = try? openTrash(target.deletingLastPathComponent()) else { return false }
         let same = matches(fd, target.lastPathComponent, identity, purging: true)
         close(fd)
         return same && (try? FileManager.default.removeItem(at: target)) != nil

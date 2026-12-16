@@ -128,7 +128,7 @@ package struct TrashReceipt: Sendable {
     }
 
     package func restore() throws {
-        let (from, _) = try openRoot(target.deletingLastPathComponent())
+        let (from, _) = try openTrash(target.deletingLastPathComponent())
         defer { close(from) }
         let (to, key) = try openRoot(original.deletingLastPathComponent())
         defer { close(to) }
