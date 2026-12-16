@@ -11,3 +11,13 @@ MUTX measures storage and cleans up a Mac using fixed rules. Bollard can identif
 - Never run project code or prefill commands from a repository. Keep commands, logs and file contents out of persistent settings.
 - Add regression tests in disposable fixtures. Use real temporary repositories for Git changes. Verify that a stale plan cannot act on changed files. For UI work run the app, check both appearances and exercise cleanup review with disposable items.
 - Run the commands in [CONTRIBUTING.md](CONTRIBUTING.md). Signing, release uploads and site promotion are separate explicit release actions. Keep signing identities and notary profiles out of Git.
+
+## Review evidence
+
+Share PR review evidence as a GitHub PR artifact with [`gh pr-artifact`](https://github.com/github/gh-pr-artifact). If `gh pr-artifact --help` fails, install it with `gh extension install github/gh-pr-artifact`.
+
+- One agent publishes per PR. Each meaningful change gets one `review-evidence` artifact covering what changed, why it matters and proof a reviewer can reproduce: commands, output, and before/after media that match. `TESTED_SHA` must be the full 40-character SHA you tested:
+  `gh pr-artifact publish "$PR_URL" --name review-evidence --commit "$TESTED_SHA" --body-file review.md` (add `--attach shot.png` for each screenshot or clip `review.md` references).
+- Reuse evidence the diff did not invalidate, and redo only the parts it did. Never point old proof at a new SHA, and never put private data in an artifact.
+- Give reviewers the artifact URL along with the diff. The reviewer opens that exact artifact version and checks that its commit SHA is non-empty and equals the live PR head (`gh pr view "$PR_URL" --json headRefOid`). The reviewer also confirms media renders and independently checks the riskiest claim. Missing or stale evidence is a review gap, not a pass.
+- If PR artifacts are unavailable (preview access is per user), note the gap in the PR and use the repo's existing review channel.
