@@ -33,7 +33,7 @@ node --check Site/site.js
 ```
 
 - Test worktree cleanup against temporary repositories. Check that scans leave files and Git state unchanged, that local edits block removal and that Undo restores the checkout and its Git record.
-- For UI changes, run the app in light and dark appearances. Try the smallest supported window and keyboard navigation. Visit Cleanup, Storage and Activity. Check that the selected cleanup level, list and primary action agree.
+- For UI changes, run the app in light and dark appearances. Try the smallest supported window and keyboard navigation. Visit Cleanup, Storage and History. Check that the selected cleanup level, list and primary action agree.
 - Use disposable developer folders in **Settings → General**. Verify that changing folders invalidates the displayed plan and that protections survive relaunch. Check that manual reviews open with nothing selected. Exercise cancellation and Undo with fixtures.
 - Test personal reviews with synthetic files. An equal name and size alone must never enable a move in Copies. Change either file after comparison and verify that both stay in place. Keep personal reviews out of unattended runs.
 - Test GitHub verification offline with fixtures for missing access, changed history and local-only files. Never require contributors to connect a real account to run tests.

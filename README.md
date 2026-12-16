@@ -30,7 +30,7 @@ Use **Undo** or **History → Report…** to [put items back](docs/guide.md#reco
 
 ## Set your routine
 
-Cleanup starts in manual mode. Choose **Customize…** during setup or [enable automatic rules and hourly cleanup later](docs/guide.md#set-up-automatic-cleanup). Automatic cleanup never moves whole projects or personal media.
+Cleanup starts in manual mode. Choose **Customize…** during setup or [enable automatic rules and hourly cleanup later](docs/guide.md#set-up-automatic-cleanup). Automatic cleanup never moves your personal files.
 
 Cleanup rules run locally without a MUTX account or an AI model. See [local data and privacy](docs/guide.md#local-by-design), [command line and MCP server](docs/guide.md#command-line-and-agents) and [disk index benchmarks](docs/benchmarks).
 
