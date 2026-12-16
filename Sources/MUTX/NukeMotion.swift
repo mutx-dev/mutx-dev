@@ -12,6 +12,9 @@ struct CleanupRunState: Identifiable {
     private(set) var report: CleanupReport?
     private(set) var bytes: Int64 = 0
     private(set) var moved = 0
+    /// Set once the person empties this run's items from Trash.
+    var freed: Int64?
+    var emptying = false
 
     mutating func complete(_ report: CleanupReport, at time: TimeInterval = CACurrentMediaTime()) {
         guard finished == nil else { return }

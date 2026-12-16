@@ -20,13 +20,13 @@ Pick a level and press **Nuke**. Scanning moves nothing, and everything you nuke
 
 - **Sweep** clears caches, logs, build output and agent worktrees.
 - **Deep** also clears simulators, Docker, old Xcode, archives, toolchains, old sessions and screenshots.
-- **MOAB** also clears music, movies, downloads, large apps, possible copies, local models and device backups.
+- **MOAB** also clears music, movies, downloads, large apps, possible copies, local models, virtual machine disks, agent `.context` folders and device backups.
 
-Everything found is included. Turn off a category, or open it to leave out single items. Deep and MOAB ask once before moving.
+One scan serves all three levels, so switching is instant. Everything found is included: turn off a category, or open it to leave out single items. Sweep and Deep skip anything used in the last hour; MOAB doesn't. Deep and MOAB ask once before moving. When the cleanup finishes, **Empty Trash** deletes what it moved and gives the space back.
 
 MUTX rechecks each item and skips protected, changed or busy files. The optional [Bollard](https://getbollard.pages.dev/) companion also identifies active project folders. [Install the signed app](docs/guide.md#use-mutx-with-bollard) to use it.
 
-Use **Undo** or **Activity → Report…** to [put items back](docs/guide.md#recover-an-item) while they’re still in Trash. Files in Trash still occupy space. Shared disk blocks can reduce how much you recover after deletion.
+Use **Undo** or **History → Report…** to [put items back](docs/guide.md#recover-an-item) while they’re still in Trash. Files in Trash still occupy space. Shared disk blocks can reduce how much you recover after deletion.
 
 ## Set your routine
 

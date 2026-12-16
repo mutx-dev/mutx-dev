@@ -374,6 +374,30 @@ package actor TidyJournal {
         return (purged, bytes)
     }
 
+    /// Permanently removes what one run moved to Trash, so the space comes back now. Each item goes only while it is
+    /// still the one MUTX moved; anything renamed, replaced or put back stays. Held system items keep their grace period.
+    package func empty(run: String, now: Date) -> (items: Int, freed: Int64) {
+        refresh()
+        var count = 0
+        var bytes: Int64 = 0
+        for id in itemIDs {
+            guard !Task.isCancelled else { break }
+            guard let item = items[id], item.entry.run == run, item.entry.state == .trashed, !item.held,
+                let trashed = item.entry.trashed, let identity = item.identity,
+                Self.remove(URL(filePath: trashed), identity)
+            else { continue }
+            if let admin = item.admin, let path = admin.trashed, let identity = admin.identity {
+                _ = Self.remove(URL(filePath: path), identity)
+            }
+            guard (try? append(Line(change: Change(id: id, state: .purged, date: now)))) != nil else {
+                continue
+            }
+            count += 1
+            bytes &+= item.entry.promised
+        }
+        return (count, bytes)
+    }
+
     /// Deletes `target` only while it is still the item MUTX moved there.
     private static func remove(_ target: URL, _ identity: Identity) -> Bool {
         guard let (fd, _) = try? openRoot(target.deletingLastPathComponent()) else { return false }

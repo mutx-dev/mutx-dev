@@ -64,7 +64,7 @@ struct StatusPanel: View {
                 ) { show(.overview) }
                 Divider().opacity(0.5)
                 row(
-                    "Activity",
+                    "History",
                     tidy.lastRun.map(TidyFormat.reclaimed) ?? "No runs",
                     detail: tidy.lastRun.map { TidyFormat.relative($0.started) }
                 ) { show(.activity) }

@@ -323,7 +323,7 @@ struct WorktreeRulesTests {
         let warning = try #require(warnings.first)
         #expect(warning.rule == rule.id && warning.path == nil && warning.action.kind == .report)
         #expect(warning.detail == "MUTX couldn’t inspect 2 checkouts or repositories.")
-        #expect(!NukeLevel.moab.accepts(warning, rule: rule, policy: context.policy))
+        #expect(!NukeLevel.moab.accepts(warning, rule: rule, policy: context.policy, at: context.now))
         let normal = try await fixture.findings(fixture.report, context).filter { $0.path == nil }
         #expect(normal.map(\.detail) == warnings.map(\.detail))
     }

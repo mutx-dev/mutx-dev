@@ -30,18 +30,10 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
     ]
     /// MOAB: everything else you would clear by hand, such as media, large files, apps, copies, models and backups.
     private static let moabRules: Set<String> = [
-        "docker-volumes", "local-models", "ios-backups", "personal-media", MacAppRule.ruleID,
+        "docker-volumes", "local-models", "ios-backups", "vm-disks", "project-context", "personal-media",
+        MacAppRule.ruleID,
         CopyReviewRule.ruleID,
     ]
-    /// Only known tool output and verified Git worktrees get shorter default waits. Keep custom waits.
-    private static let accelerated: Set<String> = [
-        "idle-build-outputs", "idle-dependencies", "build-caches", "landed-agent-worktrees",
-        "abandoned-agent-worktrees", "dot-worktrees", "pytest-basetemps", "node-compile-cache",
-        "codex-empty-worktrees", "npx-cache", "xcode-derived-data", "claude-session-temp",
-        "app-caches", "tool-build-caches", "tool-download-caches", "download-caches", "xcode-caches",
-        "homebrew-cache", "electron-app-caches", "playwright-browsers", "puppeteer-browsers",
-    ]
-
     static var extraRules: [any TidyRule] {
         [DeveloperWorktreeRule(), DeveloperOutputRule(), IdleCacheRule.developer, BrowserCacheRule()]
     }
@@ -61,16 +53,9 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
 
     func context(_ original: TidyContext, folders: [URL] = [], keeping: [URL] = []) -> TidyContext {
         var policy = original.policy.fresh()
-        // A one-time cleanup doesn't wait out idle periods: Deep waits an hour, MOAB doesn't wait. In-use files,
-        // secrets and unpushed work are still kept by each rule's own checks.
-        switch self {
-        case .sweep: for id in Self.accelerated where policy.hours[id] == nil { policy.hours[id] = 1 }
-        case .deep:
-            for rule in Self.planRules.values {
-                policy.hours[rule.id] = min(policy.hours[rule.id] ?? rule.defaultHours, 1)
-            }
-        case .moab: for rule in Self.planRules.values { policy.hours[rule.id] = 0 }
-        }
+        // One scan serves every level, so rules wait out nothing here. Sweep and Deep skip what was used in the last
+        // hour when they build their plan. In-use files, secrets and unpushed work are kept by each rule's own checks.
+        for rule in Self.planRules.values { policy.hours[rule.id] = 0 }
         for url in keeping { policy.protect(url) }
         var context = TidyContext(
             home: original.home, temporary: original.temporary, now: original.now,
@@ -126,7 +111,8 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
 
     /// Sweep only moves things to the Trash. Deep and MOAB also run the reviewed commands that delete simulators,
     /// Docker data and system caches.
-    package func accepts(_ item: TidyFinding, rule: any TidyRule, policy: TidyPolicy) -> Bool {
+    package func accepts(_ item: TidyFinding, rule: any TidyRule, policy: TidyPolicy, at date: Date) -> Bool {
+        if self != .moab, let last = item.lastActivity, last > date.addingTimeInterval(-3600) { return false }
         let kinds: Set<TidyAction.Kind> =
             self == .sweep
             ? [.trash, .removeWorktree] : [.trash, .removeWorktree, .command, .system, .pruneWorktrees]
@@ -263,7 +249,7 @@ package struct NukePlan: Sendable {
             guard let rule = rules[item.rule], let url = item.url,
                 !scoped.protects(url, checkingMarkers: false)
             else { return false }
-            return level.accepts(item, rule: rule, policy: scoped)
+            return level.accepts(item, rule: rule, policy: scoped, at: survey.date)
         }
         findings = TidyEngine.distinct(self.verified.map(\.finding) + eligible).sorted {
             if ($0.rule == VerifiedCheckout.ruleID) != ($1.rule == VerifiedCheckout.ruleID) {
@@ -293,7 +279,7 @@ package struct NukePlan: Sendable {
                 return verified.contains { $0.finding == item }
             }
             guard let rule = rules[item.rule] else { return false }
-            return level.accepts(item, rule: rule, policy: context.policy)
+            return level.accepts(item, rule: rule, policy: context.policy, at: created)
         }
         guard allowed, !chosen.isEmpty, selection.count == chosen.count,
             roots == nil || roots == context.projectFolders

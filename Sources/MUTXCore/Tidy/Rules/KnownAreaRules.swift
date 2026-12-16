@@ -10,6 +10,7 @@ extension TidyEngine {
             IdleCacheRule.xcodeCaches, AgentRule.ideCaches, AgentRule.devToolLogs, AgentRule.electronAppCaches,
             AgentRule.xcodeArchives, AgentRule.deviceBackups, AreaReportRule.localModels,
             AreaReportRule.virtualMachines, AreaReportRule.toolchains, AreaReportRule.agentData,
+            ProjectContextRule(),
         ]
     }
 }
@@ -160,6 +161,11 @@ extension AreaReportRule {
                 note: "The Linux VM Claude runs agent tasks in. It may hold session data; Claude manages it.",
                 depth: 1),
             KnownArea(
+                path: "Library/Containers/com.docker.docker/Data/vms", owner: "Docker Desktop",
+                note:
+                    "Docker Desktop’s Linux disk with every image, container and volume. Docker starts a new one.",
+                depth: 1),
+            KnownArea(
                 path: ".orbstack", owner: "OrbStack",
                 note: "OrbStack’s machines and containers. Shrink it with docker system prune or orb delete."),
             KnownArea(
@@ -184,7 +190,7 @@ extension AreaReportRule {
                 path: ".android/avd", owner: "Android Emulator",
                 note: "An Android virtual device and its data. Delete it in Android Studio’s Device Manager.",
                 depth: 1),
-        ])
+        ], removable: true)
 
     static let toolchains = AreaReportRule(
         id: "installed-toolchains", title: "Installed toolchains",

@@ -77,6 +77,30 @@ struct AreaRulesTests {
         #expect(found.first?.owner == "pipx")
     }
 
+    @Test func eachEntryOfAProjectContextFolderIsItsOwnTrashItem() async throws {
+        let f = try Fixture()
+        try f.file("Repos/archon/.context/research/notes.bin", size: 2 << 20)
+        try f.file("Repos/archon/.context/handoff.mp4", size: 2 << 20)
+        try f.file("Repos/archon/.context/tiny.md")
+        try f.file("Repos/archon/src/big.bin", size: 2 << 20)
+        let base = f.context(days: 0)
+        let context = TidyContext(
+            home: base.home, temporary: base.temporary, now: base.now, liveness: base.liveness,
+            policy: base.policy,
+            projectFolders: [f.home.appending(path: "Repos/archon")])
+        let rule = ProjectContextRule()
+        let found = try await rule.findings(in: context)
+        #expect(found.map(\.title).sorted() == ["archon: handoff.mp4", "archon: research"])
+        #expect(found.allSatisfy { $0.action == .trash && $0.owner == "archon" })
+        for item in found { try await rule.revalidate(item, in: context) }
+        var outside = try #require(found.first)
+        outside = TidyFinding(
+            rule: outside.rule, path: f.home.appending(path: "Repos/archon/src/big.bin").path, title: "x",
+            detail: "", bytes: 1, lastActivity: nil, owner: nil, action: .trash,
+            fingerprint: outside.fingerprint)
+        await #expect(throws: Failure.self) { try await rule.revalidate(outside, in: context) }
+    }
+
     @Test func modelsAndOldToolchainsCanBeReviewedForTheTrash() async throws {
         let f = try Fixture()
         let model = try f.file(".lmstudio/models/pub/model-a/weights.gguf", size: 2 << 20)

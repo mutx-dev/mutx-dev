@@ -70,7 +70,7 @@ struct Onboarding: View {
         ),
         (
             "Set your\nroutine.",
-            "Run cleanups yourself or let MUTX handle a few routine tasks. Restore items from Activity while they’re in Trash."
+            "Run cleanups yourself or let MUTX handle a few routine tasks. Restore items from History while they’re in Trash."
         ),
     ]
 

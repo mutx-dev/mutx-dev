@@ -783,6 +783,19 @@ final class TidyModel {
         runningScope = nil
     }
 
+    /// Deletes what the finished nuke moved to Trash. Undo is gone for these items afterwards.
+    func emptyTrash() async {
+        guard let run = cleanupRun?.report?.run, cleanupRun?.freed == nil, cleanupRun?.emptying == false else {
+            return
+        }
+        cleanupRun?.emptying = true
+        let result = await actions.journal.empty(run: run.id, now: .now)
+        cleanupRun?.emptying = false
+        cleanupRun?.freed = result.freed
+        banner = nil
+        await reloadJournal()
+    }
+
     func closeResult() {
         guard cleanupRun?.report != nil else { return }
         dismissResult()

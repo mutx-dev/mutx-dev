@@ -91,7 +91,6 @@ struct CleanupPreview: Sendable {
 struct CleanupPanel: View {
     private struct Scan: Equatable {
         let revision: UInt64
-        let level: NukeLevel
         let roots: [URL]
         let keeping: [URL]
         let waiting: Bool
@@ -100,7 +99,9 @@ struct CleanupPanel: View {
 
     @Environment(TidyModel.self) private var tidy
     @Environment(CleanupSession.self) private var session
-    @State private var preview: CleanupPreview?
+    /// One MOAB-wide scan. Each level is a filter over it, so switching levels never scans again.
+    @State private var previews = [NukeLevel: CleanupPreview]()
+    private var preview: CleanupPreview? { previews[tidy.intensity] }
     @State private var preparing = false
     @State private var preparedScan: Scan?
     @State private var progress: SurveyProgress?
@@ -111,7 +112,7 @@ struct CleanupPanel: View {
 
     private var scan: Scan {
         Scan(
-            revision: tidy.revision, level: tidy.intensity, roots: session.roots,
+            revision: tidy.revision, roots: session.roots,
             keeping: session.pinnedFolders,
             waiting: tidy.applying, refresh: tidy.cleanupRefresh)
     }
@@ -174,31 +175,42 @@ struct CleanupPanel: View {
                 Task { await tidy.apply(chosen, nuke: plan) }
             }
         } message: {
-            Text("Anything in use or changed since the scan stays put. Put things back from Activity.")
+            Text("Anything in use or changed since the scan stays put. Put things back from History.")
         }
         .onChange(of: tidy.intensity) { expanded = nil }
         .task(id: scan) {
             progress = nil
             preparedScan = nil
-            preview = nil
+            previews = [:]
             excluded = []
             guard !scan.waiting, !tidy.applying else { preparing = false; return }
             preparing = true
-            let policy = tidy.policy
             let context = await tidy.actions.context(tidy.bollard(), scan.roots)
             guard !Task.isCancelled else { return }
-            let result = await scan.level.survey(context, keeping: scan.keeping) { value in
+            let result = await NukeLevel.moab.survey(context, keeping: scan.keeping) { value in
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     if !Task.isCancelled { progress = value }
                 }
             }
             guard !Task.isCancelled else { return }
-            let next = await CleanupPreview.build(
-                scan.level, survey: result.survey, policy: policy, roots: scan.roots, keeping: scan.keeping,
-                inventory: result)
+            // Build every level's list now, so switching levels never waits.
+            let policy = tidy.policy
+            let built = await withTaskGroup(of: CleanupPreview.self) { group in
+                for level in NukeLevel.allCases {
+                    group.addTask {
+                        await CleanupPreview.build(
+                            level, survey: result.survey, policy: policy, roots: scan.roots,
+                            keeping: scan.keeping,
+                            inventory: result)
+                    }
+                }
+                var all = [NukeLevel: CleanupPreview]()
+                for await preview in group { all[preview.plan.level] = preview }
+                return all
+            }
             guard !Task.isCancelled else { return }
-            preview = next
+            previews = built
             preparedScan = scan
             preparing = false
         }
@@ -228,7 +240,7 @@ struct CleanupPanel: View {
         if preview?.census.complete == false { return "MUTX couldn’t check running apps. Scan again." }
         guard let plan else { return "Scanning moves nothing." }
         if plan.findings.isEmpty { return "Nothing to clear." }
-        return "Everything goes to the Trash. Put it back from Activity."
+        return "Everything goes to the Trash. Put it back from History."
     }
 
     private func contents(_ preview: CleanupPreview, _ plan: NukePlan) -> some View {
@@ -259,7 +271,9 @@ struct CleanupPanel: View {
                         open: { expanded = expanded == group.id ? nil : group.id }
                     ).disabled(tidy.applying)
                     if expanded == group.id {
-                        CleanupItems(items: group.items, excluded: $excluded).disabled(tidy.applying)
+                        CleanupItems(
+                            items: group.items, byFolder: group.id == "personal-media", excluded: $excluded
+                        ).disabled(tidy.applying)
                     }
                     Line()
                 }
@@ -268,35 +282,66 @@ struct CleanupPanel: View {
     }
 }
 
-/// The largest items of one category, each with its own switch.
+/// The largest items of one category, each with its own switch. Media files are listed by folder, so an album or a
+/// season is one line.
 private struct CleanupItems: View {
+    private struct Row: Identifiable {
+        let id: String
+        let title: String
+        let detail: String
+        let bytes: Int64
+        let ids: [String]
+    }
+
     let items: [TidyFinding]
+    let byFolder: Bool
     @Binding var excluded: Set<String>
     private let limit = 200
 
+    private var rows: [Row] {
+        guard byFolder else {
+            return items.map {
+                Row(
+                    id: $0.id, title: $0.title, detail: $0.url?.shortPath ?? $0.detail, bytes: $0.bytes,
+                    ids: [$0.id])
+            }
+        }
+        let folders = Dictionary(grouping: items) { $0.url?.deletingLastPathComponent().path ?? $0.id }
+        return folders.map { path, files in
+            let folder = URL(filePath: path)
+            return Row(
+                id: path,
+                title: files.count == 1 ? files[0].title : "\(folder.lastPathComponent) · \(files.count) files",
+                detail: files.count == 1 ? (files[0].url?.shortPath ?? path) : folder.shortPath,
+                bytes: files.reduce(0) { $0 &+ $1.bytes }, ids: files.map(\.id))
+        }.sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes }
+    }
+
     var body: some View {
+        let rows = rows
         LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(items.prefix(limit)) { item in
+            ForEach(rows.prefix(limit)) { row in
                 Toggle(
                     isOn: Binding(
-                        get: { !excluded.contains(item.id) },
-                        set: { on in if on { excluded.remove(item.id) } else { excluded.insert(item.id) } })
+                        get: { row.ids.contains { !excluded.contains($0) } },
+                        set: { on in
+                            if on { excluded.subtract(row.ids) } else { excluded.formUnion(row.ids) }
+                        })
                 ) {
                     HStack(spacing: 10) {
                         VStack(alignment: .leading, spacing: 1) {
-                            Text(item.title).font(.system(size: 13)).lineLimit(1)
-                            Text(item.url?.shortPath ?? item.detail).font(.system(size: 11))
+                            Text(row.title).font(.system(size: 13)).lineLimit(1)
+                            Text(row.detail).font(.system(size: 11))
                                 .foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
                         }
                         Spacer(minLength: 10)
-                        Text(Readout.size(item.bytes)).font(.system(size: 12, weight: .medium))
-                            .monospacedDigit()
+                        Text(Readout.size(row.bytes)).font(.system(size: 12, weight: .medium)).monospacedDigit()
                     }
                 }
                 .toggleStyle(.checkbox).padding(.leading, 39).padding(.trailing, 30).frame(minHeight: 34)
             }
-            if items.count > limit {
-                Text("\((items.count - limit).formatted()) smaller items follow the category switch.")
+            if rows.count > limit {
+                Text("\((rows.count - limit).formatted()) smaller items follow the category switch.")
                     .font(.system(size: 11)).foregroundStyle(Ink.muted).padding(.leading, 39).frame(
                         minHeight: 28)
             }

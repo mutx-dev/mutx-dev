@@ -61,7 +61,7 @@ struct Dashboard: View {
                 Text(notice).fixedSize(horizontal: false, vertical: true)
                 Spacer()
                 if tidy.tab != .activity && tidy.lastRun != nil {
-                    Button("Activity") {
+                    Button("History") {
                         tidy.tab = .activity; session.section = .tidy
                     }
                 }

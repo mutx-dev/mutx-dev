@@ -64,9 +64,13 @@ struct CleanupRunView: View {
 
     @ViewBuilder private func result(_ report: CleanupReport) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(run.moved > 0 ? "\(Readout.size(run.bytes)) in Trash" : "Nothing moved")
-                .font(.system(size: 34, weight: .semibold)).tracking(-1.1)
-                .monospacedDigit().lineLimit(1).minimumScaleFactor(0.68)
+            Text(
+                run.moved == 0
+                    ? "Nothing moved"
+                    : run.freed.map { "\(Readout.size($0)) freed" } ?? "\(Readout.size(run.bytes)) in Trash"
+            )
+            .font(.system(size: 34, weight: .semibold)).tracking(-1.1)
+            .monospacedDigit().lineLimit(1).minimumScaleFactor(0.68)
             if run.moved > 0 {
                 let kept = max(0, run.count - run.moved)
                 Text(
@@ -74,8 +78,12 @@ struct CleanupRunView: View {
                         + (kept == 0 ? "" : " · \(kept.formatted()) left in place")
                 )
                 .font(.system(size: 14, weight: .medium))
-                Text("Space becomes available when you empty Trash. Shared files may free less.")
-                    .foregroundStyle(.white.opacity(0.72)).fixedSize(horizontal: false, vertical: true)
+                Text(
+                    run.freed == nil
+                        ? "Empty it to get the space back now, or Undo to put everything back."
+                        : "Gone for good. Shared files may free a little less."
+                )
+                .foregroundStyle(.white.opacity(0.72)).fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("Your files are still in place. Check the report for details.")
                     .foregroundStyle(.white.opacity(0.74)).lineLimit(3).fixedSize(
@@ -83,9 +91,16 @@ struct CleanupRunView: View {
             }
         }.accessibilityElement(children: .combine)
         HStack(spacing: 19) {
-            Button("Done") { tidy.closeResult() }
-                .buttonStyle(PrimaryAction(emphasized: true)).keyboardShortcut(.defaultAction)
-            if run.moved > 0 && tidy.banner != nil {
+            if run.moved > 0 && run.freed == nil {
+                Button(run.emptying ? "Emptying…" : "Empty Trash") { Task { await tidy.emptyTrash() } }
+                    .buttonStyle(PrimaryAction(emphasized: true)).disabled(run.emptying)
+                    .help("Permanently delete what this cleanup moved. Nothing else in Trash is touched.")
+                Button("Done") { tidy.closeResult() }.buttonStyle(.plain).disabled(run.emptying)
+            } else {
+                Button("Done") { tidy.closeResult() }
+                    .buttonStyle(PrimaryAction(emphasized: true)).keyboardShortcut(.defaultAction)
+            }
+            if run.moved > 0 && run.freed == nil && !run.emptying && tidy.banner != nil {
                 Button {
                     tidy.undoBanner()
                 } label: {
@@ -125,7 +140,7 @@ struct CleanupRunView: View {
                     Line()
                 }
                 if report.removed.count > moves.count {
-                    Text("And \(report.removed.count - moves.count) more in Activity")
+                    Text("And \(report.removed.count - moves.count) more in History")
                         .foregroundStyle(Ink.muted).padding(.top, 13)
                 }
             }

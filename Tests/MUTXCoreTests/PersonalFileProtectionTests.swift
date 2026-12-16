@@ -171,6 +171,35 @@ struct PersonalFileProtectionTests {
         }
     }
 
+    @Test func emptyingARunDeletesOnlyItsOwnUnchangedItems() async throws {
+        let fixture = try TidyFixture()
+        let kept = try fixture.file("home/kept.log")
+        let replaced = try fixture.file("home/replaced.log")
+        let other = try fixture.file("home/other.log")
+        let rule = StubRule(id: "scratch")
+        let executor = fixture.executor([rule])
+        let first = await executor.apply(
+            TidyPlan(
+                findings: try [kept, replaced].map { try fixture.finding($0, rule: rule.id) }, created: Date()),
+            trigger: .manual, context: fixture.context())
+        let second = await executor.apply(
+            TidyPlan(findings: [try fixture.finding(other, rule: rule.id)], created: Date()), trigger: .manual,
+            context: fixture.context())
+        func trashed(_ run: TidyRun, _ url: URL) throws -> URL {
+            URL(filePath: try #require(run.entries.first { $0.original == url.path }?.trashed))
+        }
+        let gone = try trashed(first, kept)
+        let swapped = try trashed(first, replaced)
+        try FileManager.default.removeItem(at: swapped)
+        try Data("someone else's".utf8).write(to: swapped)
+        let journal = TidyJournal(directory: fixture.support)
+        let result = await journal.empty(run: first.id, now: Date())
+        #expect(result.items == 1)
+        #expect(!FileManager.default.fileExists(atPath: gone.path))
+        #expect(FileManager.default.fileExists(atPath: swapped.path))
+        #expect(FileManager.default.fileExists(atPath: try trashed(second, other).path))
+    }
+
     @Test func purgeRequiresAnExactMoveTimeEvenWhenReadingOlderReceipts() throws {
         let legacy = Data(
             #"{"device":1,"inode":2,"parentDevice":1,"parentInode":3,"trashDevice":1,"trashInode":4}"#.utf8)

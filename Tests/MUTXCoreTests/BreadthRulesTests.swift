@@ -458,6 +458,6 @@ struct BreadthRulesTests {
         }
         let ids = TidyEngine.rules.map(\.id)
         #expect(Set(ids).count == ids.count)
-        #expect(ids.count == 63)
+        #expect(ids.count == 64)
     }
 }

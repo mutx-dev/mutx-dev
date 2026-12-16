@@ -7,7 +7,7 @@ enum TidyTab: String, CaseIterable {
     case rules = "Rules"
     case worktrees = "Worktrees"
     case coverage = "Coverage"
-    case activity = "Activity"
+    case activity = "History"
 }
 
 struct TidyView: View {
@@ -1206,7 +1206,7 @@ extension TidyTrigger {
 extension TidyAction {
     var explanation: String {
         switch kind {
-        case .trash: "Moves it to Trash. You can put it back from Activity."
+        case .trash: "Moves it to Trash. You can put it back from History."
         case .removeWorktree:
             "Moves the clean worktree to Trash with Git’s record of it, only if nothing changed since review. Undo puts both back."
         case .pruneWorktrees: "Removes Git’s records of worktrees that no longer exist. Files aren’t touched."
