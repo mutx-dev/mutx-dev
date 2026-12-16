@@ -532,7 +532,9 @@ struct TidyModelTests {
         defer { defaults.removePersistentDomain(forName: suite) }
         let moved = try fixture.file("home/scratch/a.log", "a")
         let changed = try fixture.file("home/scratch/b.log", "b")
-        let findings = [try fixture.finding(moved, rule: "scratch"), try fixture.finding(changed, rule: "scratch")]
+        let findings = [
+            try fixture.finding(moved, rule: "scratch"), try fixture.finding(changed, rule: "scratch"),
+        ]
         let model = model(fixture, rules: [StubRule(id: "scratch")], defaults: defaults)
         defer { model.stop() }
         let (events, signal) = AsyncStream<String>.makeStream()
@@ -547,17 +549,16 @@ struct TidyModelTests {
                 signal.yield("checking")
                 do { try await Task.sleep(for: .seconds(60)) } catch { signal.yield("stopped") }
                 // Had this landed, the moved item would still show and the changed one would be gone.
-                let stale = [findings[0]]
-                return TidySurvey(
-                    date: context.now, outcomes: [.init(rule: "scratch", findings: stale, problem: nil, seconds: 0)],
-                    liveness: context.liveness.summary)
+                let stale = TidySurvey.Outcome(
+                    rule: "scratch", findings: [findings[0]], problem: nil, seconds: 0)
+                return TidySurvey(date: context.now, outcomes: [stale], liveness: context.liveness.summary)
             }
             let present = findings.filter { FileManager.default.fileExists(atPath: $0.path ?? "") }
-            return TidySurvey(
-                date: context.now, outcomes: [.init(rule: "scratch", findings: present, problem: nil, seconds: 0)],
-                liveness: context.liveness.summary)
+            let outcome = TidySurvey.Outcome(rule: "scratch", findings: present, problem: nil, seconds: 0)
+            return TidySurvey(date: context.now, outcomes: [outcome], liveness: context.liveness.summary)
         }
-        let during = OSAllocatedUnfairLock<(applying: Bool, reviewable: Bool, phase: String?)?>(initialState: nil)
+        typealias State = (applying: Bool, reviewable: Bool, phase: String?)
+        let during = OSAllocatedUnfairLock<State?>(initialState: nil)
         let apply = model.actions.apply
         model.actions.apply = { plan, context in
             let state = await MainActor.run {
@@ -570,8 +571,8 @@ struct TidyModelTests {
         await model.settled()
         #expect(model.canReviewSurvey && model.survey?.findings.count == 2)
 
-        // The half-hourly re-check starts. Tidy Now, the menu bar's Tidy and Review's Tidy follow `applying` and
-        // `canReviewSurvey`, so they stay enabled while it runs.
+        // The half-hourly re-check starts. Tidy Now, the menu bar's Tidy and Review's Tidy follow `applying`
+        // and `canReviewSurvey`, so they stay enabled while it runs.
         model.refresh()
         #expect(await received.next() == "checking")
         #expect(model.busy && model.phase != nil)
