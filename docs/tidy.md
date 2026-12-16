@@ -1,31 +1,22 @@
 # How MUTX measures and cleans up Mac storage
 
-MUTX finds unused files with local rules. Each finding explains why it qualifies. A scan leaves files in place. Cleanup rechecks each item before acting, and Activity records what happened.
+MUTX finds unused files with local rules. Each finding explains why it qualifies. A scan leaves files in place. Cleanup rechecks each item before acting, and History records what happened.
 
 MUTX checks open files and active processes. The optional signed [Bollard](https://getbollard.pages.dev/) app also reports active project folders. When that protection is enabled, cleanup stops if MUTX can’t verify Bollard or read its report.
 
 ## Cleanup levels
 
-The [three levels](guide.md#choose-what-to-move) are one-time previews. Changing levels leaves saved rules, idle times and schedules unchanged. All three use Trash. Permanent tool commands and system helper actions are separate.
+The [three levels](guide.md#clean-up) are one-time cleanups. Changing levels leaves saved rules, idle times and schedules unchanged. One survey at MOAB's breadth serves all three; each level is a filter over it. Everything a level finds is included until the user turns off a category or item. Sweep and Deep skip anything with activity in the last hour; MOAB applies only each rule's own checks.
 
-- **Sweep** includes disposable tool caches, logs, diagnostic reports, temporary tool files and empty Codex worktree folders. Only eligible `regenerable` items can move immediately. A review requirement or a previous correction keeps an item out of Sweep. The button works with scheduling off.
-- **Deep** adds idle builds, dependencies, finished worktrees, downloaded tool components and caches from closed browsers. It rechecks generated files with the `developer-outputs` rule. You select and confirm what moves.
-- **MOAB** can include more folders for this scan, generated output outside Git, additional developer caches and idle linked worktrees. It shortens some default idle times to one hour while keeping custom waits. You select and confirm what moves.
+- **Sweep** clears tool caches, logs, diagnostic reports, temporary tool files, build output and agent worktrees that are landed, abandoned or clean. It moves items without asking.
+- **Deep** adds simulators, Docker build cache, dangling images and stopped containers, old Xcode versions, archives, toolchains, old agent sessions and screenshots, and caches from closed browsers. It asks once.
+- **MOAB** adds music, movies, downloads, large apps, local models, virtual machine disks, agent `.context` folders and device backups. It asks once.
+
+The confirmation for Deep and MOAB names the personal files included and how many items run a permanent command (simulators, Docker data, Git worktree records). Everything else moves to Trash. After a run, **Empty Trash** permanently deletes what that run moved, checking each item, and every file inside a folder, against the identity and move time in the journal. Changed items stay in Trash and Undo still covers them.
 
 **Browser caches** in Deep and MOAB cover known web and code cache layouts under `~/Library/Caches` for supported Chromium browsers and Firefox. The `browser-caches` rule checks for a closed browser, an idle profile and 24 hours of inactivity by default. It skips unrecognized cache contents. History, cookies, logins and site data stay in place.
 
-**Whole projects** require a separate [GitHub check](guide.md#review-whole-projects) in MOAB. Only explicitly chosen projects can trigger a remote check. MUTX checks local files and history, then uses Git and GitHub CLI to compare branch and tag IDs over HTTPS. Local edits, ignored files, extra worktrees or unverified history block the move. Verification uploads no files and creates no backup. Each verified project needs its own selection. MUTX repeats the checks before moving it.
-
-### Apps, files and iCloud
-
-These [optional reviews](guide.md#review-personal-files) open separately in MOAB. Nothing starts selected. They never enter a scheduled cleanup or developer batch.
-
-| Review | What MUTX checks | What can move |
-|---|---|---|
-| **Files & iCloud** | Large files and collections from 500 MB. Checks local metadata, ownership, activity, project markers and protections. | Selected local media, media-only folders, eligible installers, and archives and disk images (`.zip`, `.dmg`, `.iso`, `.tar`, `.gz`, `.7z`, `.rar` and similar) left in Downloads for 90 days. Mixed collections offer separate choices. Documents, managed libraries, mail and iCloud storage get advice only. |
-| **Copies** | Names and sizes suggest pairs in Downloads, Movies, Music and Pictures. From 50 MB, a file of the same type and exact length also counts under another name. **Compare** streams just the chosen local pair in 256 KiB chunks. | A checkbox becomes available only after a byte-for-byte match. MUTX rechecks both files’ identities and activity before moving the selected file. The other file stays. Archives are suggestions only. |
-| **Apps** | Standalone, user-owned apps in `~/Applications` and `/Applications`. MUTX reads bundle metadata and checks the layout, ownership and activity. The default idle time is 24 hours. | Each eligible bundle and verified download cache is a separate choice. Only `fsCachedData` linked to one eligible app can qualify as a cache. Settings, databases, accounts and saved projects stay. |
-| **AI & tools** | Local model weights, datasets, virtual disks, agent data and installed toolchains. | Suggestions only. Use the owning tool to manage shared files and virtual disks. |
+**Personal files in MOAB** come from the same scans as **Storage**: media and media-only folders from 500 MB, installers, archives and disk images left in Downloads for 90 days, and standalone user-owned apps idle for 24 hours. Documents, managed libraries such as Photos, mail and iCloud-only files stay out. These rules never run on a schedule. Possible copies aren't part of any level, because matching names and sizes don't prove identical contents.
 
 ## Safety model
 
@@ -272,8 +263,8 @@ Once a minute it appends one record per user to `/Library/Application Support/MU
 
 ## Surfaces
 
-- **Cleanup** shows the amount eligible at the selected level and the largest categories. **Storage** measures folders. **Activity** records what was moved and offers Undo where possible.
-- **Tools** contains worktree review, rules, coverage, optional usage estimates, settings and a shortcut to Bollard when installed.
+- **Cleanup** is the main screen: the amount at the selected level, its categories and one Nuke button. **Storage** measures folders. **History** records what was moved and offers Undo where possible.
+- **More** (the ⋯ menu) contains Storage, Worktrees, Rules & Automation, Usage, Coverage, settings and a shortcut to Bollard when installed.
 - **General settings** sets the developer folders for cleanup. The locations in **Monitoring** are for measuring storage. Removing a developer folder from cleanup leaves the folder and its files intact.
 - **Menu bar** shows free space, the latest scan and recent activity. Expand the details for the next run.
 - **Schedule:** a LaunchAgent (`SMAppService.agent`) runs `MUTX --tidy --trigger scheduled` hourly, even when the app is closed. It has no UI and makes no network calls.
@@ -344,7 +335,7 @@ Some folders macOS denies to every app, such as `$TMPDIR/TemporaryItems`. Granti
 
 A folder's size isn't what deleting it returns. APFS clones share blocks, hard links keep a file alive elsewhere, and local snapshots keep deleted blocks. At plan time, for findings that move a path to Trash or remove a worktree, MUTX measures what each frees with `ATTR_CMNEXT_PRIVATESIZE`, the clone reference count and hard-link counts. A clone group or hard-linked file counts only when every copy is inside the finding. Each finding gets 3 seconds and a plan 30 seconds in all; when time runs out, the finding falls back to its full size with a note. Plans, the review sheet and finding rows show both when they differ by more than 1 % and 1 MiB, for example "8.2 GB, frees 1.1 GB: the rest is shared with clones". The plan id doesn't depend on it.
 
-Runs record free and purgeable space before and after cleanup. **Activity → Show chart** separates the **Cleanup estimate** from **Free space**. Restored items drop out of the estimate. Items in Trash still occupy space until deletion. The volume’s free space reflects every app on the Mac. The last run in `status.json` includes `promised`, `inTrash` and, when available, `freed`.
+Runs record free and purgeable space before and after cleanup. **History → Show chart** separates the **Cleanup estimate** from **Free space**. Restored items drop out of the estimate. Items in Trash still occupy space until deletion. The volume’s free space reflects every app on the Mac. The last run in `status.json` includes `promised`, `inTrash` and, when available, `freed`.
 
 Report-only findings never count toward pending cleanup bytes. These include local models, virtual disks, installed toolchains, agent profiles and Docker volumes. Separate [cache and log rules](#rules) can act on verified tool output.
 
