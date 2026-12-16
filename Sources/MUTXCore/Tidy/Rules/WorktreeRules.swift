@@ -5,8 +5,8 @@ extension TidyEngine {
     static var worktreeRules: [any TidyRule] {
         [
             PrunableWorktreesRule(), AgentWorktreeRule(.landed), AgentWorktreeRule(.abandoned),
-            AgentWorktreeRule(.dot), OrphanWorktreeFoldersRule(), ProjectOrphanWorktreesRule(), GitTempObjectsRule(),
-            WorktreeReportRule(),
+            AgentWorktreeRule(.dot), OrphanWorktreeFoldersRule(), ProjectOrphanWorktreesRule(),
+            GitTempObjectsRule(), WorktreeReportRule(),
         ]
     }
 }
@@ -527,7 +527,9 @@ struct ProjectOrphanWorktreesRule: TidyRule {
         case .tmp: break
         case .human:
             guard WorktreeCensus.inProjects(url, context) else { return "It’s outside your project folders." }
-            let chosen = context.projectFolders.map { StorageLocation.physical($0.resolvingSymlinksInPath()).path }
+            let chosen = context.projectFolders.map {
+                StorageLocation.physical($0.resolvingSymlinksInPath()).path
+            }
             guard !chosen.contains(url.path) else { return "It’s one of your project folders." }
         default: return "An agent harness owns this folder."
         }

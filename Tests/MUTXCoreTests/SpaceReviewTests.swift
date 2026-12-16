@@ -87,7 +87,8 @@ struct SpaceReviewTests {
     @Test func archivesAndDiskImagesLeftInDownloadsBecomeChoicesAfterNinetyDays() async throws {
         let f = try home()
         for path in [
-            "Downloads/Example.dmg", "Downloads/dataset.zip", "Downloads/Letter.pdf", "Downloads/Install Tool.dmg",
+            "Downloads/Example.dmg", "Downloads/dataset.zip", "Downloads/Letter.pdf",
+            "Downloads/Install Tool.dmg",
             "Movies/clip.zip",
         ] {
             _ = try f.file("home/" + path)
@@ -95,7 +96,8 @@ struct SpaceReviewTests {
         let live = Liveness(holders: [], programs: [], complete: true)
         let fresh = await review(f)
         #expect(Set(fresh.findings.map(\.title)) == ["Install Tool.dmg"])
-        #expect(fresh.items.first { $0.title == "Example.dmg" }?.detail.contains("Archive or disk image") == true)
+        let example = fresh.items.first { $0.title == "Example.dmg" }
+        #expect(example?.detail.contains("Archive or disk image") == true)
         let later = TidyContext(
             home: f.home, temporary: f.root, now: Date().addingTimeInterval(91 * 86_400), liveness: live,
             policy: f.policy, projectFolders: [])
@@ -105,7 +107,8 @@ struct SpaceReviewTests {
             #expect(finding.rule == rule.id && finding.action.kind == .trash)
             try await rule.revalidate(finding, in: later)
         }
-        #expect(MediaKind.download("Backup.tar.gz") && !MediaKind.download(".zip") && !MediaKind.download("notes"))
+        #expect(MediaKind.download("Backup.tar.gz"))
+        #expect(!MediaKind.download(".zip") && !MediaKind.download("notes"))
     }
 
     @Test func finderMetadataIsAllowedButOtherHiddenFilesAndIncompleteLivenessStillBlockRemoval() async throws {

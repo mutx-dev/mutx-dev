@@ -488,7 +488,8 @@ private final class MediaScan {
             detail = "Review in Finder. Mixed folders, apps and protected or active items stay in place."
         }
         let finding: TidyFinding?
-        let hours = stale ? max(context.hours(for: rule), MediaKind.staleDownloadHours) : context.hours(for: rule)
+        let hours =
+            stale ? max(context.hours(for: rule), MediaKind.staleDownloadHours) : context.hours(for: rule)
         if proof.eligible, installer || proof.media, !proof.subtitles || proof.video,
             let newest = proof.latest,
             newest <= context.now.addingTimeInterval(-3600 * Double(hours)),
