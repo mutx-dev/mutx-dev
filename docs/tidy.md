@@ -49,6 +49,10 @@ For an ordinary file or folder to qualify, MUTX checks the following conditions.
 
 **Acting** re-runs the rule's `revalidate` and the liveness check immediately before each item. It compares the identity fingerprint (device, inode, mtime and ctime in nanoseconds) and refuses on any change.
 
+The liveness check reads every process on half the cores, so the commands a run starts keep the rest, and a run reuses that census for at most 30 seconds. Personal files, apps, verified checkouts and worktrees get a census of their own after their last check, and Bollard is asked again each time. Developer outputs are proved in batches of up to 64, four at a time and for at most a second. One census follows the batch's last proof and serves the batch for 2 seconds. An output it is too old for is proved again. Browser caches checked within 2 seconds share a census too. A shared census reuses Bollard's workloads for 30 seconds, because Bollard takes seconds to answer.
+
+Without Full Disk Access macOS won't let MUTX list `~/.Trash`. MUTX opens the folder search-only instead, which is enough to confirm the moved item by identity, put it back and remove it after its grace period. Finding an item moved just before a crash needs the listing, so that waits for Full Disk Access.
+
 **Actions by kind:**
 
 - `trash`: Finder Trash, with a persistent receipt.

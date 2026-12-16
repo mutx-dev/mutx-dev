@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// Which processes currently use which paths. Captured once per survey and again before acting.
 ///
@@ -51,8 +52,6 @@ package struct Liveness: Sendable {
     package let summary: Summary
     /// Normalized holder paths, sorted bytewise, with the index of their holder.
     private let index: [(key: [UInt8], holder: Int)]
-    /// A final action check can answer only its requested paths. Any other query must fail closed.
-    private var checked: [[UInt8]]?
 
     package init(
         holders: [Holder], programs: Set<String>, complete: Bool, bollard: Bool = false,
@@ -80,34 +79,15 @@ package struct Liveness: Sendable {
         }
     }
 
-    /// Capture every working directory and open file of the user's processes, plus Bollard workloads if enabled.
+    /// Capture every working directory and open file of the user’s processes, plus Bollard workloads if enabled.
     package static func capture(bollard: Bool) async -> Liveness {
-        await capture(bollard: bollard, scope: nil)
+        // Bollard answers in seconds, so it is asked while the processes are read, not before.
+        async let workloads: Result<BollardActivity, any Error>? = bollard ? BollardActivity.result() : nil
+        let census = census()
+        return combine(census, await workloads)
     }
 
-    /// Final recheck for an individual action. Still inspect every process, descriptor and mapping.
-    /// This skips interpreter arguments and building a searchable index of every unrelated open file.
-    static func capture(bollard: Bool, checking urls: [URL]) async -> Liveness {
-        await capture(bollard: bollard, scope: Scope(urls))
-    }
-
-    private static func capture(bollard: Bool, scope: Scope?) async -> Liveness {
-        var activity: Result<BollardActivity, any Error>?
-        if bollard {
-            do { activity = .success(try await BollardActivity.read()) } catch { activity = .failure(error) }
-        }
-        return combine(census(scope), activity, scope: scope)
-    }
-
-    static func combine(
-        _ census: Census, _ activity: Result<BollardActivity, any Error>?, checking urls: [URL]? = nil
-    ) -> Liveness {
-        combine(census, activity, scope: urls.map(Scope.init))
-    }
-
-    private static func combine(
-        _ census: Census, _ activity: Result<BollardActivity, any Error>?, scope: Scope?
-    ) -> Liveness {
+    static func combine(_ census: Census, _ activity: Result<BollardActivity, any Error>?) -> Liveness {
         var holders = census.holders
         var problem: String?
         if case .success(let found) = activity {
@@ -117,12 +97,9 @@ package struct Liveness: Sendable {
         } else if case .failure(let error) = activity {
             problem = error.localizedDescription
         }
-        if let scope { holders = holders.filter { scope.matches($0.path) } }
-        var result = Liveness(
-            holders: holders, programs: scope == nil ? census.programs : [], complete: census.complete,
+        return Liveness(
+            holders: holders, programs: census.programs, complete: census.complete,
             bollard: (try? activity?.get()) != nil, bollardProblem: problem, hidden: census.hidden)
-        result.checked = scope?.targets
-        return result
     }
 
     /// The first holder of `url` itself or of something inside it.
@@ -130,7 +107,6 @@ package struct Liveness: Sendable {
     package func holder(of url: URL) -> Holder? {
         guard summary.complete else { return Holder(pid: 0, name: "unknown", path: url.path) }
         let key = Self.key(url.path)
-        if let checked, !checked.contains(key) { return Holder(pid: 0, name: "unknown", path: url.path) }
         if key == [UInt8(ascii: "/")] { return holders.first }
         if let exact = exactly(key) { return exact }
         let inside = key + [UInt8(ascii: "/")]
@@ -160,7 +136,7 @@ package struct Liveness: Sendable {
 
     /// True when a process whose executable name is in `names` is running.
     package func running(_ names: Set<String>) -> Bool {
-        checked != nil ? !names.isEmpty : !programs.isDisjoint(with: names)
+        !programs.isDisjoint(with: names)
     }
 
     private func lowerBound(_ key: [UInt8]) -> Int {
@@ -178,56 +154,6 @@ package struct Liveness: Sendable {
         var path = StorageLocation.physical(URL(filePath: path)).path
         while path.count > 1, path.hasSuffix("/") { path.removeLast() }
         return Array(path.precomposedStringWithCanonicalMapping.lowercased().utf8)
-    }
-
-    private struct Scope: Sendable {
-        let targets: [[UInt8]]
-        let parents: [[UInt8]]
-        let prefix: [UInt8]
-
-        init(_ urls: [URL]) {
-            targets = urls.map { Liveness.key($0.path) }
-            parents = targets.compactMap(Liveness.dependencyParent)
-            // Only reject obvious ASCII mismatches before decoding libproc's fixed-size buffers.
-            // Every possible match shares this prefix, including a project's dependency parent.
-            var common = Array((targets.first ?? []).prefix { $0 < 128 })
-            for path in targets + parents {
-                var count = 0
-                while count < min(common.count, path.count), common[count] == path[count] { count += 1 }
-                common.removeLast(common.count - count)
-            }
-            prefix = common
-        }
-
-        func possible(_ bytes: UnsafeRawBufferPointer) -> Bool {
-            guard prefix.count > 1, bytes.count >= prefix.count, bytes[0] == UInt8(ascii: "/") else {
-                return true
-            }
-            // Foundation can expand /tmp and /var to /private. Non-ASCII names need full normalization.
-            if bytes[1] == UInt8(ascii: "t") || bytes[1] == UInt8(ascii: "v") || bytes[1] == UInt8(ascii: "/") {
-                return true
-            }
-            for i in prefix.indices {
-                let byte = bytes[i]
-                if byte >= 128 { return true }
-                let lower = (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(byte) ? byte + 32 : byte
-                if prefix[i] != lower { return false }
-            }
-            return true
-        }
-
-        func matches(_ path: String) -> Bool {
-            if path.utf8.withContiguousStorageIfAvailable({ possible(UnsafeRawBufferPointer($0)) }) == false {
-                return false
-            }
-            let key = Liveness.key(path)
-            if parents.contains(key) { return true }
-            return targets.contains { target in
-                target == [UInt8(ascii: "/")]
-                    || (key.starts(with: target)
-                        && (key.count == target.count || key[target.count] == UInt8(ascii: "/")))
-            }
-        }
     }
 }
 
@@ -296,7 +222,7 @@ extension Liveness {
         return nil
     }
 
-    private static func census(_ scope: Scope?) -> Census {
+    static func census() -> Census {
         var result = Census()
         let uid = getuid()
         var pids: [pid_t] = []
@@ -318,8 +244,28 @@ extension Liveness {
             result.complete = false
             return result
         }
-        for pid in pids {
-            switch inspect(pid, uid: uid, scope: scope) {
+        // Each process is read with its own libproc calls, so several cores share them. A busy Mac has hundreds of
+        // processes and a hundred thousand open and mapped files; one at a time that took several seconds. Half the
+        // cores stay free for the person's own work and for whatever else MUTX is checking.
+        let listed = pids
+        let workers = min(listed.count, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+        let next = OSAllocatedUnfairLock(initialState: 0)
+        let inspections = [Inspection](unsafeUninitializedCapacity: listed.count) { buffer, count in
+            nonisolated(unsafe) let slots = buffer.baseAddress
+            DispatchQueue.concurrentPerform(iterations: workers) { _ in
+                while true {
+                    let index = next.withLock { value in
+                        defer { value += 1 }
+                        return value
+                    }
+                    guard index < listed.count else { return }
+                    (slots! + index).initialize(to: inspect(listed[index], uid: uid))
+                }
+            }
+            count = listed.count
+        }
+        for (pid, inspection) in zip(listed, inspections) {
+            switch inspection {
             case .gone: continue
             case .failed: result.complete = false
             case .inspected(let name, let paths, let hidden, let programs):
@@ -331,12 +277,12 @@ extension Liveness {
         return result
     }
 
-    private enum Inspection {
+    private enum Inspection: Sendable {
         case gone, failed
         case inspected(name: String, paths: [String], hidden: Int, programs: Set<String>)
     }
 
-    private static func inspect(_ pid: pid_t, uid: uid_t, scope: Scope?) -> Inspection {
+    private static func inspect(_ pid: pid_t, uid: uid_t) -> Inspection {
         func lost() -> Inspection { errno == ESRCH ? .gone : .failed }
         var info = proc_bsdinfo()
         let infoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
@@ -350,7 +296,7 @@ extension Liveness {
         guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &directory, directorySize) == directorySize else {
             return lost()
         }
-        var paths = [string(directory.pvi_cdir.vip_path, scope: scope)].filter { !$0.isEmpty }
+        var paths = [string(directory.pvi_cdir.vip_path)].filter { !$0.isEmpty }
 
         var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
         var executable: String?
@@ -360,7 +306,7 @@ extension Liveness {
         } else if errno != ENOENT {
             return lost()
         }
-        if let executable, scope?.matches(executable) != false { paths.append(executable) }
+        if let executable { paths.append(executable) }
         let system = executable.map { path in Self.sealed.contains { path.hasPrefix($0) } } == true
 
         guard let descriptors = Self.descriptors(pid) else { return lost() }
@@ -369,7 +315,7 @@ extension Liveness {
         for descriptor in descriptors where descriptor.proc_fdtype == UInt32(PROX_FDTYPE_VNODE) {
             var file = vnode_fdinfowithpath()
             if proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &file, fileSize) == fileSize {
-                let path = string(file.pvip.vip_path, scope: scope)
+                let path = string(file.pvip.vip_path)
                 if !path.isEmpty { paths.append(path) }
             } else if errno == ESRCH {
                 return .gone
@@ -381,9 +327,9 @@ extension Liveness {
                 return .failed
             }
         }
-        guard let mapped = Self.mapped(pid, scope: scope) else { return lost() }
+        guard let mapped = Self.mapped(pid) else { return lost() }
         paths += mapped
-        let programs = scope == nil ? Self.programs(name: name) { Self.arguments(pid) } : []
+        let programs = Self.programs(name: name) { Self.arguments(pid) }
         return .inspected(name: name, paths: paths, hidden: hidden, programs: programs)
     }
 
@@ -408,7 +354,7 @@ extension Liveness {
 
     /// Files mapped into `pid`, such as dylibs and native Node modules loaded and then closed. System libraries are
     /// left out: no rule targets them and every process maps them.
-    private static func mapped(_ pid: pid_t, scope: Scope?) -> [String]? {
+    private static func mapped(_ pid: pid_t) -> [String]? {
         var paths = Set<String>()
         var address: UInt64 = 0
         let size = Int32(MemoryLayout<proc_regionwithpathinfo>.size)
@@ -418,7 +364,7 @@ extension Liveness {
             // PROC_PIDREGIONPATHINFO. It returns 0 with EINVAL past the last region.
             let got = proc_pidinfo(pid, 22, address, &region, size)
             if got != size { return got == 0 && errno == EINVAL ? paths.sorted() : nil }
-            let path = string(region.prp_vip.vip_path, scope: scope)
+            let path = string(region.prp_vip.vip_path)
             if !path.isEmpty && !path.hasPrefix("/System/") && !path.hasPrefix("/usr/lib/") {
                 paths.insert(path)
             }
@@ -444,9 +390,9 @@ extension Liveness {
         return Array(fields.prefix(Int(max(0, argc))).dropFirst())
     }
 
-    private static func string<T>(_ tuple: T, scope: Scope? = nil) -> String {
+    private static func string<T>(_ tuple: T) -> String {
         withUnsafeBytes(of: tuple) { bytes in
-            guard let start = bytes.baseAddress, scope?.possible(bytes) != false else { return "" }
+            guard let start = bytes.baseAddress else { return "" }
             let length = memchr(start, 0, bytes.count).map { UnsafeRawPointer($0) - start } ?? bytes.count
             return String(decoding: bytes.prefix(length), as: UTF8.self)
         }

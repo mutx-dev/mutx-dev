@@ -39,8 +39,15 @@ struct TidyExecutor: Sendable {
 
     /// A plan older than this is refused: what it describes may have changed in ways no fingerprint shows.
     static let planSeconds: TimeInterval = 4 * 3600
-    /// A census older than this is taken again before the next item.
+    /// A census older than this is taken again before the next item. Bollard's workloads are read this often too.
     static let censusSeconds: TimeInterval = 30
+    /// Developer outputs are proved a batch at a time, then share one census taken after the batch's last proof.
+    /// The batch stops growing after `proofSeconds` and its census is used for `recheckSeconds`, about as long as
+    /// one census per output used to take on a busy Mac. An output the census is too old for is proved again.
+    /// Browser caches share a census for `recheckSeconds` too.
+    static let proofBatch = 64
+    static let proofSeconds: TimeInterval = 1
+    static let recheckSeconds: TimeInterval = 2
     /// Time allowed to re-walk one target before acting on it.
     static let walkSeconds: TimeInterval = 120
     /// A worktree folder younger than this may still be in the middle of being set up.
@@ -229,8 +236,9 @@ struct TidyExecutor: Sendable {
         _ plan: TidyPlan, _ started: TidyRun, attended: Bool, _ context: TidyContext,
         permission: Permission, captured: Date = .distantPast
     ) async -> TidyRun {
-        await Self.unbound {
-            await acting(plan, started, attended: attended, context, permission: permission, captured: captured)
+        let activity = Activity(self, context, captured: captured, bollard: permission.bollard)
+        return await Self.unbound {
+            await acting(plan, started, attended: attended, context, permission: permission, activity)
         }
     }
 
@@ -245,7 +253,7 @@ struct TidyExecutor: Sendable {
 
     private func acting(
         _ plan: TidyPlan, _ started: TidyRun, attended: Bool, _ context: TidyContext,
-        permission: Permission, captured: Date
+        permission: Permission, _ activity: Activity
     ) async -> TidyRun {
         var run = started
         // Check before measuring the paths, including when a headless client presents an approved plan.
@@ -290,8 +298,6 @@ struct TidyExecutor: Sendable {
         let journalFailure = "MUTX couldn’t write its journal, so it stopped before this item."
         if let before = space(context.home) { run.space = .init(before: before) }
         do { try await journal.begin(run) } catch { return stop(findings[...], journalFailure) }
-        var fresh = context
-        var captured = captured
         var nextProgress = ContinuousClock.now
         for (index, finding) in findings.enumerated() {
             if let progress, index > 0, .now >= nextProgress {
@@ -302,10 +308,7 @@ struct TidyExecutor: Sendable {
                 run = stop(findings[index...], "Stopped before this item.")
                 break
             }
-            if Date().timeIntervalSince(captured) > Self.censusSeconds {
-                fresh = await refreshed(context, bollard: permission.bollard)
-                captured = Date()
-            }
+            let fresh = await activity.context(within: Self.censusSeconds)
             if let reason = Self.planProblem(created: plan.created, at: clock()) {
                 run = stop(findings[index...], reason)
                 break
@@ -318,11 +321,16 @@ struct TidyExecutor: Sendable {
                 run = stop(findings[index...], "Stopped before this item.")
                 break
             }
+            if let output = rules.first(where: { $0.id == finding.rule }) as? DeveloperOutputRule,
+                await activity.proof(of: finding) == nil
+            {
+                await prove(findings[index...], with: output, in: fresh, activity)
+            }
             let id = Self.newID()
             do {
                 let (entry, identity, admin) = try await act(
                     finding, id: id, run: run.id, attended: attended, planned: plan.created,
-                    permission: permission, fresh)
+                    permission: permission, fresh, activity)
                 run.entries.append(entry)
                 do {
                     try await journal.record(entry, identity: identity, unattended: !attended, admin: admin)
@@ -349,33 +357,124 @@ struct TidyExecutor: Sendable {
         return run
     }
 
-    private func refreshed(_ context: TidyContext, bollard: Bool, checking urls: [URL]? = nil) async
-        -> TidyContext
-    {
-        let activity: Liveness
-        if let census {
-            activity = await census(bollard)
-        } else if let urls {
-            activity = await Liveness.capture(bollard: bollard, checking: urls)
-        } else {
-            activity = await Liveness.capture(bollard: bollard)
+    private func refreshed(_ context: TidyContext, bollard: Bool) async -> TidyContext {
+        await Activity(self, context, captured: .distantPast, bollard: bollard).context(within: 0)
+    }
+
+    /// Proves the next developer outputs together, then takes the one census their final liveness checks share.
+    /// A proof runs Git and reads the project, so four run at once. The census comes after the last of them, as it
+    /// did when each output had its own.
+    private func prove(
+        _ upcoming: ArraySlice<TidyFinding>, with rule: DeveloperOutputRule, in context: TidyContext,
+        _ activity: Activity
+    ) async {
+        let batch = upcoming.prefix { $0.rule == rule.id }.prefix(Self.proofBatch).map(WorktreeState.stripped)
+        let end = Date().addingTimeInterval(Self.proofSeconds)
+        var users = [String: Result<[URL], any Error>]()
+        await withTaskGroup(of: (String, Result<[URL], any Error>).self) { group in
+            var rest = batch[...]
+            func start() {
+                guard let finding = rest.first, users.isEmpty || Date() < end, !Task.isCancelled else { return }
+                rest = rest.dropFirst()
+                group.addTask {
+                    do {
+                        return (finding.id, .success(try await rule.validateForMove(finding, in: context)))
+                    } catch {
+                        return (finding.id, .failure(error))
+                    }
+                }
+            }
+            for _ in 0..<4 { start() }
+            while let (id, result) = await group.next() {
+                users[id] = result
+                start()
+            }
         }
-        return TidyContext(
-            home: context.home, temporary: context.temporary, now: clock(), liveness: activity,
-            policy: context.policy.fresh(), projectFolders: context.projectFolders)
+        guard !Task.isCancelled else { return }
+        await activity.share(users)
+    }
+
+    /// A developer output's proof with the census taken after it.
+    private struct Proof: Sendable {
+        let users: Result<[URL], any Error>
+        let census: TidyContext
+    }
+
+    /// A run's census of every process. The loop takes a new one every `censusSeconds`. An item's final check reads
+    /// everything again, except that developer outputs proved together share the census taken after their proofs.
+    /// Bollard takes seconds to answer, so the loop's and the shared census reuse its workloads for `censusSeconds`.
+    private actor Activity {
+        private let executor: TidyExecutor
+        private let bollard: Bool
+        private var context: TidyContext
+        private var captured: Date
+        private var workloads: (result: Result<BollardActivity, any Error>, read: Date)?
+        private var proofs = [String: Result<[URL], any Error>]()
+        private var shared: (census: TidyContext, captured: Date)?
+
+        init(_ executor: TidyExecutor, _ context: TidyContext, captured: Date, bollard: Bool) {
+            self.executor = executor
+            self.context = context
+            self.captured = captured
+            self.bollard = bollard
+        }
+
+        /// The loop's context, at most `seconds` old. Zero always reads the processes and Bollard again.
+        func context(within seconds: TimeInterval) async -> TidyContext {
+            if seconds > 0, Date().timeIntervalSince(captured) <= seconds { return context }
+            context = await capture(reusingWorkloads: seconds > 0)
+            captured = Date()
+            return context
+        }
+
+        func share(_ users: [String: Result<[URL], any Error>]) async {
+            shared = nil
+            proofs = users
+            shared = (await capture(reusingWorkloads: true), Date())
+        }
+
+        /// Nil once the shared census is older than `recheckSeconds`.
+        func proof(of finding: TidyFinding) -> Proof? {
+            guard let shared, Date().timeIntervalSince(shared.captured) <= TidyExecutor.recheckSeconds,
+                let users = proofs[finding.id]
+            else { return nil }
+            return Proof(users: users, census: shared.census)
+        }
+
+        private func capture(reusingWorkloads: Bool) async -> TidyContext {
+            let liveness: Liveness
+            if let census = executor.census {
+                liveness = await census(bollard)
+            } else if !bollard {
+                liveness = await Liveness.capture(bollard: false)
+            } else if reusingWorkloads, let workloads,
+                Date().timeIntervalSince(workloads.read) <= TidyExecutor.censusSeconds
+            {
+                liveness = Liveness.combine(Liveness.census(), workloads.result)
+            } else {
+                let read = Date()
+                async let result = BollardActivity.result()
+                let census = Liveness.census()
+                workloads = (await result, read)
+                liveness = Liveness.combine(census, workloads?.result)
+            }
+            return TidyContext(
+                home: context.home, temporary: context.temporary, now: executor.clock(), liveness: liveness,
+                policy: context.policy.fresh(), projectFolders: context.projectFolders)
+        }
     }
 
     /// Local Git checks and online verification can outlast the first census. Use the original Bollard
     /// preference even if a subsequent census failed to include it.
     @discardableResult
     private func recheckActivity(
-        _ urls: [URL], permission: Permission, in context: TidyContext,
-        fullCensus: Bool = false
+        _ urls: [URL], permission: Permission, _ activity: Activity, shared: TidyContext? = nil
     ) async throws
         -> TidyContext
     {
         try Task.checkCancellation()
-        let fresh = await refreshed(context, bollard: permission.bollard, checking: fullCensus ? nil : urls)
+        let fresh: TidyContext
+        if let shared { fresh = shared } else { fresh = await activity.context(within: 0) }
         try Task.checkCancellation()
         if let reason = permission.activityProblem(fresh) { throw Stopped(reason: reason) }
         for url in urls {
@@ -397,7 +496,7 @@ struct TidyExecutor: Sendable {
     /// Checks everything, records the intent, then acts. Errors thrown after the intent are wrapped in `Attempted`.
     private func act(
         _ finding: TidyFinding, id: String, run: String, attended: Bool, planned: Date, permission: Permission,
-        _ context: TidyContext
+        _ context: TidyContext, _ activity: Activity
     ) async throws -> (TidyEntry, TidyJournal.Identity?, TidyJournal.Admin?) {
         guard let rule = rules.first(where: { $0.id == finding.rule }) else {
             throw Failure("MUTX doesn’t know the rule \(finding.rule).")
@@ -444,8 +543,14 @@ struct TidyExecutor: Sendable {
         }
         let stripped = WorktreeState.stripped(finding)
         let outputUsers: [URL]
+        var outputCensus: TidyContext?
         if let output = rule as? DeveloperOutputRule {
-            outputUsers = try await output.validateForMove(stripped, in: context)
+            if let proof = await activity.proof(of: stripped) {
+                outputUsers = try proof.users.get()
+                outputCensus = proof.census
+            } else {
+                outputUsers = try await output.validateForMove(stripped, in: context)
+            }
         } else {
             outputUsers = []
             try await rule.revalidate(stripped, in: context)
@@ -491,27 +596,29 @@ struct TidyExecutor: Sendable {
             try Fingerprint.verify(url, finding.fingerprint)
             let cutoff = repository == nil ? planned : min(planned, finding.lastActivity ?? planned)
             if repository != nil {
-                try await recheckActivity([url], permission: permission, in: context)
+                try await recheckActivity([url], permission: permission, activity)
             } else if rule.id == "personal-media" {
                 let media = rule as? PersonalMediaRule
                 let urls = media?.activityTargets(for: url, in: context) ?? [url]
-                let fresh = try await recheckActivity(urls, permission: permission, in: context)
+                let fresh = try await recheckActivity(urls, permission: permission, activity)
                 // Project markers beside a selected track don't affect its fingerprint or contents.
                 try await media?.revalidate(finding, in: fresh)
             } else if let copies = rule as? CopyReviewRule {
                 let urls = copies.activityTargets(for: finding, in: context)
                 guard !urls.isEmpty else { throw Failure("Review these files again.") }
-                let fresh = try await recheckActivity(urls, permission: permission, in: context)
+                let fresh = try await recheckActivity(urls, permission: permission, activity)
                 try await copies.revalidate(finding, in: fresh)
             } else if rule is MacAppRule || rule is BrowserCacheRule {
                 // App ownership checks need process names too, including apps with no open cache handles.
-                let fresh = try await recheckActivity(
-                    [url], permission: permission, in: context, fullCensus: true)
+                // A browser cache rebuilds itself, so caches checked within `recheckSeconds` share a census.
+                let recent =
+                    rule is BrowserCacheRule ? await activity.context(within: Self.recheckSeconds) : nil
+                let fresh = try await recheckActivity([url], permission: permission, activity, shared: recent)
                 try await rule.revalidate(finding, in: fresh)
             }
             try settled(url, hours: hours, planned: cutoff)
             if !outputUsers.isEmpty {
-                try await recheckActivity(outputUsers, permission: permission, in: context)
+                try await recheckActivity(outputUsers, permission: permission, activity, shared: outputCensus)
             }
             guard spot.present else { throw Failure("It changed after MUTX found it.") }
             try Fingerprint.verify(url, finding.fingerprint)
@@ -548,7 +655,7 @@ struct TidyExecutor: Sendable {
             try await Self.requireOnlyRegenerableIgnoredFiles(url)
             let worktree = try await Self.revision(checkout, common: common)
             let before = try TreeStats.forRemoval(admin, seconds: Self.walkSeconds)
-            try await recheckActivity([url, admin], permission: permission, in: context)
+            try await recheckActivity([url, admin], permission: permission, activity)
             try settled(url, hours: hours, planned: planned, worktree: true)
             guard try TreeStats.forRemoval(admin, seconds: Self.walkSeconds) == before else {
                 throw Failure("Its Git folder changed during the activity check.")
@@ -594,7 +701,7 @@ struct TidyExecutor: Sendable {
             let admin = common.appending(path: "worktrees", directoryHint: .isDirectory)
             try Fingerprint.verify(admin, finding.fingerprint)
             let before = try TreeStats.forRemoval(admin, seconds: Self.walkSeconds)
-            try await recheckActivity([common, admin], permission: permission, in: context)
+            try await recheckActivity([common, admin], permission: permission, activity)
             guard try TreeStats.forRemoval(admin, seconds: Self.walkSeconds) == before else {
                 throw Failure("Its Git folder changed during the activity check.")
             }
@@ -681,7 +788,7 @@ struct TidyExecutor: Sendable {
             fingerprint == nil || fingerprint == SystemFingerprint.of(source)
         else { throw Failure("It changed while MUTX was checking it.") }
         guard let target = try trash(url) else { return (nil, nil) }
-        let (folder, bin) = try openRoot(target.deletingLastPathComponent())
+        let (folder, bin) = try openTrash(target.deletingLastPathComponent())
         defer { close(folder) }
         var info = stat()
         guard fstatat(folder, target.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
@@ -980,20 +1087,16 @@ struct TidyExecutor: Sendable {
             defer { withExtendedLifetime(lock) {} }
             if let before = space(context.home) { run.space = .init(before: before) }
             try await journal.begin(run)
-            var fresh = context
-            var captured = Date.distantPast
+            let activity = Activity(self, context, captured: .distantPast, bollard: permission.bollard)
             for (index, entry) in entries.enumerated() {
-                if Date().timeIntervalSince(captured) > Self.censusSeconds {
-                    fresh = await refreshed(context, bollard: permission.bollard)
-                    captured = Date()
-                }
+                let fresh = await activity.context(within: Self.censusSeconds)
                 let id = Self.newID()
                 do {
                     if let reason = permission.activityProblem(context) ?? permission.activityProblem(fresh) {
                         throw Stopped(reason: reason)
                     }
                     let (moved, identity, admin) = try await redo(
-                        entry, id: id, run: run.id, permission: permission, fresh)
+                        entry, id: id, run: run.id, permission: permission, fresh, activity)
                     run.entries.append(moved)
                     try await journal.record(moved, identity: identity, unattended: false, admin: admin)
                 } catch let refusal as Stopped {
@@ -1024,7 +1127,8 @@ struct TidyExecutor: Sendable {
     }
 
     private func redo(
-        _ entry: TidyEntry, id: String, run: String, permission: Permission, _ context: TidyContext
+        _ entry: TidyEntry, id: String, run: String, permission: Permission, _ context: TidyContext,
+        _ activity: Activity
     )
         async throws
         -> (TidyEntry, TidyJournal.Identity?, TidyJournal.Admin?)
@@ -1064,7 +1168,7 @@ struct TidyExecutor: Sendable {
                 throw Failure("The worktree’s branch or commit changed after it was put back.")
             }
             let before = try TreeStats.forRemoval(folder, seconds: Self.walkSeconds)
-            try await recheckActivity([url, folder], permission: permission, in: context)
+            try await recheckActivity([url, folder], permission: permission, activity)
             try Self.requireUnlocked(folder)
             guard try TreeStats.forRemoval(url, seconds: Self.walkSeconds) == original,
                 try TreeStats.forRemoval(folder, seconds: Self.walkSeconds) == before

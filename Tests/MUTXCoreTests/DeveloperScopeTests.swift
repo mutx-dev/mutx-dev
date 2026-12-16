@@ -229,6 +229,28 @@ struct DeveloperScopeTests {
         #expect(cleared.entries.first?.original == install.path)
     }
 
+    @Test func outputsProvedTogetherShareTheOneCensusTakenAfterTheirProofs() async throws {
+        let project = try DeveloperProject()
+        try await project.checkout()
+        let outputs = [try #require(try project.install().url), try #require(try project.build().url)]
+        let idle = project.context()
+        let preview = await DeveloperSweep.scan(idle)
+        let items = preview.findings.filter { outputs.map(\.path).contains($0.path ?? "") }
+        #expect(items.count == 2, "\(preview.findings.compactMap(\.path)) \(preview.problems)")
+        let plan = TidyPlan(findings: items, created: idle.now)
+        let captures = OSAllocatedUnfairLock(initialState: 0)
+        var executor = project.files.executor([DeveloperOutputRule()])
+        executor.clock = { idle.now }
+        executor.census = { _ in
+            captures.withLock { $0 += 1 }
+            return Liveness(holders: [], programs: [], complete: true)
+        }
+        let run = await executor.apply(plan, trigger: .manual, context: idle)
+        // One census when the run starts and one after both proofs, not one more per output.
+        #expect(captures.withLock { $0 } == 2)
+        #expect(Set(run.entries.map(\.original)) == Set(outputs.map(\.path)), "\(run.skipped)")
+    }
+
     @Test func packageBelowTheDiscoveryDepthChecksItsCounterpartInALinkedWorktree() async throws {
         let project = try DeveloperProject()
         try await project.checkout()

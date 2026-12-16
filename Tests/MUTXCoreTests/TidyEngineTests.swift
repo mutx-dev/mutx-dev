@@ -343,6 +343,25 @@ struct TidyEngineTests {
         await #expect(throws: Failure.self) { try await reloaded.restore(entry) }
     }
 
+    /// Without Full Disk Access macOS refuses to list `~/.Trash` but lets its owner search it. A folder that can be
+    /// searched and written but not read stands in for that here.
+    @Test func aTrashFolderMUTXCantListStillRecordsTheMoveAndPutsItBack() async throws {
+        let fixture = try TidyFixture()
+        let item = try fixture.file("home/scratch/result.json", "original")
+        #expect(chmod(fixture.trash.path, 0o300) == 0)
+        defer { chmod(fixture.trash.path, 0o700) }
+        #expect(throws: (any Error).self) { try openRoot(fixture.trash) }
+        let executor = fixture.executor([StubRule(id: "scratch")])
+        let run = await executor.apply(
+            TidyPlan(findings: [try fixture.finding(item, rule: "scratch")], created: Date()), trigger: .manual,
+            context: fixture.context())
+        #expect(run.entries.map(\.state) == [.trashed], "\(run.skipped)")
+        #expect(await executor.journal.failures(of: run.id).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: item.path))
+        #expect(await executor.restore(run.entries).isEmpty)
+        #expect(try String(contentsOf: item, encoding: .utf8) == "original")
+    }
+
     @Test func purgeRemovesOnlyMUTXsOwnExpiredUnattendedItems() async throws {
         let fixture = try TidyFixture()
         let rule = StubRule(id: "scratch")

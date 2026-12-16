@@ -49,6 +49,10 @@ package struct BollardActivity: Sendable {
         return folders.contains { $0 == path || $0.hasPrefix(path + "/") || path.hasPrefix($0 + "/") }
     }
 
+    static func result() async -> Result<Self, any Error> {
+        do { return .success(try await read()) } catch { return .failure(error) }
+    }
+
     package static func read() async throws -> Self {
         var code: SecStaticCode?
         var rule: SecRequirement?
