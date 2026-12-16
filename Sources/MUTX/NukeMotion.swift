@@ -14,6 +14,8 @@ struct CleanupRunState: Identifiable {
     private(set) var moved = 0
     /// Set once the person empties this run's items from Trash.
     var freed: Int64?
+    /// Items emptying left in place: changed since, held by the system or not removable. Undo still covers them.
+    var left = 0
     var emptying = false
 
     mutating func complete(_ report: CleanupReport, at time: TimeInterval = CACurrentMediaTime()) {

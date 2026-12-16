@@ -62,7 +62,6 @@ struct CleanupPreview: Sendable {
             case "temporary-tool-folders": (title, icon) = ("Temporary tool folders", "hourglass")
             case "personal-media": (title, icon) = ("Music, movies and downloads", "film")
             case "personal-apps": (title, icon) = ("Large apps", "app")
-            case "personal-copies": (title, icon) = ("Possible copies", "doc.on.doc")
             case "agent-app-logs", "agent-logs", "dev-tool-logs":
                 (title, icon) = (TidyEngine.rule(id)?.title ?? "Old logs", "doc.text")
             default:
@@ -125,6 +124,25 @@ struct CleanupPanel: View {
         plan?.findings.filter { !excluded.contains($0.id) } ?? []
     }
 
+    /// Simulators, Docker data and Git's worktree records are deleted by their own tools, so Undo can't bring them back.
+    private var permanent: Int {
+        chosen.count { $0.action.kind == .command || $0.action.kind == .pruneWorktrees }
+    }
+
+    private var confirmation: String {
+        let personal = chosen.filter { $0.rule.hasPrefix("personal-") }.reduce(Int64(0)) { $0 &+ $1.bytes }
+        var lines = ["Anything in use or changed since the scan stays put."]
+        if personal > 0 {
+            lines.append("This includes \(Readout.size(personal)) of your music, movies, downloads and apps.")
+        }
+        lines.append(
+            permanent == 0
+                ? "Put things back from History."
+                : "\(permanent.formatted()) \(permanent == 1 ? "item" : "items"), such as simulators and Docker data, can’t be put back. Everything else can, from History."
+        )
+        return lines.joined(separator: " ")
+    }
+
     private var loading: Bool {
         preparing || plan == nil
     }
@@ -168,14 +186,14 @@ struct CleanupPanel: View {
             if let preview, let plan { contents(preview, plan) }
         }
         .confirmationDialog(
-            "Move \(Readout.size(bytes)) to the Trash?", isPresented: $confirming, titleVisibility: .visible
+            "Nuke \(Readout.size(bytes))?", isPresented: $confirming, titleVisibility: .visible
         ) {
             Button("Nuke \(chosen.count.formatted()) items", role: .destructive) {
                 guard let plan else { return }
                 Task { await tidy.apply(chosen, nuke: plan) }
             }
         } message: {
-            Text("Anything in use or changed since the scan stays put. Put things back from History.")
+            Text(confirmation)
         }
         .onChange(of: tidy.intensity) { expanded = nil }
         .task(id: scan) {
@@ -240,6 +258,7 @@ struct CleanupPanel: View {
         if preview?.census.complete == false { return "MUTX couldn’t check running apps. Scan again." }
         guard let plan else { return "Scanning moves nothing." }
         if plan.findings.isEmpty { return "Nothing to clear." }
+        if permanent > 0 { return "Simulators and Docker data are deleted. Everything else goes to the Trash." }
         return "Everything goes to the Trash. Put it back from History."
     }
 

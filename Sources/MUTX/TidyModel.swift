@@ -792,7 +792,8 @@ final class TidyModel {
         let result = await actions.journal.empty(run: run.id, now: .now)
         cleanupRun?.emptying = false
         cleanupRun?.freed = result.freed
-        banner = nil
+        cleanupRun?.left = result.left
+        if result.left == 0 { banner = nil }
         await reloadJournal()
     }
 

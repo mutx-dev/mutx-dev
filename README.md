@@ -20,7 +20,7 @@ Pick a level and press **Nuke**. Scanning moves nothing, and everything you nuke
 
 - **Sweep** clears caches, logs, build output and agent worktrees.
 - **Deep** also clears simulators, Docker, old Xcode, archives, toolchains, old sessions and screenshots.
-- **MOAB** also clears music, movies, downloads, large apps, possible copies, local models, virtual machine disks, agent `.context` folders and device backups.
+- **MOAB** also clears music, movies, downloads, large apps, local models, virtual machine disks, agent `.context` folders and device backups.
 
 One scan serves all three levels, so switching is instant. Everything found is included: turn off a category, or open it to leave out single items. Sweep and Deep skip anything used in the last hour; MOAB doesn't. Deep and MOAB ask once before moving. When the cleanup finishes, **Empty Trash** deletes what it moved and gives the space back.
 

@@ -284,7 +284,8 @@ struct TidyModelTests {
             deep.isSuperset(of: ["simulators", "docker-build-cache", "idle-dependencies", "idle-build-outputs"])
         )
         #expect(moab.isSuperset(of: ["local-models", "ios-backups"]))
-        #expect(["personal-media", "personal-apps", "personal-copies"].allSatisfy(NukeLevel.moab.includes))
+        #expect(["personal-media", "personal-apps"].allSatisfy(NukeLevel.moab.includes))
+        #expect(!NukeLevel.moab.includes("personal-copies"))
         #expect(
             !["personal-media", "personal-apps", "personal-copies"].contains(where: NukeLevel.deep.includes))
         #expect(!moab.contains("worktree-report") && !moab.contains("system-areas"))

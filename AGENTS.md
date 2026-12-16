@@ -18,7 +18,7 @@ A change is done when the "What to check" list in CONTRIBUTING.md passes. Hosted
 
 ## Rules
 
-- Follow the safety model in [docs/tidy.md](docs/tidy.md). Rules only find and revalidate; the engine acts. A rule's safety class caps its mode, irreplaceable data is never automatic, and unattended runs need the user's master switch. Never preselect review items. Revalidate identity and liveness immediately before every action. Fail closed when the process census is incomplete.
+- Follow the safety model in [docs/tidy.md](docs/tidy.md). Rules only find and revalidate; the engine acts. A rule's safety class caps its mode, irreplaceable data is never automatic, and unattended runs need the user's master switch. Never preselect review items below MOAB. MOAB includes them, and its confirmation names the personal files and anything Undo can't bring back. Revalidate identity and liveness immediately before every action. Fail closed when the process census is incomplete.
 - Storage checks read metadata. Only read session logs for usage when explicitly enabled. Never store transcripts, file contents or commands from repositories, and never send analytics.
 - Keep storage, usage, Git, process handling and temporary files in `Sources/MUTXCore`. Keep SwiftUI, AppKit and application state in `Sources/MUTX`.
 - Scans and previews must preserve user files, refs, indexes and object metadata. Every Git write used to compute a preview belongs in a private temporary directory.

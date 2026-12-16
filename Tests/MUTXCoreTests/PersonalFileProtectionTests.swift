@@ -176,11 +176,13 @@ struct PersonalFileProtectionTests {
         let kept = try fixture.file("home/kept.log")
         let replaced = try fixture.file("home/replaced.log")
         let other = try fixture.file("home/other.log")
+        let folder = try fixture.file("home/album/track.m4a").deletingLastPathComponent()
         let rule = StubRule(id: "scratch")
         let executor = fixture.executor([rule])
         let first = await executor.apply(
             TidyPlan(
-                findings: try [kept, replaced].map { try fixture.finding($0, rule: rule.id) }, created: Date()),
+                findings: try [kept, replaced, folder].map { try fixture.finding($0, rule: rule.id) },
+                created: Date()),
             trigger: .manual, context: fixture.context())
         let second = await executor.apply(
             TidyPlan(findings: [try fixture.finding(other, rule: rule.id)], created: Date()), trigger: .manual,
@@ -192,11 +194,19 @@ struct PersonalFileProtectionTests {
         let swapped = try trashed(first, replaced)
         try FileManager.default.removeItem(at: swapped)
         try Data("someone else's".utf8).write(to: swapped)
+        // An edit inside a moved folder leaves the folder's own identity alone.
+        let inner = try trashed(first, folder).appending(path: "track.m4a")
+        let handle = try FileHandle(forWritingTo: inner)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(" edited".utf8))
+        try handle.close()
         let journal = TidyJournal(directory: fixture.support)
         let result = await journal.empty(run: first.id, now: Date())
         #expect(result.items == 1)
+        #expect(result.left == 2)
         #expect(!FileManager.default.fileExists(atPath: gone.path))
         #expect(FileManager.default.fileExists(atPath: swapped.path))
+        #expect(FileManager.default.fileExists(atPath: inner.path))
         #expect(FileManager.default.fileExists(atPath: try trashed(second, other).path))
     }
 

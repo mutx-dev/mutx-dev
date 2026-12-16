@@ -28,17 +28,17 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
         "screenshots", "system-installers", "system-simulator-caches", "system-simulator-runtimes",
         "system-xcode-copies", "system-library-caches",
     ]
-    /// MOAB: everything else you would clear by hand, such as media, large files, apps, copies, models and backups.
+    /// MOAB: everything else you would clear by hand, such as media, large files, apps, models, VMs and backups.
+    /// Possible copies stay out: only a content comparison proves the file that stays holds the same data.
     private static let moabRules: Set<String> = [
         "docker-volumes", "local-models", "ios-backups", "vm-disks", "project-context", "personal-media",
         MacAppRule.ruleID,
-        CopyReviewRule.ruleID,
     ]
     static var extraRules: [any TidyRule] {
         [DeveloperWorktreeRule(), DeveloperOutputRule(), IdleCacheRule.developer, BrowserCacheRule()]
     }
     /// The Storage reviews' rules. Only MOAB's reviewed plan or the personal review can act on their findings.
-    static var personalRules: [any TidyRule] { [PersonalMediaRule(), MacAppRule(), CopyReviewRule()] }
+    static var personalRules: [any TidyRule] { [PersonalMediaRule(), MacAppRule()] }
     static var planRules: [String: any TidyRule] {
         Dictionary(uniqueKeysWithValues: (TidyEngine.rules + extraRules + personalRules).map { ($0.id, $0) })
     }
@@ -94,14 +94,11 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
             problems: sweep.problems)
     }
 
-    /// Media, large files, apps and possible copies, from the same scans the Storage reviews use.
+    /// Media, large files and apps, from the same scans the Storage reviews use.
     private static func personal(_ context: TidyContext) async -> [TidySurvey.Outcome] {
         async let media = SpaceReview.scan(context)
         async let apps = SpaceReview.apps(context)
-        async let copies = SpaceReview.copies(context)
-        let reviews = await [
-            ("personal-media", media), (MacAppRule.ruleID, apps), (CopyReviewRule.ruleID, copies),
-        ]
+        let reviews = await [("personal-media", media), (MacAppRule.ruleID, apps)]
         return reviews.map { rule, review in
             TidySurvey.Outcome(
                 rule: rule, findings: review.findings.filter { $0.rule == rule },

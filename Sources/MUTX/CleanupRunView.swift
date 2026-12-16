@@ -81,7 +81,9 @@ struct CleanupRunView: View {
                 Text(
                     run.freed == nil
                         ? "Empty it to get the space back now, or Undo to put everything back."
-                        : "Gone for good. Shared files may free a little less."
+                        : run.left > 0
+                            ? "\(run.left.formatted()) changed or protected \(run.left == 1 ? "item stays" : "items stay"). Undo puts \(run.left == 1 ? "it" : "them") back."
+                            : "Gone for good. Shared files may free a little less."
                 )
                 .foregroundStyle(.white.opacity(0.72)).fixedSize(horizontal: false, vertical: true)
             } else {
@@ -100,7 +102,7 @@ struct CleanupRunView: View {
                 Button("Done") { tidy.closeResult() }
                     .buttonStyle(PrimaryAction(emphasized: true)).keyboardShortcut(.defaultAction)
             }
-            if run.moved > 0 && run.freed == nil && !run.emptying && tidy.banner != nil {
+            if run.moved > 0 && (run.freed == nil || run.left > 0) && !run.emptying && tidy.banner != nil {
                 Button {
                     tidy.undoBanner()
                 } label: {
