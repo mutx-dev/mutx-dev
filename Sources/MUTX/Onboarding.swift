@@ -509,7 +509,7 @@ struct Onboarding: View {
         let customized = step == 2
         let unattended = customized && automatic
         // The first screen covers Sweep. Scheduling still requires the separate opt-in.
-        let ids = automaticRules.filter { unattended || NukeLevel.sweep.includes($0.id) }.map(\.id)
+        let ids = automaticRules.filter { unattended || NukeLevel.everyday($0.id) }.map(\.id)
         session.setRoots(selection.folders)
         let saved = tidy.update { policy in
             policy.automatic = unattended

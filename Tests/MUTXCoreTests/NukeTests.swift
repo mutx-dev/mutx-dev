@@ -19,7 +19,7 @@ struct NukeTests {
             liveness: f.context().liveness, policy: policy ?? f.policy, projectFolders: [f.root])
     }
 
-    @Test func levelsAreNestedAndNeverIncludeReportsHistoryPersonalOrVendorCommands() throws {
+    @Test func levelsAreNestedAndNeverIncludeReportsPersonalFilesOrUnknownRules() throws {
         let f = try TidyFixture()
         let examples: [(String, TidyAction)] = [
             ("node-compile-cache", .trash), ("npx-cache", .trash),
@@ -33,14 +33,13 @@ struct NukeTests {
         let items = try examples.map { try f.finding(f.file("home/\($0.0)"), rule: $0.0, action: $0.1) }
         let scan = survey(items)
         var policy = f.policy
-        let first = NukePlan(level: .sweep, survey: scan, policy: policy)
-        #expect(first.findings.isEmpty)
-        policy.consented = ["node-compile-cache"]
         let plans = NukeLevel.allCases.map { NukePlan(level: $0, survey: scan, policy: policy) }
-        #expect(plans[0].findings == [items[0]])
-        #expect(Set(plans[1].findings.map(\.id)) == Set([items[0], items[1], items[2], items[4]].map(\.id)))
-        #expect(Set(plans[2].findings.map(\.id)) == Set(items.prefix(7).map(\.id)))
-        #expect(plans[2].bytes == 7 * 4096)
+        // Sweep moves files and worktrees; Deep adds reviewed commands and screenshots. Old sessions start off.
+        let deep = Array(items.prefix(7)) + [items[9], items[13], items[15]]
+        #expect(Set(plans[0].findings.map(\.id)) == Set(items.prefix(7).map(\.id)))
+        #expect(Set(plans[1].findings.map(\.id)) == Set(deep.map(\.id)))
+        #expect(Set(plans[2].findings.map(\.id)) == Set(deep.map(\.id)))
+        #expect(plans[2].bytes == Int64(deep.count) * 4096)
         #expect(!plans[2].expired(at: scan.date.addingTimeInterval(14_400)))
         #expect(plans[2].expired(at: scan.date.addingTimeInterval(14_401)))
         policy.modes["node-compile-cache"] = .off
@@ -65,7 +64,7 @@ struct NukeTests {
         #expect(fresh.policy.modes["abandoned-agent-worktrees"] == .off)
         #expect(!original.policy.protects(folder))
         #expect(original.policy.hours["idle-build-outputs"] == nil)
-        #expect(NukeLevel.deep.context(original).policy == original.policy)
+        #expect(NukeLevel.sweep.context(original).policy.hours["idle-build-outputs"] == 1)
     }
 
     @Test func changingScopeOrApprovingHiddenItemsCannotMoveAnything() async throws {
@@ -150,7 +149,8 @@ struct NukeTests {
         let proof = try await VerifiedCheckout.inspect(repo.root, in: ctx, remote: remote)
         let scan = survey([], at: ctx.now)
         let plan = NukePlan(level: .moab, survey: scan, policy: ctx.policy, verified: [proof])
-        #expect(NukePlan(level: .deep, survey: scan, policy: ctx.policy, verified: [proof]).findings.isEmpty)
+        #expect(
+            NukePlan(level: .sweep, survey: scan, policy: ctx.policy, verified: [proof]).findings.count == 1)
         let refused = await plan.apply(
             [proof.id], in: ctx,
             executor: repo.files.executor([

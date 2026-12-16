@@ -168,16 +168,12 @@ struct TidyOverview {
 
 /// Only the Rules view asks for every rule. A narrower result can never drive a broader review.
 enum SurveyScope: Sendable {
-    case sweep, deep, worktrees, all
+    case everyday, worktrees, all
 
     var rules: [any TidyRule] {
         switch self {
-        case .sweep:
-            TidyEngine.rules.filter { NukeLevel.sweep.includes($0.id) }
-        case .deep:
-            TidyEngine.rules.filter {
-                NukeLevel.deep.includes($0.id) || $0.id == "idle-build-outputs" || $0.id == "idle-dependencies"
-            }
+        case .everyday:
+            TidyEngine.rules.filter { NukeLevel.everyday($0.id) }
         case .worktrees:
             TidyEngine.rules.filter { $0.group == .worktrees }
         case .all:
@@ -186,7 +182,7 @@ enum SurveyScope: Sendable {
     }
 
     func covers(_ request: Self) -> Bool {
-        self == .all || self == request || (self == .deep && request == .sweep)
+        self == .all || self == request
     }
 }
 
@@ -270,7 +266,7 @@ final class TidyModel {
     private(set) var surveyScope: SurveyScope?
     @ObservationIgnored private var runningScope: SurveyScope?
     @ObservationIgnored private var surveyRoots = [URL]()
-    private(set) var moabRefresh: UInt64 = 0
+    private(set) var cleanupRefresh: UInt64 = 0
     private(set) var measuringCoverage = false
     private(set) var applying = false
     private(set) var moveCount: (completed: Int, total: Int)?
@@ -342,13 +338,8 @@ final class TidyModel {
     var requestedScope: SurveyScope? {
         guard inCleanup() else { return nil }
         switch tab {
-        case .overview:
-            guard cleanupRun == nil else { return nil }
-            switch intensity {
-            case .sweep: return .sweep
-            case .deep: return .deep
-            case .moab: return nil
-            }
+        // Menu bar figures and the schedule. The cleanup panel scans projects itself.
+        case .overview: return cleanupRun == nil ? .everyday : nil
         case .worktrees: return .worktrees
         case .rules: return .all
         case .coverage, .activity: return nil
@@ -511,9 +502,9 @@ final class TidyModel {
 
     func refreshTab() {
         if tab == .overview, cleanupRun?.report != nil { dismissResult() }
-        if tab == .overview && intensity == .moab {
+        if tab == .overview {
             sampleSpace()
-            moabRefresh &+= 1
+            cleanupRefresh &+= 1
         } else if tab == .coverage {
             measureCoverage()
         } else if tab == .activity {

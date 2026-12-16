@@ -77,7 +77,7 @@ struct AreaRulesTests {
         #expect(found.first?.owner == "pipx")
     }
 
-    @Test func reportsListModelsAndOldToolchainsButNeverAct() async throws {
+    @Test func modelsAndOldToolchainsCanBeReviewedForTheTrash() async throws {
         let f = try Fixture()
         let model = try f.file(".lmstudio/models/pub/model-a/weights.gguf", size: 2 << 20)
         try f.file(".lmstudio/models/pub/model-b/weights.gguf", size: 1_000)
@@ -88,13 +88,12 @@ struct AreaRulesTests {
 
         let models = try await AreaReportRule.localModels.findings(in: context)
         #expect(models.compactMap(\.path) == [model.deletingLastPathComponent().path])
-        #expect(models.allSatisfy { $0.action == .report && $0.bytes >= AreaReportRule.minimum })
+        #expect(models.allSatisfy { $0.action == .trash && $0.bytes >= AreaReportRule.minimum })
         #expect(
             AreaReportRule.localModels.territory(in: context).map(\.path).contains(
                 f.url(".lmstudio/models").path))
-        await #expect(throws: Failure.self) {
-            try await AreaReportRule.localModels.revalidate(models[0], in: context)
-        }
+        // Models download again, so a reviewed cleanup may move one to the Trash.
+        try await AreaReportRule.localModels.revalidate(models[0], in: context)
 
         let toolchains = try await AreaReportRule.toolchains.findings(in: context)
         let rust = toolchains.filter { $0.owner == "rustup" }.compactMap(\.path)

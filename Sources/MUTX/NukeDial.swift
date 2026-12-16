@@ -12,17 +12,17 @@ extension NukeLevel {
 
     var caption: String {
         switch self {
-        case .sweep: "Clear everyday clutter"
-        case .deep: "Clear old builds"
-        case .moab: "Clean up dev folders"
+        case .sweep: "Clear builds and clutter"
+        case .deep: "Clear developer tools"
+        case .moab: "Clear everything"
         }
     }
 
     var explanation: String {
         switch self {
-        case .sweep: "Caches, logs and temporary files."
-        case .deep: "Caches, idle builds, dependencies and finished worktrees."
-        case .moab: "Generated files and idle worktrees. Verify whole projects separately."
+        case .sweep: "Caches, logs, build output and agent worktrees. Everything goes to the Trash."
+        case .deep: "Also simulators, Docker, old Xcode, archives, old sessions and screenshots."
+        case .moab: "Also local models, virtual machines and device backups."
         }
     }
 }

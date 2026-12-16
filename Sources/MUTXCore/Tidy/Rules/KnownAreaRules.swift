@@ -31,7 +31,8 @@ struct KnownArea: Sendable {
     func url(_ home: URL) -> URL { home.appending(path: path, directoryHint: .isDirectory) }
 }
 
-/// Explained but kept: each present area with its size, so held space is never a mystery. Never acts.
+/// Each present area with its size, so held space is never a mystery. Removable areas go to the Trash only from a
+/// reviewed Deep or MOAB cleanup; the rest are explained and kept.
 struct AreaReportRule: TidyRule {
     let id: String
     let title: String
@@ -40,6 +41,8 @@ struct AreaReportRule: TidyRule {
     let safety: TidySafety
     let defaultHours = 0
     let areas: [KnownArea]
+    /// Downloads a tool fetches again, such as models and toolchains. Other areas hold state their tool manages.
+    var removable = false
     /// Smaller entries aren't worth a line.
     static let minimum: Int64 = 1 << 20
 
@@ -81,7 +84,8 @@ struct AreaReportRule: TidyRule {
                         title: relative.isEmpty
                             ? "\(area.owner): ~/\(area.path)" : "\(area.owner): \(relative)",
                         detail: area.note + (stats.complete ? "" : " MUTX couldn’t measure all of it."),
-                        bytes: stats.bytes, lastActivity: stats.newest, owner: area.owner, action: .report,
+                        bytes: stats.bytes, lastActivity: stats.newest, owner: area.owner,
+                        action: removable ? .trash : .report,
                         fingerprint: fingerprint))
             }
         }
@@ -89,7 +93,12 @@ struct AreaReportRule: TidyRule {
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
-        throw Failure("MUTX only reports this; it never acts on it.")
+        guard removable, let url = finding.url else {
+            throw Failure("MUTX only reports this; it never acts on it.")
+        }
+        try Fingerprint.verify(url, finding.fingerprint)
+        if let reason = context.blocker(for: url) { throw Failure(reason) }
+        if let holder = context.liveness.holder(of: url) { throw Failure("\(holder.name) is using it.") }
     }
 
     /// Only list local folders. Keep hidden names, links and special files out of the results.
@@ -139,7 +148,7 @@ extension AreaReportRule {
             KnownArea(
                 path: ".cache/whisper", owner: "Whisper",
                 note: "Whisper’s speech models, downloaded again on use."),
-        ])
+        ], removable: true)
 
     static let virtualMachines = AreaReportRule(
         id: "vm-disks", title: "Virtual machine disks",
@@ -270,7 +279,7 @@ extension AreaReportRule {
             KnownArea(
                 path: "Library/Caches/Coursier", owner: "Coursier",
                 note: "JVM dependencies sbt and Mill read in place. Builds download them again."),
-        ])
+        ], removable: true)
 
     /// The `default_toolchain` named in rustup's settings beside `toolchain`'s parent, or nil.
     static func rustDefault(_ toolchain: URL) -> String? {

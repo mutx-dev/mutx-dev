@@ -26,9 +26,7 @@ struct CleanupPreview: Sendable {
             level: level, survey: survey, policy: policy,
             verified: verification.verified, inventory: inventory, roots: roots, keeping: keeping)
         let relevant = survey.outcomes.filter { item in
-            level.includes(item.rule)
-                || (level != .sweep
-                    && ["idle-build-outputs", "idle-dependencies", "worktree-report"].contains(item.rule))
+            level.includes(item.rule) || item.rule == "worktree-report"
         }
         let problems =
             relevant.compactMap { outcome -> String? in
@@ -118,7 +116,7 @@ struct CleanupPanel: View {
             revision: tidy.revision, level: tidy.intensity,
             folders: folders, roots: session.roots, keeping: session.pinnedFolders,
             waiting: tidy.applying,
-            refresh: tidy.intensity == .moab ? tidy.moabRefresh : 0)
+            refresh: tidy.cleanupRefresh)
     }
 
     private var plan: NukePlan? {
@@ -126,7 +124,7 @@ struct CleanupPanel: View {
     }
 
     private var loading: Bool {
-        preparing || (plan == nil && (tidy.busy || tidy.intensity == .moab))
+        preparing || plan == nil
     }
 
     private var requiresRefresh: Bool {
@@ -134,15 +132,13 @@ struct CleanupPanel: View {
     }
 
     private var scanProgress: SurveyProgress? {
-        tidy.intensity == .moab || preparing ? progress : tidy.progress
+        progress
     }
 
     private var scanTitle: String {
         if tidy.applying { return "Rechecking selected items" }
         if let status = scanProgress { return status.checking }
-        if tidy.intensity == .moab { return "Finding projects and generated files" }
-        if preparing { return "Verifying build inputs" }
-        return tidy.phase ?? "Checking active processes"
+        return "Finding projects and generated files"
     }
 
     var body: some View {
@@ -176,11 +172,9 @@ struct CleanupPanel: View {
                         title: "Review \(plan.level.name)", findings: plan.findings, nuke: plan)
                 }
             }
-            if tidy.intensity == .moab {
-                DeveloperScope(
-                    folders: $folders, inventory: inventory, verification: verification, verifying: $verifying,
-                    personal: $personal)
-            }
+            DeveloperScope(
+                folders: $folders, inventory: inventory, verification: verification, verifying: $verifying,
+                personal: $personal)
             if let preview, let plan {
                 if !preview.census.complete || preview.census.bollardProblem != nil || !preview.problems.isEmpty
                 {
@@ -199,37 +193,25 @@ struct CleanupPanel: View {
             inventory = nil
             verification = .init()
             guard !scan.waiting, !tidy.applying else { preparing = false; return }
-            guard scan.level == .moab || tidy.hasCurrentScope else { preparing = false; return }
             preparing = true
             let policy = tidy.policy
-            let result: DeveloperInventory?
-            if scan.level == .moab {
-                let context = await tidy.actions.context(tidy.bollard(), scan.roots)
+            let context = await tidy.actions.context(tidy.bollard(), scan.roots)
+            guard !Task.isCancelled else { return }
+            let result = await scan.level.survey(context, folders: scan.folders, keeping: scan.keeping) {
+                value in
                 guard !Task.isCancelled else { return }
-                result = await NukeLevel.moabSurvey(context, folders: scan.folders, keeping: scan.keeping) {
-                    value in
-                    guard !Task.isCancelled else { return }
-                    await MainActor.run {
-                        if !Task.isCancelled { progress = value }
-                    }
+                await MainActor.run {
+                    if !Task.isCancelled { progress = value }
                 }
-            } else if scan.level == .deep, let survey = tidy.survey {
-                let context = await tidy.actions.context(tidy.bollard(), scan.roots)
-                guard !Task.isCancelled else { return }
-                result = await NukeLevel.deepSurvey(survey, in: context, keeping: scan.keeping)
-            } else {
-                result = nil
             }
             guard !Task.isCancelled else { return }
-            if let survey = result?.survey ?? tidy.survey {
-                let next = await CleanupPreview.build(
-                    scan.level, survey: survey, policy: policy, roots: scan.roots, keeping: scan.keeping,
-                    inventory: result)
-                guard !Task.isCancelled else { return }
-                inventory = result
-                preview = next
-                preparedScan = scan
-            }
+            let next = await CleanupPreview.build(
+                scan.level, survey: result.survey, policy: policy, roots: scan.roots, keeping: scan.keeping,
+                inventory: result)
+            guard !Task.isCancelled else { return }
+            inventory = result
+            preview = next
+            preparedScan = scan
             preparing = false
         }
         .sheet(item: $reviewing) { TidyReview(request: $0) }
@@ -238,7 +220,7 @@ struct CleanupPanel: View {
             if let inventory {
                 ProjectVerification(inventory: inventory, initial: verification) { proof in
                     let next = await CleanupPreview.build(
-                        .moab, survey: inventory.survey, policy: tidy.policy,
+                        scan.level, survey: inventory.survey, policy: tidy.policy,
                         roots: scan.roots, inventory: inventory, verification: proof)
                     guard self.inventory?.survey.date == inventory.survey.date, !Task.isCancelled else {
                         return
@@ -269,8 +251,7 @@ struct CleanupPanel: View {
             if let progress = scanProgress {
                 return "\(progress.completed) of \(progress.total) rules scanned"
             }
-            return tidy.intensity == .moab
-                ? "Local files only · GitHub verification is optional." : "Reading local metadata only."
+            return "Local files only · GitHub verification is optional."
         }
         if plan?.expired() == true { return "This preview is over four hours old." }
         if preview?.census.bollardProblem != nil { return "Bollard unavailable. Reconnect before cleaning." }
@@ -319,8 +300,8 @@ struct CleanupPanel: View {
                         LevelGlyph(level: next).foregroundStyle(Ink.orange).accessibilityHidden(true)
                         Text(
                             next == .deep
-                                ? "Deep also finds idle builds, dependencies and worktrees."
-                                : "MOAB also looks for projects you can restore from GitHub.")
+                                ? "Deep also clears simulators, Docker, old Xcode and old sessions."
+                                : "MOAB also clears local models, virtual machines and device backups.")
                         Spacer(minLength: 10)
                         Button("Try \(next.name)") { tidy.intensity = next }
                             .buttonStyle(.plain).foregroundStyle(Ink.orange).fontWeight(.medium)

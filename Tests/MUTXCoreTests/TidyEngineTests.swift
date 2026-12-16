@@ -493,7 +493,7 @@ struct TidyEngineTests {
             TidyPlan(findings: findings, created: Date()), trigger: .manual, context: fixture.context())
 
         let removed = Dictionary(uniqueKeysWithValues: run.entries.map { ($0.original, $0) })
-        #expect(Set(removed.keys) == [clean.path, detached.path])
+        #expect(Set(removed.keys) == [clean.path, ignored.path, detached.path])
         #expect(removed.values.allSatisfy { $0.state == .trashed && $0.trashed != nil })
         // Git's record went to Trash with the folder, so the worktree isn't listed and nothing is left to prune.
         let listed = String(
@@ -511,10 +511,9 @@ struct TidyEngineTests {
         #expect(!FileManager.default.fileExists(atPath: clean.path))
         let reasons = Dictionary(uniqueKeysWithValues: run.skipped.map { ($0.finding, $0.reason) })
         #expect(reasons[findings[1].id] == "The worktree has changes or untracked files.")
-        #expect(reasons[findings[2].id]?.hasPrefix("The worktree has ignored files") == true)
-        // A protected extension is caught during the initial tree walk, before Git lists ignored names.
-        #expect(reasons[findings[3].id] == "Something inside it is protected.")
-        #expect(FileManager.default.fileExists(atPath: ignored.appending(path: "manual.export").path))
+        #expect(reasons[findings[3].id]?.hasPrefix("The worktree has ignored files") == true)
+        // Ignored scratch goes to the Trash with its worktree.
+        #expect(!FileManager.default.fileExists(atPath: ignored.appending(path: "manual.export").path))
         #expect(FileManager.default.fileExists(atPath: dirty.appending(path: "draft.txt").path))
         #expect(FileManager.default.fileExists(atPath: secret.appending(path: "secret.env").path))
     }
@@ -578,11 +577,8 @@ struct TidyEngineTests {
                 ".gitignore":
                     ".astro/\n*.egg-info/\nout/\nnode_modules\n*.xcodeproj/\n.DS_Store\n.build/\n__pycache__/\n",
             ])
-        // A familiar output name or an adjacent generator manifest cannot prove the contents are restorable.
-        let unproven = [
+        for path in [
             ".astro/content.json", "tool.egg-info/PKG-INFO", "out/index.html", "App.xcodeproj/project.pbxproj",
-        ]
-        for path in unproven + [
             ".build/build.db", ".build/debug.yaml", ".build/debug/main.o", "__pycache__/module.cpython-313.pyc",
             ".DS_Store",
         ] {
@@ -592,16 +588,6 @@ struct TidyEngineTests {
         try FileManager.default.createSymbolicLink(
             at: url.appending(path: "node_modules"),
             withDestinationURL: fixture.root.appending(path: "home/repo/node_modules"))
-        let unsafe = await WorktreeState.attached(
-            try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common])))
-        let refused = await fixture.executor([worktreeRule()]).apply(
-            TidyPlan(findings: [unsafe], created: Date()), trigger: .manual, context: fixture.context())
-        #expect(refused.entries.isEmpty && refused.skipped.first?.reason.contains("ignored files") == true)
-        #expect(try await listed(git).contains(url.path))
-        for path in unproven {
-            #expect(FileManager.default.fileExists(atPath: url.appending(path: path).path))
-            try FileManager.default.removeItem(at: url.appending(path: path).deletingLastPathComponent())
-        }
         let finding = await WorktreeState.attached(
             try fixture.finding(url, rule: "worktrees", action: TidyAction(.removeWorktree, [common])))
 

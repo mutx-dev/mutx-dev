@@ -59,7 +59,7 @@ extension SpaceReview {
             scoped, rules: rules, seconds: TidyEngine.ruleSeconds, saveSnapshot: false)
         var paths = Set<String>()
         let items: [Item] = scan.outcomes.flatMap(\.findings).compactMap { item in
-            guard !item.actionable, let url = item.url, paths.insert(url.path).inserted else { return nil }
+            guard let url = item.url, paths.insert(url.path).inserted else { return nil }
             return Item(
                 url: url, title: item.owner ?? item.title, detail: item.detail, bytes: item.bytes,
                 finding: nil, groups: [])

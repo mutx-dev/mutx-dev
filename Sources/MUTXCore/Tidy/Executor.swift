@@ -528,7 +528,7 @@ struct TidyExecutor: Sendable {
                 throw Failure("The worktree finding is incomplete.")
             }
             try Fingerprint.verify(url, finding.fingerprint)
-            try settled(url, hours: hours, planned: planned)
+            try settled(url, hours: hours, planned: planned, worktree: true)
             let checkout = Git(at: url)
             guard try await Self.commonDirectory(checkout) == StorageLocation.physical(common).path else {
                 throw Failure("The worktree belongs to a different repository than the plan says.")
@@ -549,7 +549,7 @@ struct TidyExecutor: Sendable {
             let worktree = try await Self.revision(checkout, common: common)
             let before = try TreeStats.forRemoval(admin, seconds: Self.walkSeconds)
             try await recheckActivity([url, admin], permission: permission, in: context)
-            try settled(url, hours: hours, planned: planned)
+            try settled(url, hours: hours, planned: planned, worktree: true)
             guard try TreeStats.forRemoval(admin, seconds: Self.walkSeconds) == before else {
                 throw Failure("Its Git folder changed during the activity check.")
             }
@@ -569,7 +569,7 @@ struct TidyExecutor: Sendable {
                     // empty. Pin them so garbage collection keeps them and the restore line keeps working.
                     _ = try await Git(at: common).run(
                         ["update-ref", "refs/mutx/" + id, worktree.head], timeout: 30)
-                    try settled(url, hours: hours, planned: planned)
+                    try settled(url, hours: hours, planned: planned, worktree: true)
                     if let reason = permission.problem { throw Stopped(reason: reason) }
                 }
                 // Trash first, so a failed move leaves Git's records untouched. Git can't delete anything here.
@@ -765,8 +765,8 @@ struct TidyExecutor: Sendable {
     }
 
     /// The fingerprint covers only the top entry; this covers the whole tree, by ctime, which copies can't backdate.
-    private func settled(_ url: URL, hours: Int, planned: Date) throws {
-        let stats = try TreeStats.forRemoval(url, seconds: Self.walkSeconds)
+    private func settled(_ url: URL, hours: Int, planned: Date, worktree: Bool = false) throws {
+        let stats = try TreeStats.forRemoval(url, seconds: Self.walkSeconds, protecting: !worktree)
         let cutoff = min(planned, clock().addingTimeInterval(-Double(hours) * 3600))
         if let newest = stats.newest, newest > cutoff {
             throw Failure("Something inside it changed in the last \(hours == 1 ? "hour" : "\(hours) hours").")
@@ -807,8 +807,7 @@ struct TidyExecutor: Sendable {
         guard !status.truncated else { throw Failure("MUTX couldn’t read the worktree’s status.") }
         let (changed, ignored) = try WorktreeCensus.changes(status.out)
         guard changed == 0 else { throw Failure("The worktree has changes or untracked files.") }
-        let precious = IgnoredFiles.precious(
-            ignored, in: url, deadline: Date().addingTimeInterval(Self.walkSeconds))
+        let precious = IgnoredFiles.precious(ignored)
         guard precious.isEmpty else {
             throw Failure(
                 "The worktree has ignored files that don’t rebuild themselves: \(WorktreeCensus.listed(precious))."

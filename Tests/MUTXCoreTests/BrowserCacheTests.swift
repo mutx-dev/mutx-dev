@@ -135,7 +135,7 @@ struct BrowserCacheTests {
         await #expect(throws: Failure.self) { try await rule.revalidate(current, in: ctx) }
     }
 
-    @Test func onlyReviewInDeepOrMOABMovesOneCacheAndUndoRestoresIt() async throws {
+    @Test func everyLevelMovesOneCacheAndUndoRestoresIt() async throws {
         let f = try TidyFixture()
         let selected = try f.file(base + chrome + web)
         let sibling = try f.file(base + chrome + code)
@@ -146,14 +146,12 @@ struct BrowserCacheTests {
         #expect(rules.count == 1 && rule.defaultMode == .review && rule.defaultHours == 24)
         #expect(TidyEngine.rule(rule.id) == nil && TidyExecutor.manualActions[rule.id] == .trash)
         let survey = await TidyEngine.survey(ctx, rules: rules, seconds: 5)
-        #expect(NukePlan(level: .sweep, survey: survey, policy: ctx.policy).findings.isEmpty)
         let plan = NukePlan(level: .moab, survey: survey, policy: ctx.policy)
         #expect(plan.findings.count == 3)
-        let deep = await NukeLevel.deepSurvey(
-            TidySurvey(date: ctx.now, outcomes: [], liveness: ctx.liveness.summary), in: ctx, keeping: [])
-        let deepPlan = NukePlan(level: .deep, survey: deep.survey, policy: ctx.policy)
-        #expect(deepPlan.findings == plan.findings)
-        #expect(deepPlan.findings.allSatisfy { $0.rule == "browser-caches" })
+        for level in [NukeLevel.sweep, .deep] {
+            #expect(NukePlan(level: level, survey: survey, policy: ctx.policy).findings == plan.findings)
+        }
+        #expect(plan.findings.allSatisfy { $0.rule == "browser-caches" })
         let target = selected.deletingLastPathComponent().deletingLastPathComponent()
         let choice = try #require(plan.findings.first { $0.path == target.path })
         var executor = f.executor(rules)

@@ -997,7 +997,7 @@ package enum WorktreeCensus {
         let (changes, ignored) = try Self.changes(status.out)
         let path = entry.path
         let walk: @Sendable () -> Date = { min(deadline, Date().addingTimeInterval(walkBudget)) }
-        let sorted = await offload { IgnoredFiles.classify(ignored, in: path, deadline: walk()) }
+        let sorted = IgnoredFiles.classify(ignored)
         var precious = sorted.precious
         if status.truncated { precious.append("…") }
         let count = try await git.text("rev-list", "--count", head, "--not", "--remotes")
@@ -1058,9 +1058,6 @@ package enum WorktreeCensus {
             }
         }
         let stats = await offload { TreeStats.measure(path, deadline: walk()) }
-        if stats.kept && precious.isEmpty {
-            holds.append(.init(.protected, "A protected file is inside this worktree"))
-        }
         if let tree = stats.newest { newest = max(newest ?? tree, tree) }
         return Inspection(
             fingerprint: fingerprint, stamp: stamp, head: head, branch: entry.branch, common: repo.common.path,
@@ -1356,10 +1353,11 @@ package enum WorktreeCensus {
     }
 }
 
-/// Git can collapse a whole ignored directory to one status entry. Require proof for the complete
-/// output on disk, both during the survey and immediately before moving the worktree.
+/// Ignored files leave with their worktree, which goes to the Trash. Build output, caches, environments and agent
+/// scratch don't keep a worktree; only secrets, local databases and protected names do. Names only, so a survey of
+/// hundreds of worktrees never walks their contents.
 package enum IgnoredFiles {
-    /// Only a shortcut for the nested-checkout survey. These names never authorize removal.
+    /// A shortcut for the nested-checkout survey: these folders are never searched for checkouts.
     private static let outputFolders: Set<String> = [
         "node_modules", ".venv", "venv", ".build", "target", "dist", "build", "out", ".next", ".nuxt", ".turbo",
         ".svelte-kit", ".astro", ".parcel-cache", ".vite", ".expo", "coverage", ".nyc_output", "__pycache__",
@@ -1372,96 +1370,41 @@ package enum IgnoredFiles {
         return outputFolders.contains(lower) || lower.hasSuffix(".egg-info")
     }
 
-    package static func classify(_ entries: [String], in root: URL, deadline: Date) -> (
+    package static func classify(_ entries: [String]) -> (
         precious: [String], rebuildable: [String]
     ) {
         var precious = [String]()
         var rebuildable = [String]()
-        var proofs = [String: Bool]()
         for entry in entries {
-            if isRebuildable(entry, in: root, deadline: deadline, proofs: &proofs) {
-                rebuildable.append(entry)
-            } else {
-                precious.append(entry)
-            }
+            if disposable(entry) { rebuildable.append(entry) } else { precious.append(entry) }
         }
         return (precious, rebuildable)
     }
 
-    package static func precious(_ entries: [String], in root: URL, deadline: Date) -> [String] {
-        classify(entries, in: root, deadline: deadline).precious
+    package static func precious(_ entries: [String]) -> [String] {
+        classify(entries).precious
     }
 
-    private static func protected(_ name: String) -> Bool {
-        TidyPolicy.keeps(name) || [".git", ".hg", ".svn", ".jj"].contains(name.lowercased())
-    }
-
-    /// Git may list individual ignored files. Prove each enclosing output once, without following a
-    /// link or accepting a nested cache as evidence for the rest of an ignored parent.
-    private static func isRebuildable(
-        _ entry: String, in root: URL, deadline: Date, proofs: inout [String: Bool]
-    ) -> Bool {
-        let directory = entry.hasSuffix("/")
-        let path = directory ? String(entry.dropLast()) : entry
+    private static func disposable(_ entry: String) -> Bool {
+        let path = entry.hasSuffix("/") ? String(entry.dropLast()) : entry
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
-        guard !Task.isCancelled, Date() <= deadline, !path.utf8.contains(0),
-            !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." || protected(String($0)) }),
-            !zip(parts, parts.dropFirst()).contains(where: {
-                $0.lowercased() == ".build" && ["checkouts", "repositories"].contains($1.lowercased())
-            })
-        else { return false }
-        let url = root.appending(path: path)
-        guard let links = onlyLinks(url, deadline: deadline) else { return false }
-        if links { return true }
-        if !directory, parts.last == ".DS_Store" {
-            var info = stat()
-            return lstat(url.path, &info) == 0 && info.st_mode & S_IFMT == S_IFREG
-        }
-
-        var folder = root
-        for part in directory ? parts[...] : parts.dropLast() {
-            folder.append(path: String(part), directoryHint: .isDirectory)
-            let key = folder.path
-            if proofs[key] == nil { proofs[key] = DeveloperSweep.generated(folder, deadline: deadline) }
-            if proofs[key] == true { return true }
-            if PythonEnvironment.isNamed(String(part)) { return false }
-        }
-        return false
+        return !path.utf8.contains(0)
+            && !parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." || keeps(String($0)) })
     }
 
-    /// True when `url` is a symbolic link, or a folder whose every entry below is a link or a folder. Nil when the
-    /// walk couldn't finish by `deadline`. Never follows links, so their targets are never at stake.
-    static func onlyLinks(_ url: URL, deadline: Date) -> Bool? {
-        var st = stat()
-        guard !Task.isCancelled, Date() <= deadline, lstat(url.path, &st) == 0 else { return nil }
-        switch st.st_mode & S_IFMT {
-        case S_IFLNK: return true
-        case S_IFDIR: break
-        default: return false
+    /// Secrets and local data that nothing rebuilds. `.venv` and `.envrc`-style tool folders aren't secrets.
+    private static func keeps(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        if TidyPolicy.keeps(name) || [".git", ".hg", ".svn", ".jj", ".ssh", ".gnupg"].contains(lower) {
+            return true
         }
-        let paths = [strdup(url.path), nil]
-        defer { free(paths[0]) }
-        guard
-            let stream = fts_open(
-                paths.map { UnsafeMutablePointer($0) }, FTS_PHYSICAL | FTS_XDEV | FTS_NOCHDIR, nil)
-        else {
-            return nil
+        if lower == ".env" || lower.hasPrefix(".env.") || lower == ".envrc" { return true }
+        if ["secrets", "credentials", "id_rsa", "id_ed25519", "id_ecdsa"].contains(where: lower.hasPrefix) {
+            return true
         }
-        defer { fts_close(stream) }
-        var count = 0
-        while true {
-            errno = 0
-            guard let entry = fts_read(stream) else { return errno == 0 ? true : nil }
-            count += 1
-            if count & 1023 == 0, Task.isCancelled || Date() > deadline { return nil }
-            guard let path = entry.pointee.fts_path else { return nil }
-            if protected(TreeWalk.name(path, Int(entry.pointee.fts_pathlen))) { return false }
-            switch Int32(entry.pointee.fts_info) {
-            case FTS_D, FTS_DP, FTS_SL, FTS_SLNONE: continue
-            case FTS_DNR, FTS_ERR, FTS_NS, FTS_DC: return nil
-            default: return false
-            }
-        }
+        let suffix = lower.split(separator: ".").last.map(String.init) ?? ""
+        return lower.contains(".")
+            && ["pem", "key", "p12", "p8", "pfx", "keystore", "jks", "sqlite", "sqlite3", "db"].contains(suffix)
     }
 }
 

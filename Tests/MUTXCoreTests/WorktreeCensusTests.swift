@@ -107,10 +107,10 @@ struct WorktreeCensusTests {
         #expect(!record.holds.contains { $0.kind == .detached || $0.kind == .unpushed })
     }
 
-    @Test func protectedFilesUnderIgnoredOutputAndInsideTrackedWorktreesStayPut() async throws {
+    @Test func onlySecretsGitListsAsIgnoredKeepAWorktree() async throws {
         let fixture = try TidyFixture()
         let git = try await checkout(fixture)
-        _ = try fixture.file("projects/app/.gitignore", ".build/\nnode_modules/\n")
+        _ = try fixture.file("projects/app/.gitignore", ".build/\nnode_modules/\nbuild/\n.env.production\n")
         _ = try fixture.file("projects/app/src/.env.example", "")
         try await git.text("add", ".gitignore", "src/.env.example")
         try await git.text("commit", "-qm", "Ignore build output")
@@ -119,23 +119,29 @@ struct WorktreeCensusTests {
         let before = try await WorktreeCensus.record(at: tree, context)
         #expect(!before.holds.contains { $0.kind == .protected })
         let base = "home/.codex/worktrees/task/app/"
-        let files = ["node_modules/pkg/.hidden/.env.local", ".build/checkouts/pkg/key.pem"]
-        for file in files { _ = try fixture.file(base + file, "") }
-        let folders = ["node_modules/", ".build/"]
-        for entries in [files, folders] {
-            #expect(IgnoredFiles.precious(entries, in: tree, deadline: .distantFuture) == entries)
+        // Packages ship certificates and sample keys; those don't keep the worktree.
+        for file in ["node_modules/pkg/.hidden/.env.local", ".build/checkouts/pkg/key.pem"] {
+            _ = try fixture.file(base + file, "")
         }
+        let packaged = try await WorktreeCensus.record(at: tree, context)
+        #expect(!packaged.dirty && packaged.holds.isEmpty)
+        // A secret Git lists as ignored keeps it. Inside an ignored folder it goes to the Trash with the folder.
+        _ = try fixture.file(base + "build/release.env", "")
+        _ = try fixture.file(base + ".env.production", "")
         let held = try await WorktreeCensus.record(at: tree, context)
-        #expect(!held.dirty && Set(held.precious) == Set(folders))
+        #expect(!held.dirty && held.precious == [".env.production"])
         #expect(held.holds.contains { $0.kind == .precious })
 
-        for folder in folders { try FileManager.default.removeItem(at: tree.appending(path: folder)) }
+        for folder in ["node_modules/", ".build/", "build/", ".env.production"] {
+            try FileManager.default.removeItem(at: tree.appending(path: folder))
+        }
+        // A committed secret is in Git already.
         _ = try fixture.file(base + "src/credentials.json", "")
         try await Git(at: tree).text("add", "--force", "src/credentials.json")
         try await Git(at: tree).text("commit", "-qm", "Fixture")
         let tracked = try await WorktreeCensus.record(at: tree, context)
         #expect(!tracked.dirty && tracked.precious.isEmpty)
-        #expect(tracked.holds.contains { $0.kind == .protected })
+        #expect(!tracked.holds.contains { $0.kind == .protected || $0.kind == .precious })
     }
 
     @Test(arguments: [false, true])

@@ -4,19 +4,32 @@ import Foundation
 package enum NukeLevel: Int, CaseIterable, Sendable {
     case sweep = 1, deep, moab
 
+    /// Everyday clutter. Setup asks once to clear these on a schedule.
     private static let scratch: Set<String> = [
         "temporary-tool-folders", "node-compile-cache", "claude-session-temp",
         "agent-logs", "agent-app-logs", "codex-empty-worktrees", "dev-tool-logs",
         "xcode-caches", "tool-build-caches", "diagnostic-reports", "ide-caches",
     ]
-    private static let deepRules: Set<String> = [
-        "app-caches", "build-caches", "pytest-basetemps",
-        "developer-outputs", "landed-agent-worktrees", "dot-worktrees",
-        "npx-cache", "codex-runtime-releases", "xcode-derived-data", "homebrew-cache",
+    /// Sweep: everything that rebuilds itself or stays in Git, including agent worktrees nobody removed.
+    private static let sweepRules: Set<String> = scratch.union([
+        "app-caches", "build-caches", "pytest-basetemps", "automation-captures", "agent-scratch-workspaces",
+        "git-temp-objects", "developer-outputs", "developer-caches", "landed-agent-worktrees",
+        "abandoned-agent-worktrees", "dot-worktrees", "developer-worktrees",
+        "npx-cache", "codex-runtime-releases", "xcode-derived-data", "homebrew-cache", "homebrew-old-versions",
         "playwright-browsers", "puppeteer-browsers", "tool-download-caches", "download-caches",
-        "electron-app-caches", "browser-caches",
-        "xcode-device-support", "android-system-images",
+        "electron-app-caches", "browser-caches", "xcode-device-support", "android-system-images",
+    ])
+    /// Deep: tools and data you can download or recreate, after a review.
+    private static let deepRules: Set<String> = [
+        "idle-dependencies", "idle-build-outputs", "orphan-worktree-folders", "prunable-worktrees",
+        "package-manager-caches", "docker-build-cache", "docker-dangling-images", "docker-stopped-containers",
+        "unavailable-simulators", "simulators", "simulator-runtimes", "old-xcode-apps", "xcode-archives",
+        "installed-toolchains", "codex-archived-sessions", "codex-old-sessions", "claude-orphan-transcripts",
+        "screenshots", "system-installers", "system-simulator-caches", "system-simulator-runtimes",
+        "system-xcode-copies", "system-library-caches",
     ]
+    /// MOAB: large personal data too, such as models, virtual machines and device backups.
+    private static let moabRules: Set<String> = ["docker-volumes", "local-models", "ios-backups"]
     /// Only known tool output and verified Git worktrees get shorter default waits. Keep custom waits.
     private static let accelerated: Set<String> = [
         "idle-build-outputs", "idle-dependencies", "build-caches", "landed-agent-worktrees",
@@ -30,18 +43,17 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
         [DeveloperWorktreeRule(), DeveloperOutputRule(), IdleCacheRule.developer, BrowserCacheRule()]
     }
 
+    /// Setup's everyday clutter, cleared on a schedule once the user agrees.
+    package static func everyday(_ id: String) -> Bool { scratch.contains(id) }
+
     package func includes(_ id: String) -> Bool {
-        Self.scratch.contains(id) || (self != .sweep && Self.deepRules.contains(id))
-            || (self == .moab
-                && ["abandoned-agent-worktrees", "developer-caches", "developer-worktrees"].contains(id))
+        Self.sweepRules.contains(id) || (self != .sweep && Self.deepRules.contains(id))
+            || (self == .moab && Self.moabRules.contains(id))
     }
 
     func context(_ original: TidyContext, folders: [URL] = [], keeping: [URL] = []) -> TidyContext {
-        guard self == .moab || !keeping.isEmpty else { return original }
         var policy = original.policy.fresh()
-        if self == .moab {
-            for id in Self.accelerated where policy.hours[id] == nil { policy.hours[id] = 1 }
-        }
+        for id in Self.accelerated where policy.hours[id] == nil { policy.hours[id] = 1 }
         for url in keeping { policy.protect(url) }
         var context = TidyContext(
             home: original.home, temporary: original.temporary, now: original.now,
@@ -50,42 +62,21 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
         return context
     }
 
-    /// Re-prove legacy build and dependency candidates with the same nested-data checks as MOAB.
-    package static func deepSurvey(_ survey: TidySurvey, in original: TidyContext, keeping: [URL]) async
-        -> DeveloperInventory
-    {
-        let scoped = Self.deep.context(original, keeping: keeping)
-        // Browser evidence comes from the live cache tree. Avoid reopening the whole disk index for it.
-        var local = scoped
-        local.caches = nil
-        async let browsers = TidyEngine.survey(
-            local, rules: [BrowserCacheRule()], seconds: TidyEngine.ruleSeconds, saveSnapshot: false)
-        let sweep = await DeveloperSweep.review(survey, in: scoped)
-        let browserReview = await browsers
-        let outputs = TidySurvey.Outcome(
-            rule: "developer-outputs", findings: sweep.findings, problem: nil, seconds: 0)
-        let strict = TidySurvey(
-            date: survey.date, outcomes: [outputs] + browserReview.outcomes + survey.outcomes,
-            liveness: scoped.liveness.summary)
-        return DeveloperInventory(
-            survey: strict, repositories: [], folders: [], keeping: keeping, problems: sweep.problems)
-    }
-
-    /// One local scan for a single MOAB preview. The ordinary survey and the schedule keep their own roots, defaults and results.
-    package static func moabSurvey(
+    /// One local scan for a single preview. The ordinary survey and the schedule keep their own roots, defaults and results.
+    package func survey(
         _ original: TidyContext, folders: [URL] = [], keeping: [URL] = [],
         progress: SurveyProgress.Observer? = nil
     ) async -> DeveloperInventory {
-        let scoped = Self.moab.context(original, folders: folders, keeping: keeping)
+        let scoped = context(original, folders: folders, keeping: keeping)
         let sweep = await DeveloperSweep.scan(scoped)
         let additional =
             folders
             + sweep.repositories.filter { repo in
                 !scoped.projectFolders.contains { $0.path == repo.path }
             }
-        let context = Self.moab.context(original, folders: additional, keeping: keeping)
+        let context = context(original, folders: additional, keeping: keeping)
         let rules =
-            TidyEngine.rules.filter { Self.moab.includes($0.id) } + [
+            TidyEngine.rules.filter { includes($0.id) } + [
                 DeveloperWorktreeRule(), IdleCacheRule.developer, BrowserCacheRule(),
             ]
         let result = await TidyEngine.survey(
@@ -99,20 +90,14 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
             problems: sweep.problems)
     }
 
-    /// Even a manually approved Nuke uses only reversible moves. Other actions stay in individual rules.
+    /// Sweep only moves things to the Trash. Deep and MOAB also run the reviewed commands that delete simulators,
+    /// Docker data and system caches.
     package func accepts(_ item: TidyFinding, rule: any TidyRule, policy: TidyPolicy) -> Bool {
-        guard rule.id == item.rule, includes(item.rule), policy.mode(for: rule) != .off,
-            item.path != nil, item.action.kind == .trash || item.action.kind == .removeWorktree,
-            rule.safety != .irreplaceable
-                || (["dot-worktrees", "developer-worktrees"].contains(item.rule)
-                    && item.action.kind == .removeWorktree)
-                || (item.rule == "developer-outputs" && item.action.kind == .trash)
-        else { return false }
-        if self == .sweep {
-            return item.action.kind == .trash && rule.safety == .regenerable
-                && policy.unattendedMode(for: rule) == .automatic && policy.held(item) == nil
-        }
-        return true
+        let kinds: Set<TidyAction.Kind> =
+            self == .sweep
+            ? [.trash, .removeWorktree] : [.trash, .removeWorktree, .command, .system, .pruneWorktrees]
+        return rule.id == item.rule && includes(item.rule) && policy.mode(for: rule) != .off
+            && item.path != nil && kinds.contains(item.action.kind)
     }
 }
 
@@ -228,11 +213,11 @@ package struct NukePlan: Sendable {
         inventory: DeveloperInventory? = nil, roots: [URL]? = nil, keeping: [URL] = []
     ) {
         self.roots = roots
-        self.folders = level == .moab ? inventory?.folders ?? [] : []
+        self.folders = inventory?.folders ?? []
         self.keeping = inventory?.keeping ?? keeping
         self.level = level
         self.created = survey.date
-        self.verified = level == .moab ? verified : []
+        self.verified = verified
         var scoped = policy
         for pinned in self.keeping { scoped.protect(pinned) }
         let rules = Dictionary(
@@ -273,7 +258,7 @@ package struct NukePlan: Sendable {
             uniqueKeysWithValues: (TidyEngine.rules + NukeLevel.extraRules).map { ($0.id, $0) })
         let allowed = chosen.allSatisfy { item in
             if item.rule == VerifiedCheckout.ruleID {
-                return level == .moab && verified.contains { $0.finding == item }
+                return verified.contains { $0.finding == item }
             }
             guard let rule = rules[item.rule] else { return false }
             return level.accepts(item, rule: rule, policy: context.policy)

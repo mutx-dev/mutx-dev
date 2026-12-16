@@ -29,7 +29,7 @@ struct LocalAIStorageTests {
         let models = try await AreaReportRule.localModels.findings(in: fixture.context())
         let expected = [llama, jan, hub, gpt + "/model.GGUF"].map { fixture.home.appending(path: $0).path }
         #expect(models.compactMap(\.path).sorted() == expected.sorted())
-        #expect(models.allSatisfy { $0.action == .report && $0.bytes >= AreaReportRule.minimum })
+        #expect(models.allSatisfy { $0.action == .trash && $0.bytes >= AreaReportRule.minimum })
         #expect(models.first { $0.owner == "Hugging Face" }?.detail.contains("hf cache ls") == true)
     }
 

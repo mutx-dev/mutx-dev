@@ -41,7 +41,10 @@ struct WorktreeRulesTests {
         }
 
         func write(_ text: String, to name: String, in folder: URL) throws {
-            try Data(text.utf8).write(to: folder.appending(path: name))
+            let file = folder.appending(path: name)
+            try FileManager.default.createDirectory(
+                at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: file)
         }
 
         func commit(_ folder: URL, _ message: String) async throws {
@@ -258,7 +261,7 @@ struct WorktreeRulesTests {
         #expect(try await fixture.findings(fixture.dot, fixture.context()).isEmpty)
     }
 
-    @Test func onlyMOABOffersDeepLinkedCheckoutsAndKeepsLocalAndDetachedCommits() async throws {
+    @Test func everyLevelOffersLinkedCheckoutsAndKeepsLocalAndDetachedCommits() async throws {
         let fixture = try await Fixture()
         let branch = "design/experiment"
         let attached = try await fixture.worktree("projects/team/mobile/archive/ux/Version A", branch: branch)
@@ -283,7 +286,7 @@ struct WorktreeRulesTests {
         #expect(survey.candidates.allSatisfy { $0.owner == nil && WorktreeState.planned($0) != nil })
         let preview = NukePlan(level: .moab, survey: survey, policy: context.policy)
         #expect(preview.findings.count == 2)
-        #expect(NukePlan(level: .deep, survey: survey, policy: context.policy).findings.isEmpty)
+        #expect(NukePlan(level: .sweep, survey: survey, policy: context.policy).findings.count == 2)
         let disposable = try TidyFixture()
         var executor = disposable.executor([rule])
         executor.clock = { context.now }
@@ -327,15 +330,13 @@ struct WorktreeRulesTests {
 
     @Test func developerWorktreeRequiresFullEvidenceAndCurrentScope() async throws {
         let fixture = try await Fixture()
-        try fixture.write("proof/\n", to: ".gitignore", in: fixture.main)
-        try await fixture.commit(fixture.main, "Ignore proof")
+        try fixture.write(".env.local\n", to: ".gitignore", in: fixture.main)
+        try await fixture.commit(fixture.main, "Ignore secrets")
         let candidate = try await fixture.worktree("projects/Review", branch: "review")
         let dirty = try await fixture.worktree("projects/dirty", branch: "dirty")
         try fixture.write("work", to: "notes", in: dirty)
-        let proof = try await fixture.worktree("projects/evidence", branch: "proof")
-        let folder = proof.appending(path: "proof")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-        try fixture.write("evidence", to: "recording", in: folder)
+        let secret = try await fixture.worktree("projects/secret", branch: "secret")
+        try fixture.write("TOKEN=1", to: ".env.local", in: secret)
         let busy = try await fixture.worktree("projects/live", branch: "busy")
         let locked = try await fixture.worktree("projects/locked", branch: "locked")
         try await fixture.repo.text("worktree", "lock", locked.path)
@@ -684,7 +685,7 @@ struct WorktreeRulesTests {
         #expect(finding.action.arguments == [fixture.common.path, "gone"])
     }
 
-    @Test func ignoredFilesGitWouldDeleteKeepTheWorktree() async throws {
+    @Test func secretsAndNestedCheckoutsKeepTheWorktree() async throws {
         let fixture = try await Fixture()
         try fixture.write(".claude/\n.env\nnode_modules/\n.build/\n", to: ".gitignore", in: fixture.main)
         try fixture.write("{}", to: "package.json", in: fixture.main)
@@ -712,56 +713,17 @@ struct WorktreeRulesTests {
         let nested = fixture.context(days: 31)
         let record = try #require(
             try await WorktreeCensus.survey(nested, shared: fixture.shared).records.first { $0.path == tree })
-        #expect(!record.dirty && record.precious == [".claude/"])
+        #expect(!record.dirty && record.precious.isEmpty)
         #expect(try await fixture.findings(fixture.landed, nested).isEmpty)
         let report = try await fixture.findings(fixture.report, nested)
-        #expect(report.first { $0.path == tree.path }?.detail.contains("Ignored files: .claude/") == true)
-        #expect(
-            report.first { $0.path == tree.path }?.action.arguments == [
-                "precious-ignored", "nested-repository",
-            ])
+        #expect(report.first { $0.path == tree.path }?.action.arguments == ["nested-repository"])
 
         try FileManager.default.removeItem(at: inner)
         try await fixture.repo.text("worktree", "prune")
         try fixture.write("TOKEN=secret\n", to: ".env", in: tree)
         let secret = fixture.context(days: 32)
         #expect(try await fixture.findings(fixture.landed, secret).isEmpty)
-
-        // A nested Git marker is never a rebuild receipt, even at a conventional SwiftPM path.
-        try FileManager.default.removeItem(at: tree.appending(path: ".env"))
-        try fixture.write("gitdir: /elsewhere\n", to: ".git", in: package)
-        let clone = tree.appending(path: ".build/checkouts/dependency/.git", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: clone, withIntermediateDirectories: true)
-        #expect(
-            IgnoredFiles.precious(["node_modules/", ".build/"], in: tree, deadline: .distantFuture)
-                == ["node_modules/", ".build/"])
-    }
-
-    /// Agents link a worktree's `.context` to the main checkout's. Removal deletes only links, never their targets.
-    @Test func ignoredEntriesHoldingOnlyLinksLoseNothing() throws {
-        let tree = try TestScratch.folder()
-        defer { TestScratch.remove(tree) }
-        let target = tree.appending(path: "target", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
-        try Data("notes\n".utf8).write(to: target.appending(path: "notes.md"))
-        let manager = FileManager.default
-        try manager.createSymbolicLink(at: tree.appending(path: ".context"), withDestinationURL: target)
-        try manager.createDirectory(
-            at: tree.appending(path: "shared/inner", directoryHint: .isDirectory),
-            withIntermediateDirectories: true)
-        try manager.createSymbolicLink(
-            at: tree.appending(path: "shared/inner/link"), withDestinationURL: target)
-        try manager.createSymbolicLink(
-            at: tree.appending(path: "shared/dangling"), withDestinationURL: tree.appending(path: "gone"))
-        try manager.createDirectory(at: tree.appending(path: "mixed"), withIntermediateDirectories: true)
-        try manager.createSymbolicLink(at: tree.appending(path: "mixed/link"), withDestinationURL: target)
-        try Data("draft\n".utf8).write(to: tree.appending(path: "mixed/draft.md"))
-
-        let (precious, rebuildable) = IgnoredFiles.classify(
-            [".context", "shared/", "mixed/"], in: tree, deadline: .distantFuture)
-        #expect(precious == ["mixed/"])
-        #expect(rebuildable == [".context", "shared/"])
-        #expect(IgnoredFiles.onlyLinks(tree.appending(path: "target"), deadline: .distantFuture) == false)
+        #expect(try await fixture.record(tree, secret).precious == [".env"])
     }
 
     @Test func liveOrUncheckedWorktreesAreKept() async throws {
@@ -935,198 +897,36 @@ struct WorktreeRulesTests {
         }
     }
 
-    @Test func aLocalSwiftPMCheckoutInsideAnIgnoredBuildInvalidatesTheReviewedWorktree() async throws {
-        let fixture = try await Fixture()
-        try fixture.write(".build/\n", to: ".gitignore", in: fixture.main)
-        try fixture.write("package", to: "Package.swift", in: fixture.main)
-        try await fixture.commit(fixture.main, "Package")
-        let tree = try await fixture.worktree("projects/Review", branch: "review")
-        try swiftBuild(at: tree.appending(path: ".build"))
-        let rule = fixture.developer
-        let context = fixture.context()
-        let proposed = try #require(try await fixture.findings(rule, context).first)
-        let reviewed = await WorktreeState.attached(proposed)
-        try await rule.revalidate(proposed, in: context)
-        let clone = tree.appending(path: ".build/checkouts/sample", directoryHint: .isDirectory)
-        try FileManager.default.createDirectory(at: clone, withIntermediateDirectories: true)
-        try await fixture.git(clone).text("init", "-q", "--template=", "-b", "local-only")
-        try fixture.write("local commit", to: "Source.swift", in: clone)
-        try await fixture.commit(clone, "Not on a remote")
-        let local = try await fixture.git(clone).text("rev-parse", "HEAD")
-        #expect(IgnoredFiles.precious([".build/"], in: tree, deadline: .distantFuture) == [".build/"])
-        try fixture.write("local edits", to: "Source.swift", in: clone)
-        try fixture.write("irreproducible", to: "research.txt", in: clone)
-        #expect(try await WorktreeState.capture(tree) == WorktreeState.planned(reviewed))
-        #expect(try Fingerprint.of(tree) == reviewed.fingerprint)
-        await #expect(throws: Failure.self) { try await rule.revalidate(proposed, in: context) }
-        let current = fixture.context(days: 31)
-        let record = try await fixture.record(tree, current)
-        #expect(!record.dirty && record.precious == [".build/"])
-        #expect(try await fixture.findings(rule, current).isEmpty)
-
-        let sandbox = try TidyFixture()
-        var executor = sandbox.executor([rule])
-        executor.clock = { current.now }
-        let result = await executor.apply(
-            TidyPlan(findings: [reviewed], created: current.now), trigger: .manual, context: current)
-        #expect(result.entries.isEmpty && result.skipped.count == 1)
-        #expect(try await fixture.git(clone).text("rev-parse", "HEAD") == local)
-        #expect(try String(contentsOf: clone.appending(path: "Source.swift"), encoding: .utf8) == "local edits")
-        #expect(FileManager.default.fileExists(atPath: clone.appending(path: "research.txt").path))
-    }
-
-    private func pythonEnvironment(at folder: URL) throws {
-        let site = "lib/python3.13/site-packages"
-        for name in ["bin", site + "/sample", site + "/sample-1.0.dist-info"] {
-            try FileManager.default.createDirectory(
-                at: folder.appending(path: name), withIntermediateDirectories: true)
-        }
-        for name in [
-            "pyvenv.cfg", "bin/python", site + "/sample/__init__.py", site + "/sample-1.0.dist-info/RECORD",
-        ] {
-            try Data("example".utf8).write(to: folder.appending(path: name))
-        }
-    }
-
-    @Test func ignoredEvidenceInsideAnInstallKeepsTheWholeWorktreeEvenAfterReview() async throws {
-        let fixture = try await Fixture()
-        try FileManager.default.createDirectory(
-            at: fixture.main.appending(path: "platform"), withIntermediateDirectories: true)
-        try fixture.write(".venv/\n", to: ".gitignore", in: fixture.main)
-        try fixture.write("package", to: "platform/pyproject.toml", in: fixture.main)
-        try fixture.write("locked", to: "platform/uv.lock", in: fixture.main)
-        try await fixture.commit(fixture.main, "Python project")
-        let tree = try await fixture.worktree("projects/app-dot-proof", branch: "developer/dot-proof")
-        let folder = tree.appending(path: "platform/.venv", directoryHint: .isDirectory)
-        try pythonEnvironment(at: folder)
-        let context = fixture.context()
-        let finding = try #require(try await fixture.findings(fixture.dot, context).first)
-        try await fixture.dot.revalidate(finding, in: context)
-        for name in ["dot-ui-evidence", "dot-release-checks"] {
-            let proof = folder.appending(path: name, directoryHint: .isDirectory)
-            try FileManager.default.createDirectory(at: proof, withIntermediateDirectories: true)
-            try fixture.write("proof", to: "result.json", in: proof)
-        }
-        #expect(try await fixture.git(tree).text("status", "--porcelain").isEmpty)
-        #expect(try Fingerprint.of(tree) == finding.fingerprint)
-        await #expect(throws: Failure.self) { try await fixture.dot.revalidate(finding, in: context) }
-        let later = fixture.context(days: 31)
-        let record = try await fixture.record(tree, later)
-        #expect(!record.dirty && record.precious == ["platform/.venv/"])
-        #expect(try await fixture.findings(fixture.dot, later).isEmpty)
-        #expect(
-            try await fixture.findings(fixture.report, later).first?.action.arguments == ["precious-ignored"])
-        let individual = ["platform/.venv/dot-ui-evidence/result.json", "platform/.venv/dot-release-checks/"]
-        #expect(IgnoredFiles.precious(individual, in: tree, deadline: .distantFuture) == individual)
-        let build = tree.appending(path: "build/reports/venv", directoryHint: .isDirectory)
-        try pythonEnvironment(at: build)
-        try fixture.write("package", to: "build/reports/pyproject.toml", in: tree)
-        try fixture.write("locked", to: "build/reports/uv.lock", in: tree)
-        let parentAndChild = ["build/", "build/reports/venv/"]
-        #expect(IgnoredFiles.precious(parentAndChild, in: tree, deadline: .distantFuture) == ["build/"])
-        try fixture.write("keep", to: "my-report.md", in: build)
-        let nested = parentAndChild + ["build/reports/venv/my-report.md"]
-        #expect(IgnoredFiles.precious(nested, in: tree, deadline: .distantFuture) == nested)
-    }
-
-    @Test func ignoredNamesAloneDoNotProveAnythingIsRebuildable() throws {
-        let root = StorageLocation.physical(URL.temporaryDirectory).appending(
-            path: "MUTX-ignored-\(UUID().uuidString)", directoryHint: .isDirectory)
-        defer { try? FileManager.default.removeItem(at: root) }
-        for folder in ["gen", "tuist", "Apps/Studio"] {
-            try FileManager.default.createDirectory(
-                at: root.appending(path: folder), withIntermediateDirectories: true)
-        }
-        try Data().write(to: root.appending(path: "gen/project.yml"))
-        try Data().write(to: root.appending(path: "tuist/Project.swift"))
-        try Data().write(to: root.appending(path: "Apps/Studio/project.json"))
-        for name in ["pyproject.toml", "uv.lock", "Package.swift", ".DS_Store", "Apps/Studio/.DS_Store"] {
-            try Data("fixture".utf8).write(to: root.appending(path: name))
-        }
-        for name in [".venv", "venv"] {
-            try pythonEnvironment(at: root.appending(path: name, directoryHint: .isDirectory))
-        }
-        try swiftBuild(at: root.appending(path: ".build"))
-        let rebuildable = [
-            ".venv/", "venv/", ".build/", ".build/debug/module.o", ".DS_Store", "Apps/Studio/.DS_Store",
-        ]
-        let unproven = [
-            "node_modules/", "target/", "dist/", "build/", "out/", ".next/",
-            ".nuxt/",
-            ".turbo/", ".svelte-kit/", "site/.astro/", ".parcel-cache/", ".vite/", "coverage/", ".nyc_output/",
-            "pkg/__pycache__/", "pkg/module.pyc", "platform/archon.egg-info/", ".eggs/", ".mypy_cache/",
-            ".ruff_cache/0.15.22/", "platform/.ruff_cache/.gitignore", ".pytest_cache/", ".tox/",
-            ".hypothesis/",
-            ".gradle/", "DerivedData/", ".swiftpm/", "ios/Pods/", ".dart_tool/", ".cache/",
-            "tsconfig.tsbuildinfo",
-            ".eslintcache", "gen/Radura.xcodeproj/", "tuist/App.xcworkspace/",
-            "Apps/Studio/Studio.xcodeproj/project.xcworkspace/xcuserdata/", "platform/tests/ui/node_modules",
-        ]
-        for path in unproven {
-            let file = root.appending(path: path + (path.hasSuffix("/") ? "personal-notes.txt" : ""))
-            try FileManager.default.createDirectory(
-                at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try Data("local".utf8).write(to: file)
-        }
-        let precious =
-            unproven + [
-                ".env", ".env.local", "web/.env.production", "config.local", ".context", ".context/",
-                "certs/server.pem",
-                "deploy.key", "id_ed25519", "data.sqlite", "app.db", "notes.md", "NOTES/", "unknown.bin",
-                ".claude/settings.local.json", ".codex/hooks.json", "Radura.xcodeproj/",
-                "Apps/Other.xcodeproj/",
-                "missing/.DS_Store", "no-inputs/.build/", "build/personal-notes.txt", "../.build/", "/.build/",
-            ]
-        let sorted = IgnoredFiles.classify(rebuildable + precious, in: root, deadline: .distantFuture)
-        #expect(sorted.rebuildable == rebuildable)
-        #expect(sorted.precious == precious)
-        #expect(IgnoredFiles.precious(rebuildable, in: root, deadline: .distantPast) == rebuildable)
-    }
-
-    @Test func preciousIgnoredFilesKeepAWorktreeAndRebuildableOnesAreReported() async throws {
+    @Test func onlySecretsAndLocalDataAmongIgnoredFilesKeepAWorktree() async throws {
         let fixture = try await Fixture()
         try fixture.write(
-            ".context/\n*.egg-info/\n.astro/\n.ruff_cache/\n__pycache__/\n", to: ".gitignore", in: fixture.main)
-        try fixture.write("[tool.ruff]", to: "pyproject.toml", in: fixture.main)
-        try fixture.write("value = 1", to: "module.py", in: fixture.main)
+            ".context/\n*.egg-info/\n.astro/\n__pycache__/\n.env*\n*.pem\n", to: ".gitignore", in: fixture.main)
         try await fixture.commit(fixture.main, "Ignore")
         try await fixture.repo.text("push", "-q", "origin", "main")
         let tree = try await fixture.worktree("home/.codex/worktrees/research/app", branch: "codex/research")
-        for folder in [
-            ".context", "platform/archon.egg-info", "site/.astro", ".ruff_cache/0.15.22", "__pycache__",
-        ] {
-            try FileManager.default.createDirectory(
-                at: tree.appending(path: folder), withIntermediateDirectories: true)
-        }
-        try fixture.write("findings\n", to: "notes.md", in: tree.appending(path: ".context"))
-        try fixture.write(
-            "Name: archon\n", to: "PKG-INFO", in: tree.appending(path: "platform/archon.egg-info"))
-        try fixture.write("{}\n", to: "types.json", in: tree.appending(path: "site/.astro"))
-        try fixture.write("*\n", to: ".gitignore", in: tree.appending(path: ".ruff_cache"))
-        try fixture.write("tag", to: ".ruff_cache/CACHEDIR.TAG", in: tree)
-        try fixture.write("cache", to: ".ruff_cache/0.15.22/1234", in: tree)
+        try fixture.write("findings\n", to: ".context/notes.md", in: tree)
+        try fixture.write("Name: archon\n", to: "platform/archon.egg-info/PKG-INFO", in: tree)
+        try fixture.write("{}\n", to: "site/.astro/types.json", in: tree)
         try fixture.write("cache", to: "__pycache__/module.cpython-313.pyc", in: tree)
+        try fixture.write("TOKEN=1\n", to: "site/.env.local", in: tree)
+        try fixture.write("key", to: "certs/server.pem", in: tree)
 
         let context = fixture.context()
         let record = try await fixture.record(tree, context)
-        #expect(Set(record.precious) == [".context/", "platform/archon.egg-info/", "site/.astro/"])
-        #expect(Set(record.rebuildable) == [".ruff_cache/", "__pycache__/"])
+        #expect(Set(record.precious) == ["site/.env.local", "certs/server.pem"])
+        #expect(
+            Set(record.rebuildable) == [
+                ".context/", "platform/archon.egg-info/", "site/.astro/", "__pycache__/",
+            ])
         #expect(try await fixture.findings(fixture.landed, context).isEmpty)
         let report = try #require(try await fixture.findings(fixture.report, context).first)
-        #expect(
-            report.detail
-                == "Kept: Ignored files: .context/, platform/archon.egg-info/, site/.astro/. Created by Codex.")
         #expect(report.action.arguments == ["precious-ignored"])
 
-        try FileManager.default.removeItem(at: tree.appending(path: "platform/archon.egg-info"))
-        try FileManager.default.removeItem(at: tree.appending(path: "site/.astro"))
-        let research = fixture.context(days: 30.5)
-        #expect(try await fixture.record(tree, research).precious == [".context/"])
-        #expect(try await fixture.findings(fixture.landed, research).isEmpty)
-        try FileManager.default.removeItem(at: tree.appending(path: ".context"))
+        try FileManager.default.removeItem(at: tree.appending(path: "site/.env.local"))
+        try FileManager.default.removeItem(at: tree.appending(path: "certs"))
         let later = fixture.context(days: 31)
         let finding = try #require(try await fixture.findings(fixture.landed, later).first)
-        #expect(finding.detail.contains("also deletes rebuildable .ruff_cache/, __pycache__/"))
+        #expect(finding.detail.contains("also deletes rebuildable"))
         #expect(try await fixture.findings(fixture.report, later).isEmpty)
     }
 
