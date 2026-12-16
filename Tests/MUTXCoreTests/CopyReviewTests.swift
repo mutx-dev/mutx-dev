@@ -56,6 +56,40 @@ struct CopyReviewTests {
         #expect(rule.safety == .irreplaceable && rule.defaultMode == .review && !rule.permitsAutomatic)
     }
 
+    @Test func largeFilesOfOneTypeAndExactSizeArePossibleCopiesUnderAnotherName() async throws {
+        let f = try home()
+        let length = UInt64(CopyReviewRule.renamedMinimum) + 1
+        // One written byte keeps the file allocated; the rest stays sparse, so the fixture stays small on disk.
+        func sized(_ path: String, _ size: UInt64) throws -> URL {
+            let url = try f.file("home/" + path, "")
+            let handle = try FileHandle(forWritingTo: url)
+            try handle.write(contentsOf: Data([1]))
+            try handle.truncate(atOffset: size)
+            try handle.close()
+            return url
+        }
+        let kept = try sized("Movies/Trip/Final cut.mov", length)
+        let renamed = try sized("Downloads/export-2.mov", length)
+        _ = try sized("Downloads/other type.mp4", length)
+        _ = try sized("Pictures/Prints/small.png", 4096)
+        _ = try sized("Pictures/Prints/another.png", 4096)
+        let context = f.context()
+        let review = await SpaceReview.copies(context)
+        #expect(review.problems.isEmpty)
+        #expect(review.items.map(\.url.path) == [renamed.path])
+        let item = try #require(review.items.first)
+        #expect(item.compareWith?.path == kept.path && item.detail.contains("under another name"))
+        let finding = try #require(item.finding)
+        #expect(try rule.retained(finding, in: context).path == kept.path)
+        let result = try await review.compare(item, in: context)
+        #expect(result.equal)
+        let run = await review.comparing([result]).apply(
+            [finding.id], created: context.now, in: context, executor: f.executor([rule]))
+        #expect(run.entries.count == 1 && run.skipped.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: renamed.path))
+        #expect(FileManager.default.fileExists(atPath: kept.path))
+    }
+
     @Test func relatedDownloadsNeverFollowLinksOrPromoteUnknownArchivesToCleanup() async throws {
         let f = try home()
         _ = try f.file("home/Downloads/Data.zip", "abc")

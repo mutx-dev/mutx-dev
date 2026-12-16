@@ -64,7 +64,7 @@ package struct SpaceReview: Sendable {
 struct PersonalMediaRule: TidyRule {
     let id = "personal-media"
     let title = "Personal media"
-    let summary = "Only local media or installers you selected individually."
+    let summary = "Only local media, installers or old downloads you selected individually."
     let group = TidyGroup.captures
     let safety = TidySafety.irreplaceable
     let defaultHours = 0
@@ -433,7 +433,9 @@ private final class MediaScan {
         }
         let photos = directory && MediaKind.photos(name)
         let library = directory && MediaKind.library(name, area: area)
-        let installer = !directory && MediaKind.installer(name)
+        // An old archive or disk image in Downloads is usually unpacked or installed long ago.
+        let stale = !directory && area == .downloads && !MediaKind.installer(name) && MediaKind.download(name)
+        let installer = !directory && (MediaKind.installer(name) || stale)
         let blocked = library || area == .cloud || area == .desktop || (area == .applications && !installer)
         let indexed = directory ? indexedBytes(url) : nil
         if let indexed, indexed < rule.minimumBytes { return nil }
@@ -474,6 +476,9 @@ private final class MediaScan {
             detail = "In use. Close the files and review again before moving them."
         } else if proof.music || area == .music {
             detail = "Keep tracks used by playlists or DJ software local. Moving them can break links."
+        } else if stale {
+            detail =
+                "Archive or disk image download. Check you kept what was inside and can download it again before moving it to Trash."
         } else if installer {
             detail = "Installer download. Check you still have a trusted source before moving it to Trash."
         } else if proof.eligible && proof.media {
@@ -483,9 +488,11 @@ private final class MediaScan {
             detail = "Review in Finder. Mixed folders, apps and protected or active items stay in place."
         }
         let finding: TidyFinding?
+        let hours =
+            stale ? max(context.hours(for: rule), MediaKind.staleDownloadHours) : context.hours(for: rule)
         if proof.eligible, installer || proof.media, !proof.subtitles || proof.video,
             let newest = proof.latest,
-            newest <= context.now.addingTimeInterval(-3600 * Double(context.hours(for: rule))),
+            newest <= context.now.addingTimeInterval(-3600 * Double(hours)),
             PathIdentity.of(url.path) == PathIdentity(info), context.blocker(for: url) == nil
         {
             finding = TidyFinding(
@@ -642,6 +649,18 @@ enum MediaKind {
             || lower.hasSuffix(".bundle") || lower.hasSuffix(".pkg")
             || lower.hasSuffix(".xcodeproj") || lower.hasSuffix(".xcworkspace")
             || ["pioneer", "_serato_", "rekordbox", "itunes", "apple music", "node_modules"].contains(lower)
+    }
+
+    /// Archives and disk images that a download left behind. Only in Downloads, and only after `staleDownloadHours`.
+    static let downloads: Set<String> = [
+        "zip", "dmg", "iso", "img", "tar", "tgz", "gz", "bz2", "xz", "7z", "rar",
+    ]
+    static let staleDownloadHours = 90 * 24
+
+    static func download(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        guard let dot = lower.lastIndex(of: "."), !lower.hasPrefix(".") else { return false }
+        return downloads.contains(String(lower[lower.index(after: dot)...]))
     }
 
     static func installer(_ name: String) -> Bool {

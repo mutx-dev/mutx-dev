@@ -44,8 +44,8 @@ This step is optional and available only in **MOAB**. It requires Git and [GitHu
 
 In **MOAB**, open **Apps, files & iCloud…**. These choices stay separate from developer cleanup and never run automatically. Switching tabs clears your selection. Items marked **Suggestion only** stay in place.
 
-- **Files & iCloud** shows large files and collections from 500 MB. Choose eligible local media or installers. In a mixed collection, use **Review files** to select individual items. Manage Photos libraries in Photos. For iCloud Drive, verify the upload in Finder before choosing **Remove Download**.
-- **Copies** suggests pairs by name and size. Click **Compare** to read just that pair locally. The checkbox becomes available only if the contents match. Check both paths in Finder. The file identified as the other copy stays in place.
+- **Files & iCloud** shows large files and collections from 500 MB. Choose eligible local media or installers, or archives and disk images left in Downloads for 90 days. In a mixed collection, use **Review files** to select individual items. Manage Photos libraries in Photos. For iCloud Drive, verify the upload in Finder before choosing **Remove Download**.
+- **Copies** suggests pairs by name and size, and from 50 MB by type and exact size under another name. Click **Compare** to read just that pair locally. The checkbox becomes available only if the contents match. Check both paths in Finder. The file identified as the other copy stays in place.
 - **Apps** lists idle, user-owned apps that MUTX can verify, alongside suggestions. Select an app bundle and any verified download cache separately. Settings, accounts and saved projects stay in place. Make sure you can reinstall the app.
 - **AI & tools** shows where models, virtual disks, agent data and toolchains use space. Manage them in the app that created them. This tab offers suggestions only.
 

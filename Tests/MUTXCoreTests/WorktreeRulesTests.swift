@@ -108,6 +108,7 @@ struct WorktreeRulesTests {
         var report: WorktreeReportRule { WorktreeReportRule(shared: shared) }
         var prune: PrunableWorktreesRule { PrunableWorktreesRule(shared: shared) }
         var orphans: OrphanWorktreeFoldersRule { OrphanWorktreeFoldersRule(shared: shared) }
+        var projectOrphans: ProjectOrphanWorktreesRule { ProjectOrphanWorktreesRule(shared: shared) }
     }
 
     @Test func aCancelledScanCannotSupplyAnotherCallerWithAPartialCensus() async throws {
@@ -855,6 +856,57 @@ struct WorktreeRulesTests {
         try fixture.write("gitdir: ../../../../projects/app/.git\n", to: ".git", in: folder)
         await #expect(throws: (any Error).self) {
             try await fixture.orphans.revalidate(try #require(findings.first), in: context)
+        }
+    }
+
+    @Test func brokenGitLinksInProjectAndTemporaryFoldersAreReviewOnlyOrphansAfterAWeek() async throws {
+        let fixture = try await Fixture()
+        func orphan(_ folder: URL, gitdir: String) throws {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try fixture.write("gitdir: \(gitdir)\n", to: ".git", in: folder)
+            try fixture.write("left behind\n", to: "notes", in: folder)
+        }
+        // Git's record of the worktree was pruned, but the folder stayed beside the project.
+        let pruned = fixture.projects.appending(path: "worktrees/old-task", directoryHint: .isDirectory)
+        try orphan(pruned, gitdir: "\(fixture.common.path)/worktrees/old-task")
+        let scratch = fixture.shared.appending(path: "agent-run/app", directoryHint: .isDirectory)
+        try orphan(scratch, gitdir: "\(fixture.root.path)/gone/.git/worktrees/app")
+        let unchosen = fixture.home.appending(path: "Elsewhere/app", directoryHint: .isDirectory)
+        try orphan(unchosen, gitdir: "\(fixture.root.path)/gone/.git/worktrees/elsewhere")
+        let agent = fixture.home.appending(path: ".claude/worktrees/stale", directoryHint: .isDirectory)
+        try orphan(agent, gitdir: "\(fixture.root.path)/gone/.git/worktrees/stale")
+        let rule = fixture.projectOrphans
+
+        #expect(try await fixture.findings(rule, fixture.context(days: 3)).isEmpty)
+        let context = fixture.context()
+        let findings = try await fixture.findings(rule, context).sorted { $0.path ?? "" < $1.path ?? "" }
+        #expect(findings.map(\.path) == [pruned.path, scratch.path].sorted())
+        #expect(findings.allSatisfy { $0.action == .trash && $0.detail.contains("git worktree repair") })
+        #expect(findings.first { $0.path == pruned.path }?.detail.contains("project folders") == true)
+        #expect(findings.first { $0.path == scratch.path }?.detail.contains("temporary folder") == true)
+        #expect(Set(rule.territory(in: context).map(\.path)) == [pruned.path, scratch.path])
+        #expect(rule.safety == .irreplaceable && !rule.permitsAutomatic)
+        #expect(context.policy.mode(for: rule) == .review)
+        // The agent rule keeps its own folders and still never offers project or temporary ones.
+        #expect(try await fixture.findings(fixture.orphans, context).map(\.path) == [agent.path])
+
+        let found = try #require(findings.first { $0.path == pruned.path })
+        try await rule.revalidate(found, in: context)
+        try fixture.write("edited again\n", to: "notes", in: pruned)
+        await #expect(throws: (any Error).self) { try await rule.revalidate(found, in: context) }
+        try fixture.write("gitdir: ../../app/.git\n", to: ".git", in: pruned)
+        await #expect(throws: (any Error).self) {
+            try await rule.revalidate(try #require(findings.first { $0.path == pruned.path }), in: context)
+        }
+        // A temporary checkout the person chose as a project folder is never offered as a whole.
+        let chosen = fixture.context(projectFolders: [fixture.projects, scratch])
+        #expect(try await fixture.findings(rule, chosen).isEmpty)
+        await #expect(throws: (any Error).self) {
+            try await rule.revalidate(try #require(findings.first { $0.path == scratch.path }), in: chosen)
+        }
+        try fixture.write("", to: ".mutx-keep", in: scratch)
+        await #expect(throws: (any Error).self) {
+            try await rule.revalidate(try #require(findings.first { $0.path == scratch.path }), in: context)
         }
     }
 

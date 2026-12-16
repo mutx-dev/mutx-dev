@@ -8,9 +8,9 @@ private enum MacStorageSection: String, CaseIterable {
     var guidance: String {
         switch self {
         case .files:
-            "Large files and collections over 500 MB. Verify uploads in Finder before using Remove Download."
+            "Large files and collections over 500 MB, and archives and disk images left in Downloads for 90 days. Verify uploads in Finder before using Remove Download."
         case .copies:
-            "Names and sizes suggest a match. Compare reads only the two local files you choose. You can select one if their contents match."
+            "Names and sizes, or an exact size for files over 50 MB, suggest a match. Compare reads only the two local files you choose. You can select one if their contents match."
         case .apps:
             "Review idle apps and their caches separately. Settings, accounts and saved projects stay in place."
         case .tools:

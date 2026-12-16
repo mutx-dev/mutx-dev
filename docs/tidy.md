@@ -22,8 +22,8 @@ These [optional reviews](guide.md#review-personal-files) open separately in MOAB
 
 | Review | What MUTX checks | What can move |
 |---|---|---|
-| **Files & iCloud** | Large files and collections from 500 MB. Checks local metadata, ownership, activity, project markers and protections. | Selected local media, media-only folders and eligible installers. Mixed collections offer separate choices. Documents, managed libraries, mail and iCloud storage get advice only. |
-| **Copies** | Names and sizes suggest pairs in Downloads, Movies, Music and Pictures. **Compare** streams just the chosen local pair in 256 KiB chunks. | A checkbox becomes available only after a byte-for-byte match. MUTX rechecks both files’ identities and activity before moving the selected file. The other file stays. Archives are suggestions only. |
+| **Files & iCloud** | Large files and collections from 500 MB. Checks local metadata, ownership, activity, project markers and protections. | Selected local media, media-only folders, eligible installers, and archives and disk images (`.zip`, `.dmg`, `.iso`, `.tar`, `.gz`, `.7z`, `.rar` and similar) left in Downloads for 90 days. Mixed collections offer separate choices. Documents, managed libraries, mail and iCloud storage get advice only. |
+| **Copies** | Names and sizes suggest pairs in Downloads, Movies, Music and Pictures. From 50 MB, a file of the same type and exact length also counts under another name. **Compare** streams just the chosen local pair in 256 KiB chunks. | A checkbox becomes available only after a byte-for-byte match. MUTX rechecks both files’ identities and activity before moving the selected file. The other file stays. Archives are suggestions only. |
 | **Apps** | Standalone, user-owned apps in `~/Applications` and `/Applications`. MUTX reads bundle metadata and checks the layout, ownership and activity. The default idle time is 24 hours. | Each eligible bundle and verified download cache is a separate choice. Only `fsCachedData` linked to one eligible app can qualify as a cache. Settings, databases, accounts and saved projects stay. |
 | **AI & tools** | Local model weights, datasets, virtual disks, agent data and installed toolchains. | Suggestions only. Use the owning tool to manage shared files and virtual disks. |
 
@@ -76,6 +76,8 @@ For an ordinary file or folder to qualify, MUTX checks the following conditions.
 Landed worktrees qualify after 24 idle hours and the rest after a week, or after 48 hours in a temporary folder, where macOS starts deleting files untouched for three days. Both rules are `recoverable`, so they run automatically only once the person turns them on.
 
 **Dot worktrees always require review.** In your chosen project folders, MUTX checks that Git links the checkout to a sibling repository and that each points back to the other. The folder must follow `<project>-dot-<task>` and the checked-out branch must follow `<namespace>/dot-<task>`. The two task names can differ. The Dot rule waits for the longer of its own idle period and the applicable landed or abandoned period, by default 24 hours after landing or seven days otherwise. Enabling automatic cleanup for other agent worktrees leaves Dot in review.
+
+**Broken worktree folders.** A checkout whose `.git` file points to a Git directory that no longer exists has lost its link, usually because someone pruned the worktree records or deleted the repository. Agent harness folders use `orphan-worktree-folders`. In your chosen project folders and in temporary folders, `project-orphan-worktrees` lists them after a week idle. Git can't say whether they hold unique work, so both rules always require review. A chosen project folder itself never qualifies.
 
 **Kept worktrees** shows recent checkouts and why others are held. In ordinary surveys, a linked checkout with no verified agent owner is listed for inspection only. This includes a Dot-shaped folder with a detached HEAD or a branch that does not match.
 
@@ -150,6 +152,7 @@ These are the standard rules available to a full survey. **Idle** gives the defa
 | `abandoned-agent-worktrees` | recoverable | review | 7 d | removeWorktree | Clean agent worktrees that never landed, idle for a week. Their commits stay on their branch in the repository. |
 | `dot-worktrees` | irreplaceable | review | 24 h or 7 d | removeWorktree | Clean linked siblings in chosen project folders with Dot folder and branch names. Always requires review. |
 | `orphan-worktree-folders` | irreplaceable | review | 3 d | trash | Agent worktree folders whose Git link is broken. Review their files before removing them. |
+| `project-orphan-worktrees` | irreplaceable | review | 7 d | trash | Checkouts in your project or temporary folders whose Git link is broken, such as worktrees whose Git records were pruned. Review their files before removing them. |
 | `git-temp-objects` | regenerable | automatic | 1 h | trash | Half-written packs and quarantine folders that a stopped fetch, push or gc left in a repository's object store. |
 | `worktree-report` | irreplaceable | review | — | report | Recent, busy, protected or otherwise held worktrees and project worktrees without a verified agent owner. Listed for inspection only. |
 | `idle-dependencies` | recoverable | review | 14 d | trash | node_modules, virtual environments and other lockfile installs that Git ignores, in checkouts nobody touched for two weeks. |
