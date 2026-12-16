@@ -24,13 +24,15 @@ package struct TreeStats: Sendable, Hashable {
     }
 
     /// Also used by tool-owned cleanup commands, which can bypass Trash entirely.
-    static func forRemoval(_ url: URL, seconds: TimeInterval = 20, refusingCheckouts: Bool = false) throws
-        -> TreeStats
-    {
+    /// `protecting: false` is for a clean Git worktree, whose secrets `IgnoredFiles` finds by Git's own lists. Its
+    /// dependencies ship certificates and sample keys that would otherwise keep it forever.
+    static func forRemoval(
+        _ url: URL, seconds: TimeInterval = 20, refusingCheckouts: Bool = false, protecting: Bool = true
+    ) throws -> TreeStats {
         try Task.checkCancellation()
         let walk = TreeWalk.of(url, deadline: Date().addingTimeInterval(seconds))
         guard walk.complete, !walk.dataless else { throw Failure("MUTX couldn’t read everything inside it.") }
-        guard !walk.kept else { throw Failure("Something inside it is protected.") }
+        guard !protecting || !walk.kept else { throw Failure("Something inside it is protected.") }
         if refusingCheckouts && walk.checkout {
             throw Failure("A nested Git checkout may have its own local changes.")
         }

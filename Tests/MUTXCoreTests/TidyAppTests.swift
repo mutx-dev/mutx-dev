@@ -273,26 +273,26 @@ struct TidyModelTests {
         #expect(await surveys.count == 3)
     }
 
-    @Test func quickCleanupCannotLaunchProjectRulesOrFullDiskSurveys() {
-        let quick = SurveyScope.sweep.rules
-        let fastIDs = Set(quick.map(\.id))
-        let deepIDs = Set(SurveyScope.deep.rules.map(\.id))
-        let worktrees = SurveyScope.worktrees.rules
-        #expect(!quick.isEmpty && quick.allSatisfy { NukeLevel.sweep.includes($0.id) })
-        #expect(quick.allSatisfy { $0.safety == .regenerable })
-        #expect(fastIDs.isSubset(of: deepIDs))
+    @Test func levelsNestAndSweepCoversAgentWorktrees() {
+        let ids = TidyEngine.rules.map(\.id)
+        let sweep = Set(ids.filter { NukeLevel.sweep.includes($0) })
+        let deep = Set(ids.filter { NukeLevel.deep.includes($0) })
+        let moab = Set(ids.filter { NukeLevel.moab.includes($0) })
+        #expect(sweep.isStrictSubset(of: deep) && deep.isStrictSubset(of: moab))
+        #expect(sweep.isSuperset(of: ["landed-agent-worktrees", "abandoned-agent-worktrees", "dot-worktrees"]))
         #expect(
-            fastIDs.isDisjoint(with: [
-                "worktree-report", "landed-agent-worktrees", "idle-dependencies", "idle-build-outputs",
-            ]))
-        #expect(deepIDs.isSuperset(of: ["idle-dependencies", "idle-build-outputs", "dot-worktrees"]))
+            deep.isSuperset(of: ["simulators", "docker-build-cache", "idle-dependencies", "idle-build-outputs"])
+        )
+        #expect(moab.isSuperset(of: ["local-models", "ios-backups"]))
+        #expect(!moab.contains("worktree-report") && !moab.contains("system-areas"))
+        let worktrees = SurveyScope.worktrees.rules
         #expect(worktrees.contains { $0.id == "worktree-report" })
         #expect(worktrees.allSatisfy { $0.group == .worktrees })
-        #expect(SurveyScope.all.rules.map(\.id) == TidyEngine.rules.map(\.id))
-        #expect(!SurveyScope.sweep.covers(.deep))
-        #expect(SurveyScope.deep.covers(.sweep))
-        #expect(!SurveyScope.deep.covers(.worktrees))
-        #expect(!SurveyScope.worktrees.covers(.all))
+        #expect(SurveyScope.all.rules.map(\.id) == ids)
+        #expect(
+            SurveyScope.everyday.rules.allSatisfy { $0.safety == .regenerable && NukeLevel.everyday($0.id) })
+        #expect(SurveyScope.all.covers(.worktrees) && !SurveyScope.worktrees.covers(.all))
+        #expect(!SurveyScope.everyday.covers(.worktrees))
     }
 
     @Test func onlyTheVisibleViewRequestsMoreRulesAndBroaderResultsAreReusable() async throws {
@@ -310,20 +310,15 @@ struct TidyModelTests {
         model.minutes = { 0 }
         model.attend(true)
         await model.settled()
-        #expect(model.surveyScope == .sweep && model.canReviewSurvey)
-        model.intensity = .deep
-        #expect(!model.canReviewSurvey)
-        model.scopeChanged()
-        #expect(model.survey == nil)
-        await model.settled()
-        model.intensity = .sweep
-        model.scopeChanged()
-        #expect(!model.busy && model.canReviewSurvey)
-        model.intensity = .moab
-        model.scopeChanged()
-        #expect(model.requestedScope == nil && !model.canReviewSurvey)
+        #expect(model.surveyScope == .everyday && model.canReviewSurvey)
+        // The cleanup panel scans projects itself at every level; the overview only keeps everyday figures.
+        for level in NukeLevel.allCases {
+            model.intensity = level
+            model.scopeChanged()
+            #expect(model.requestedScope == .everyday && !model.busy)
+        }
         model.refreshTab()
-        #expect(model.moabRefresh == 1 && !model.busy)
+        #expect(model.cleanupRefresh == 1 && !model.busy)
         for tab in [TidyTab.activity, .coverage] {
             model.tab = tab
             model.scopeChanged()
@@ -338,8 +333,7 @@ struct TidyModelTests {
         model.scopeChanged()
         await model.settled()
         #expect(model.surveyScope == .all && model.canReviewSurvey)
-        model.tab = .overview
-        model.intensity = .deep
+        model.tab = .worktrees
         model.scopeChanged()
         #expect(!model.busy && model.canReviewSurvey)
         model.inCleanup = { false }
@@ -350,7 +344,7 @@ struct TidyModelTests {
         model.scopeChanged()
         #expect(model.survey == nil)
         await model.settled()
-        #expect(requested.withLock { $0 } == [.sweep, .deep, .worktrees, .all, .deep])
+        #expect(requested.withLock { $0 } == [.everyday, .worktrees, .all, .worktrees])
     }
 
     @Test func changingViewsDiscardsALateSurvey() async throws {
@@ -376,7 +370,7 @@ struct TidyModelTests {
         model.scopeChanged()
         #expect(await received.next() == "stopped")
         await model.settled()
-        #expect(model.surveyScope == .sweep && !model.busy)
+        #expect(model.surveyScope == .everyday && !model.busy)
         signal.finish()
     }
 
