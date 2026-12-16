@@ -898,6 +898,12 @@ struct WorktreeRulesTests {
         await #expect(throws: (any Error).self) {
             try await rule.revalidate(try #require(findings.first { $0.path == pruned.path }), in: context)
         }
+        // A temporary checkout the person chose as a project folder is never offered as a whole.
+        let chosen = fixture.context(projectFolders: [fixture.projects, scratch])
+        #expect(try await fixture.findings(rule, chosen).isEmpty)
+        await #expect(throws: (any Error).self) {
+            try await rule.revalidate(try #require(findings.first { $0.path == scratch.path }), in: chosen)
+        }
         try fixture.write("", to: ".mutx-keep", in: scratch)
         await #expect(throws: (any Error).self) {
             try await rule.revalidate(try #require(findings.first { $0.path == scratch.path }), in: context)

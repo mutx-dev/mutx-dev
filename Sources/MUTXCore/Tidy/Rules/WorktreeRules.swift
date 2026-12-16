@@ -520,6 +520,9 @@ struct ProjectOrphanWorktreesRule: TidyRule {
 
     private func refusal(_ url: URL, _ measured: Bool, _ last: Date?, _ context: TidyContext) -> String? {
         guard WorktreeCensus.deadLink(url) != nil else { return "Its Git link works again." }
+        // A chosen folder can itself sit in temporary storage, so exclude it before looking at the location.
+        let chosen = context.projectFolders.map { StorageLocation.physical($0.resolvingSymlinksInPath()).path }
+        guard !chosen.contains(url.path) else { return "It’s one of your project folders." }
         let harness = WorktreeCensus.harness(
             of: url, home: context.home, temporaries: WorktreeCensus.temporaries(context, shared),
             t3: T3State.roots(home: context.home))
@@ -527,10 +530,6 @@ struct ProjectOrphanWorktreesRule: TidyRule {
         case .tmp: break
         case .human:
             guard WorktreeCensus.inProjects(url, context) else { return "It’s outside your project folders." }
-            let chosen = context.projectFolders.map {
-                StorageLocation.physical($0.resolvingSymlinksInPath()).path
-            }
-            guard !chosen.contains(url.path) else { return "It’s one of your project folders." }
         default: return "An agent harness owns this folder."
         }
         guard measured, let last else { return "MUTX couldn’t measure all of it." }
