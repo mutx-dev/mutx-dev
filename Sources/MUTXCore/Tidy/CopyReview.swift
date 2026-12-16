@@ -19,6 +19,9 @@ extension SpaceReview {
 struct CopyReviewRule: TidyRule {
     static let ruleID = "personal-copies"
     fileprivate static let areas: [MediaArea] = [.downloads, .movies, .music, .pictures]
+    /// Large files of one type and exactly one length are suggested even with different names, such as a renamed
+    /// export or a second download. Smaller ones need a matching name too. Compare still decides.
+    static let renamedMinimum: Int64 = 50_000_000
     let id = Self.ruleID
     let title = "Possible copies"
     let summary = "Only local media or installers you selected for comparison with a file that stays."
@@ -106,9 +109,11 @@ private final class CopyScan {
     private var folders = 0
     private var groups = [Match: [Candidate]]()
 
+    /// `renamed` groups by extension alone, for files of at least `renamedMinimum` bytes.
     private struct Match: Hashable {
         let name: String
         let length: Int64
+        var renamed = false
     }
 
     private struct Candidate {
@@ -266,7 +271,13 @@ private final class CopyScan {
             return
         }
         guard !project else { return }
-        for (match, candidate) in candidates { groups[match, default: []].append(candidate) }
+        for (match, candidate) in candidates {
+            groups[match, default: []].append(candidate)
+            let ext = candidate.url.pathExtension.lowercased()
+            if match.length >= CopyReviewRule.renamedMinimum {
+                groups[Match(name: ext, length: match.length, renamed: true), default: []].append(candidate)
+            }
+        }
         for child in children {
             try visit(child, area: area, home: home, depth: depth + 1, ancestors: chain)
         }
@@ -304,9 +315,12 @@ private final class CopyScan {
     private func matches() -> [SpaceReview.Item] {
         var items = [SpaceReview.Item]()
         let deadline = listingDeadline.advanced(by: .seconds(5))
+        // Name matches come first, so a pair that also matches by name keeps that stronger description.
         let matches = groups.keys.filter { (groups[$0]?.count ?? 0) > 1 }.sorted {
-            $0.length == $1.length ? $0.name < $1.name : $0.length > $1.length
+            if $0.renamed != $1.renamed { return !$0.renamed }
+            return $0.length == $1.length ? $0.name < $1.name : $0.length > $1.length
         }
+        var listed = Set<String>()
         outer: for match in matches {
             guard !Task.isCancelled, .now < deadline else { problems.insert(incomplete); break }
             guard let group = groups[match] else { continue }
@@ -319,8 +333,9 @@ private final class CopyScan {
                     break outer
                 }
                 guard
-                    !kept.numbered
+                    match.renamed || !kept.numbered
                         || file.url.lastPathComponent.lowercased() == kept.url.lastPathComponent.lowercased(),
+                    !listed.contains(file.url.path),
                     let info = check(file, length: match.length), info.st_ino != original.st_ino
                 else { continue }
                 let latest = Date(
@@ -329,7 +344,10 @@ private final class CopyScan {
                 let name = file.url.lastPathComponent
                 let bytes = Int64(info.st_blocks) * 512
                 let relative = String(kept.url.path.dropFirst(context.home.path.count + 1))
-                let detail = "Possible match by name and size. “\(relative)” stays in place."
+                let detail =
+                    match.renamed
+                    ? "Possible match by type and exact size, under another name. “\(relative)” stays in place."
+                    : "Possible match by name and size. “\(relative)” stays in place."
                 // Pin both paths and their parent identities, but not directory timestamps. Moving a selected
                 // sibling changes those timestamps and must not invalidate a second confirmed selection.
                 let proof = [
@@ -346,6 +364,7 @@ private final class CopyScan {
                         owner: "Personal files",
                         action: TidyAction(.trash, [relative, digest, SystemFingerprint.of(original)]),
                         fingerprint: SystemFingerprint.of(info))
+                listed.insert(file.url.path)
                 items.append(
                     .init(
                         url: file.url, title: name, detail: detail, bytes: bytes,

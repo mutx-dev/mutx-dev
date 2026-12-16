@@ -84,6 +84,30 @@ struct SpaceReviewTests {
         #expect(!TidyEngine.rules.contains { $0.id == rule.id })
     }
 
+    @Test func archivesAndDiskImagesLeftInDownloadsBecomeChoicesAfterNinetyDays() async throws {
+        let f = try home()
+        for path in [
+            "Downloads/Example.dmg", "Downloads/dataset.zip", "Downloads/Letter.pdf", "Downloads/Install Tool.dmg",
+            "Movies/clip.zip",
+        ] {
+            _ = try f.file("home/" + path)
+        }
+        let live = Liveness(holders: [], programs: [], complete: true)
+        let fresh = await review(f)
+        #expect(Set(fresh.findings.map(\.title)) == ["Install Tool.dmg"])
+        #expect(fresh.items.first { $0.title == "Example.dmg" }?.detail.contains("Archive or disk image") == true)
+        let later = TidyContext(
+            home: f.home, temporary: f.root, now: Date().addingTimeInterval(91 * 86_400), liveness: live,
+            policy: f.policy, projectFolders: [])
+        let old = await SpaceReview.scan(later, minimumBytes: 1)
+        #expect(Set(old.findings.map(\.title)) == ["Example.dmg", "dataset.zip", "Install Tool.dmg"])
+        for finding in old.findings {
+            #expect(finding.rule == rule.id && finding.action.kind == .trash)
+            try await rule.revalidate(finding, in: later)
+        }
+        #expect(MediaKind.download("Backup.tar.gz") && !MediaKind.download(".zip") && !MediaKind.download("notes"))
+    }
+
     @Test func finderMetadataIsAllowedButOtherHiddenFilesAndIncompleteLivenessStillBlockRemoval() async throws {
         let f = try home()
         let episode = try f.file("home/Movies/Series/Season 1/Episode.mkv")

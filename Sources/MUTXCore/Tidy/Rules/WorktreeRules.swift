@@ -5,7 +5,8 @@ extension TidyEngine {
     static var worktreeRules: [any TidyRule] {
         [
             PrunableWorktreesRule(), AgentWorktreeRule(.landed), AgentWorktreeRule(.abandoned),
-            AgentWorktreeRule(.dot), OrphanWorktreeFoldersRule(), GitTempObjectsRule(), WorktreeReportRule(),
+            AgentWorktreeRule(.dot), OrphanWorktreeFoldersRule(), ProjectOrphanWorktreesRule(), GitTempObjectsRule(),
+            WorktreeReportRule(),
         ]
     }
 }
@@ -457,6 +458,79 @@ struct OrphanWorktreeFoldersRule: TidyRule {
         let harness = WorktreeCensus.harness(
             of: url, home: context.home, temporaries: [], t3: T3State.roots(home: context.home))
         guard ![.human, .tmp].contains(harness) else { return "No agent harness owns this folder." }
+        guard measured, let last else { return "MUTX couldn’t measure all of it." }
+        if WorktreeCensus.synced(url, home: context.home) { return "It’s in an iCloud folder." }
+        let quiet = context.now.timeIntervalSince(last)
+        if quiet < TimeInterval(context.hours(for: self)) * 3600 { return "It was used \(idle(quiet)) ago." }
+        return context.blocker(for: url)
+    }
+}
+
+/// Checkouts in the chosen project folders or temporary folders whose `.git` file points at a Git directory that no
+/// longer exists, typically worktrees whose records were pruned or whose repository was deleted. Nobody can say
+/// whether they hold unique work, so they wait a week and always need review.
+struct ProjectOrphanWorktreesRule: TidyRule {
+    var shared = WorktreeCensus.sharedTemporary
+    let id = "project-orphan-worktrees"
+    let title = "Orphaned project worktrees"
+    let summary =
+        "Worktree folders in your project or temporary folders whose Git link is broken. Review their files before removing them."
+    let group = TidyGroup.worktrees
+    let safety = TidySafety.irreplaceable
+    let defaultHours = 168
+
+    /// Only the broken checkouts themselves, so Coverage never counts a whole project folder as explained.
+    func territory(in context: TidyContext) -> [URL] {
+        let roots =
+            context.projectFolders.map { StorageLocation.physical($0.resolvingSymlinksInPath()) }
+            + WorktreeCensus.temporaries(context, shared)
+        var seen = Set<String>()
+        return roots.flatMap { WorktreeCensus.checkouts(under: $0, depth: 3) }.filter {
+            seen.insert($0.path).inserted && WorktreeCensus.deadLink($0) != nil
+        }
+    }
+
+    func findings(in context: TidyContext) async throws -> [TidyFinding] {
+        try await WorktreeCensus.survey(context, shared: shared).orphans.compactMap { orphan in
+            guard !orphan.kept, refusal(orphan.path, orphan.measured, orphan.lastActivity, context) == nil,
+                let fingerprint = orphan.fingerprint
+            else { return nil }
+            let quiet = idle(context.now.timeIntervalSince(orphan.lastActivity ?? context.now))
+            let place = orphan.harness == .tmp ? "in a temporary folder" : "in your project folders"
+            return TidyFinding(
+                rule: id, path: orphan.path.path, title: orphan.path.lastPathComponent,
+                detail:
+                    "Its Git link points to \(orphan.gitdir), which no longer exists, so Git can’t vouch for its files; idle \(quiet), \(place). Anything uncommitted in it exists nowhere else. If you moved the repository, run git worktree repair in it instead.",
+                bytes: orphan.bytes, lastActivity: orphan.lastActivity, owner: nil,
+                action: .trash,
+                fingerprint: fingerprint)
+        }
+    }
+
+    func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
+        guard finding.rule == id, let url = finding.url else { throw Failure("The finding has no path.") }
+        try Fingerprint.verify(url, finding.fingerprint)
+        let stats = TreeStats.measure(url, deadline: Date().addingTimeInterval(30))
+        guard !stats.kept else { throw Failure("Something inside it is protected.") }
+        if let refusal = refusal(url, stats.complete, stats.newest, context) { throw Failure(refusal) }
+        guard let then = finding.lastActivity, let now = stats.newest, now <= then else {
+            throw Failure("It was used after MUTX found it.")
+        }
+    }
+
+    private func refusal(_ url: URL, _ measured: Bool, _ last: Date?, _ context: TidyContext) -> String? {
+        guard WorktreeCensus.deadLink(url) != nil else { return "Its Git link works again." }
+        let harness = WorktreeCensus.harness(
+            of: url, home: context.home, temporaries: WorktreeCensus.temporaries(context, shared),
+            t3: T3State.roots(home: context.home))
+        switch harness {
+        case .tmp: break
+        case .human:
+            guard WorktreeCensus.inProjects(url, context) else { return "It’s outside your project folders." }
+            let chosen = context.projectFolders.map { StorageLocation.physical($0.resolvingSymlinksInPath()).path }
+            guard !chosen.contains(url.path) else { return "It’s one of your project folders." }
+        default: return "An agent harness owns this folder."
+        }
         guard measured, let last else { return "MUTX couldn’t measure all of it." }
         if WorktreeCensus.synced(url, home: context.home) { return "It’s in an iCloud folder." }
         let quiet = context.now.timeIntervalSince(last)

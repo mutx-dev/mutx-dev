@@ -539,11 +539,13 @@ package enum WorktreeCensus {
             }
         }
 
-        let agents = orphans.filter {
-            ![.human, .tmp].contains(
-                harness(of: $0.key, home: context.home, temporaries: temporaries, t3: t3Roots))
+        // Agent and temporary folders, and in the chosen project folders any checkout. Elsewhere a broken link may
+        // belong to a folder the person never asked MUTX to look after.
+        let measurable = orphans.filter {
+            harness(of: $0.key, home: context.home, temporaries: temporaries, t3: t3Roots) != .human
+                || inProjects($0.key, context)
         }
-        let measuredOrphans = try await bounded(agents.sorted { $0.key.path < $1.key.path }) {
+        let measuredOrphans = try await bounded(measurable.sorted { $0.key.path < $1.key.path }) {
             item -> (@Sendable () async throws -> WorktreeOrphan?)? in
             let (url, gitdir) = (item.key, item.value)
             return {
