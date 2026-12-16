@@ -16,11 +16,13 @@ See the [tap instructions](https://github.com/mutx-dev/homebrew-tap#mutx-for-mac
 
 ## Your first cleanup
 
-Review the suggested developer folders and click **Scan my Mac**. Scanning moves nothing. Open **Storage** to see which folders are growing, or choose a level in **Cleanup**.
+Pick a level and press **Nuke**. Scanning moves nothing, and everything you nuke goes to the Trash.
 
-- **Sweep** finds disposable caches, logs and temporary files. **Nuke N items** moves eligible items to Trash immediately. Choose **Review items…** first to narrow the list.
-- **Deep** adds idle builds, dependencies, finished worktrees and caches from closed browsers. Select what to move and confirm. Browsing history stays in place.
-- **MOAB** lets you add folders for one scan and review more generated files and idle worktrees. [Whole projects](docs/guide.md#review-whole-projects) require explicit GitHub verification. [Apps, copies and personal files](docs/guide.md#review-personal-files) have a separate, optional review.
+- **Sweep** clears caches, logs, build output and agent worktrees.
+- **Deep** also clears simulators, Docker, old Xcode, archives, toolchains, old sessions and screenshots.
+- **MOAB** also clears music, movies, downloads, large apps, possible copies, local models and device backups.
+
+Everything found is included. Turn off a category, or open it to leave out single items. Deep and MOAB ask once before moving.
 
 MUTX rechecks each item and skips protected, changed or busy files. The optional [Bollard](https://getbollard.pages.dev/) companion also identifies active project folders. [Install the signed app](docs/guide.md#use-mutx-with-bollard) to use it.
 

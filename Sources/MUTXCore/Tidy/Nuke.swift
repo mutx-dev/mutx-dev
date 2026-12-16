@@ -28,8 +28,11 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
         "screenshots", "system-installers", "system-simulator-caches", "system-simulator-runtimes",
         "system-xcode-copies", "system-library-caches",
     ]
-    /// MOAB: large personal data too, such as models, virtual machines and device backups.
-    private static let moabRules: Set<String> = ["docker-volumes", "local-models", "ios-backups"]
+    /// MOAB: everything else you would clear by hand, such as media, large files, apps, copies, models and backups.
+    private static let moabRules: Set<String> = [
+        "docker-volumes", "local-models", "ios-backups", "personal-media", MacAppRule.ruleID,
+        CopyReviewRule.ruleID,
+    ]
     /// Only known tool output and verified Git worktrees get shorter default waits. Keep custom waits.
     private static let accelerated: Set<String> = [
         "idle-build-outputs", "idle-dependencies", "build-caches", "landed-agent-worktrees",
@@ -42,6 +45,11 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
     static var extraRules: [any TidyRule] {
         [DeveloperWorktreeRule(), DeveloperOutputRule(), IdleCacheRule.developer, BrowserCacheRule()]
     }
+    /// The Storage reviews' rules. Only MOAB's reviewed plan or the personal review can act on their findings.
+    static var personalRules: [any TidyRule] { [PersonalMediaRule(), MacAppRule(), CopyReviewRule()] }
+    static var planRules: [String: any TidyRule] {
+        Dictionary(uniqueKeysWithValues: (TidyEngine.rules + extraRules + personalRules).map { ($0.id, $0) })
+    }
 
     /// Setup's everyday clutter, cleared on a schedule once the user agrees.
     package static func everyday(_ id: String) -> Bool { scratch.contains(id) }
@@ -53,7 +61,16 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
 
     func context(_ original: TidyContext, folders: [URL] = [], keeping: [URL] = []) -> TidyContext {
         var policy = original.policy.fresh()
-        for id in Self.accelerated where policy.hours[id] == nil { policy.hours[id] = 1 }
+        // A one-time cleanup doesn't wait out idle periods: Deep waits an hour, MOAB doesn't wait. In-use files,
+        // secrets and unpushed work are still kept by each rule's own checks.
+        switch self {
+        case .sweep: for id in Self.accelerated where policy.hours[id] == nil { policy.hours[id] = 1 }
+        case .deep:
+            for rule in Self.planRules.values {
+                policy.hours[rule.id] = min(policy.hours[rule.id] ?? rule.defaultHours, 1)
+            }
+        case .moab: for rule in Self.planRules.values { policy.hours[rule.id] = 0 }
+        }
         for url in keeping { policy.protect(url) }
         var context = TidyContext(
             home: original.home, temporary: original.temporary, now: original.now,
@@ -79,15 +96,32 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
             TidyEngine.rules.filter { includes($0.id) } + [
                 DeveloperWorktreeRule(), IdleCacheRule.developer, BrowserCacheRule(),
             ]
+        async let personal = self == .moab ? Self.personal(context) : []
         let result = await TidyEngine.survey(
             context, rules: rules, seconds: TidyEngine.ruleSeconds, saveSnapshot: false, progress: progress)
         let outputs = TidySurvey.Outcome(
             rule: "developer-outputs", findings: sweep.findings, problem: nil, seconds: 0)
         let survey = TidySurvey(
-            date: result.date, outcomes: [outputs] + result.outcomes, liveness: result.liveness)
+            date: result.date, outcomes: [outputs] + result.outcomes + (await personal),
+            liveness: result.liveness)
         return DeveloperInventory(
             survey: survey, repositories: sweep.repositories, folders: additional, keeping: keeping,
             problems: sweep.problems)
+    }
+
+    /// Media, large files, apps and possible copies, from the same scans the Storage reviews use.
+    private static func personal(_ context: TidyContext) async -> [TidySurvey.Outcome] {
+        async let media = SpaceReview.scan(context)
+        async let apps = SpaceReview.apps(context)
+        async let copies = SpaceReview.copies(context)
+        let reviews = await [
+            ("personal-media", media), (MacAppRule.ruleID, apps), (CopyReviewRule.ruleID, copies),
+        ]
+        return reviews.map { rule, review in
+            TidySurvey.Outcome(
+                rule: rule, findings: review.findings.filter { $0.rule == rule },
+                problem: review.problems.first, seconds: 0)
+        }
     }
 
     /// Sweep only moves things to the Trash. Deep and MOAB also run the reviewed commands that delete simulators,
@@ -220,8 +254,7 @@ package struct NukePlan: Sendable {
         self.verified = verified
         var scoped = policy
         for pinned in self.keeping { scoped.protect(pinned) }
-        let rules = Dictionary(
-            uniqueKeysWithValues: (TidyEngine.rules + NukeLevel.extraRules).map { ($0.id, $0) })
+        let rules = NukeLevel.planRules
         guard survey.liveness.complete else {
             findings = []
             return
@@ -245,7 +278,7 @@ package struct NukePlan: Sendable {
         progress: MoveProgress? = nil
     ) async -> TidyRun {
         let rule = CheckoutRule(allowed: verified.compactMap { $0.finding.url }, remote: GitHub.checkRemote)
-        var executor = TidyExecutor(rules: TidyEngine.rules + NukeLevel.extraRules + [rule])
+        var executor = TidyExecutor(rules: Array(NukeLevel.planRules.values) + [rule])
         executor.progress = progress
         return await apply(selection, measured: measured, in: context, executor: executor)
     }
@@ -254,8 +287,7 @@ package struct NukePlan: Sendable {
         _ selection: Set<String>, measured: [TidyFinding] = [], in context: TidyContext, executor: TidyExecutor
     ) async -> TidyRun {
         var chosen = findings.filter { selection.contains($0.id) }
-        let rules = Dictionary(
-            uniqueKeysWithValues: (TidyEngine.rules + NukeLevel.extraRules).map { ($0.id, $0) })
+        let rules = NukeLevel.planRules
         let allowed = chosen.allSatisfy { item in
             if item.rule == VerifiedCheckout.ruleID {
                 return verified.contains { $0.finding == item }
