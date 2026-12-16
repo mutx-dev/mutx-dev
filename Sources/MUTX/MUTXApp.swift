@@ -56,7 +56,7 @@ struct MUTXApp: App {
                     tidy.tab = .rules; session.section = .tidy
                 }
                 .keyboardShortcut("5", modifiers: [.command, .option])
-                Button("Activity") {
+                Button("History") {
                     tidy.tab = .activity; session.section = .tidy
                 }
                 .keyboardShortcut("6", modifiers: [.command, .option])

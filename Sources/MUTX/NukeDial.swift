@@ -22,7 +22,7 @@ extension NukeLevel {
         switch self {
         case .sweep: "Caches, logs, build output and agent worktrees. Everything goes to the Trash."
         case .deep: "Also simulators, Docker, old Xcode, archives, old sessions and screenshots."
-        case .moab: "Also local models, virtual machines and device backups."
+        case .moab: "Also music, movies, downloads, apps, models, VMs, agent context and backups."
         }
     }
 }
@@ -209,6 +209,9 @@ struct NukeDial: View {
     @Binding var level: NukeLevel
     @Namespace private var marker
     let plan: NukePlan?
+    /// What the button will move, after anything the person left out.
+    let count: Int
+    let bytes: Int64
     let busy: Bool
     let progress: SurveyProgress?
     let status: String
@@ -217,7 +220,6 @@ struct NukeDial: View {
     let disabled: Bool
     let rescan: Bool
     let partial: Bool
-    let review: () -> Void
     let action: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -253,15 +255,15 @@ struct NukeDial: View {
                                 .foregroundStyle(Color(rgb: 0xFFA46C)).accessibilityHidden(true)
                             Text(partial ? "No items found" : "All clear").font(
                                 .system(size: 14, weight: .medium))
-                        } else if let plan, plan.bytes == 0 {
-                            Text(plan.findings.count.formatted())
+                        } else if plan != nil, bytes == 0 {
+                            Text(count.formatted())
                                 .font(.system(size: 39, weight: .bold, design: .default)).monospacedDigit()
                                 .tracking(-1.6).lineLimit(1).minimumScaleFactor(0.7)
-                            Text(plan.findings.count == 1 ? "item · 0 B" : "items · 0 B")
+                            Text(count == 1 ? "item · 0 B" : "items · 0 B")
                                 .font(.system(size: 12, weight: .medium)).foregroundStyle(.white.opacity(0.75))
                                 .lineLimit(1).minimumScaleFactor(0.85)
                         } else {
-                            let amount = plan.map { Readout.size($0.bytes).split(separator: " ") } ?? []
+                            let amount = plan == nil ? [] : Readout.size(bytes).split(separator: " ")
                             HStack(alignment: .firstTextBaseline, spacing: 4) {
                                 Text(amount.first.map(String.init) ?? "—")
                                     .font(.system(size: 39, weight: .bold, design: .default)).tracking(-1.6)
@@ -272,7 +274,6 @@ struct NukeDial: View {
                                         .foregroundStyle(.white.opacity(0.75))
                                 }
                             }.lineLimit(1).minimumScaleFactor(0.7)
-                            let count = plan?.findings.count ?? 0
                             Text(
                                 plan == nil
                                     ? "Ready to scan" : "\(count.formatted()) \(count == 1 ? "item" : "items")"
@@ -337,19 +338,12 @@ struct NukeDial: View {
                                     HStack(spacing: 8) {
                                         Image(
                                             systemName: rescan
-                                                ? "arrow.clockwise"
-                                                : level == .sweep ? "bolt.fill" : "checklist"
+                                                ? "arrow.clockwise" : "bolt.fill"
                                         )
                                         .accessibilityHidden(true)
                                         Text(button)
                                     }
                                 }.buttonStyle(NukeAction()).disabled(disabled)
-                                if level == .sweep && !rescan {
-                                    Button("Review items…", action: review)
-                                        .buttonStyle(.plain).foregroundStyle(.white.opacity(0.87))
-                                        .font(.system(size: 13, weight: .medium))
-                                        .fixedSize().frame(minHeight: 40).disabled(disabled)
-                                }
                             }
                         }
                     }.padding(.top, 13)

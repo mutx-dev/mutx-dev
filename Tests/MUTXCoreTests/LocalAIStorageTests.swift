@@ -33,7 +33,7 @@ struct LocalAIStorageTests {
         #expect(models.first { $0.owner == "Hugging Face" }?.detail.contains("hf cache ls") == true)
     }
 
-    @Test func activeAgentDataAndVMsStayOutOfCleanupAndDoNotOverlap() async throws {
+    @Test func agentDataIsOnlyReportedAndAVMInUseStaysPut() async throws {
         let fixture = try TidyFixture()
         let locations = [
             ".cursor/chats": "Cursor CLI",
@@ -68,16 +68,22 @@ struct LocalAIStorageTests {
         let survey = await TidyEngine.survey(context, rules: rules, seconds: 15, saveSnapshot: false)
         #expect(survey.outcomes.allSatisfy { $0.problem == nil })
         #expect(survey.findings.compactMap(\.path).sorted() == expected.keys.sorted())
-        #expect(survey.candidates.isEmpty)
+        // VM disks can go in a reviewed MOAB; agent data is only ever reported.
+        #expect(survey.candidates.allSatisfy { $0.rule == AreaReportRule.virtualMachines.id })
         let podman = try #require(survey.findings.first { $0.owner == "Podman" })
         #expect(podman.bytes < Int64(capacity))
         for item in survey.findings {
             let path = try #require(item.path)
             #expect(item.owner == expected[path])
             #expect(!item.title.contains("private-session") && !item.detail.contains("private-session"))
-            #expect(item.action == .report && item.bytes >= AreaReportRule.minimum)
+            let vm = item.rule == AreaReportRule.virtualMachines.id
+            #expect(item.action == (vm ? .trash : .report) && item.bytes >= AreaReportRule.minimum)
             let rule = try #require(rules.first { $0.id == item.rule })
-            await #expect(throws: Failure.self) { try await rule.revalidate(item, in: context) }
+            if vm && item.owner != "Podman" {
+                try await rule.revalidate(item, in: context)
+            } else {
+                await #expect(throws: Failure.self) { try await rule.revalidate(item, in: context) }
+            }
         }
     }
 

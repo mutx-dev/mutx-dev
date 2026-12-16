@@ -721,8 +721,7 @@ final class TidyModel {
     /// cleanup report opens afterwards. Moves to Trash can be undone with ⌘Z and from the banner.
     @discardableResult
     func apply(
-        _ findings: [TidyFinding], report: Bool = true, nuke: NukePlan? = nil, personal: SpaceReview? = nil,
-        created: Date? = nil
+        _ findings: [TidyFinding], report: Bool = true, nuke: NukePlan? = nil, created: Date? = nil
     ) async -> TidyRun? {
         guard !applying, !findings.isEmpty, findings.allSatisfy(\.actionable) else { return nil }
         dismissResult()
@@ -734,10 +733,7 @@ final class TidyModel {
         }
         let operation = Task {
             let context = await actions.context(bollard(), projectFolders())
-            if let personal {
-                return await personal.apply(
-                    Set(findings.map(\.id)), created: created ?? context.now, in: context, progress: update)
-            } else if let nuke {
+            if let nuke {
                 return await nuke.apply(
                     Set(findings.map(\.id)), measured: findings, in: context, progress: update)
             } else {
@@ -785,6 +781,20 @@ final class TidyModel {
         phase = nil
         progress = nil
         runningScope = nil
+    }
+
+    /// Deletes what the finished nuke moved to Trash. Undo is gone for these items afterwards.
+    func emptyTrash() async {
+        guard let run = cleanupRun?.report?.run, cleanupRun?.freed == nil, cleanupRun?.emptying == false else {
+            return
+        }
+        cleanupRun?.emptying = true
+        let result = await actions.journal.empty(run: run.id, now: .now)
+        cleanupRun?.emptying = false
+        cleanupRun?.freed = result.freed
+        cleanupRun?.left = result.left
+        if result.left == 0 { banner = nil }
+        await reloadJournal()
     }
 
     func closeResult() {

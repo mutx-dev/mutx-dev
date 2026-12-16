@@ -1,77 +1,44 @@
 import MUTXCore
 import SwiftUI
 
-/// The daily destinations stay in view. Less frequent tools also remain in the menu bar and shortcuts.
+/// Cleanup is the app. History and everything else sit behind two buttons, and other views lead back.
 struct DashboardBar: View {
     @Environment(CleanupSession.self) private var session
     @Environment(Monitor.self) private var monitor
     @Environment(TidyModel.self) private var tidy
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Namespace private var marker
 
-    private enum Destination: String, CaseIterable {
-        case cleanup = "Cleanup", storage = "Storage", activity = "Activity"
-    }
-
-    private var selection: Destination? {
-        switch session.section {
-        case .tidy where tidy.tab == .overview: .cleanup
-        case .tidy where tidy.tab == .activity: .activity
-        case .storage: .storage
-        default: nil
-        }
-    }
+    private var home: Bool { session.section == .tidy && tidy.tab == .overview }
 
     var body: some View {
-        ZStack {
-            HStack(spacing: 9) {
+        HStack(spacing: 9) {
+            Button {
+                show(.overview)
+            } label: {
                 MUTXSignature(size: 26)
-                Spacer(minLength: 10)
-                if let free = tidy.free, let total = tidy.capacity, total > 0 {
-                    Button {
-                        session.section = .storage
-                    } label: {
-                        Text("\(Readout.size(free)) free")
-                            .font(.system(size: 12, weight: .medium)).monospacedDigit()
-                            .foregroundStyle(free < total / 10 ? Ink.warning : Ink.muted)
-                            .padding(.horizontal, 6).frame(height: 27)
-                            .contentShape(Rectangle()).rowHover()
-                    }
-                    .buttonStyle(.plain)
-                    .help("\(Readout.size(total - free)) of \(Readout.size(total)) used · Open Storage")
-                }
-                refresh
-                tools
             }
-            .padding(.leading, 86).padding(.trailing, 27)
-            HStack(spacing: 2) {
-                ForEach(Destination.allCases, id: \.self) { item in
-                    let active = selection == item
-                    Button {
-                        switch item {
-                        case .cleanup: show(.overview)
-                        case .activity: show(.activity)
-                        case .storage: session.section = .storage
-                        }
-                    } label: {
-                        Text(item.rawValue)
-                            .font(.system(size: 13.5, weight: active ? .semibold : .medium))
-                            .foregroundStyle(active ? Color.primary : Ink.muted)
-                            .padding(.horizontal, 12).frame(height: 34)
-                            .overlay(alignment: .bottom) {
-                                if active {
-                                    SignalCut().fill(Ink.accent).frame(width: 21, height: 3)
-                                        .matchedGeometryEffect(id: "destination", in: marker)
-                                }
-                            }.contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(active ? .isSelected : [])
-                }
+            .buttonStyle(.plain).help("Cleanup")
+            if !home {
+                Button {
+                    show(.overview)
+                } label: {
+                    Label("Cleanup", systemImage: "chevron.left").font(.system(size: 13, weight: .medium))
+                        .padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle()).rowHover()
+                }.buttonStyle(.plain).foregroundStyle(Ink.orange).keyboardShortcut("[", modifiers: .command)
+                    .padding(.leading, 10)
             }
-            .padding(3)
-            .animation(reduceMotion ? nil : .snappy(duration: 0.22, extraBounce: 0), value: selection)
+            Spacer(minLength: 10)
+            if let free = tidy.free, let total = tidy.capacity, total > 0 {
+                Text("\(Readout.size(free)) free")
+                    .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(free < total / 10 ? Ink.warning : Ink.muted)
+                    .padding(.horizontal, 6)
+                    .help("\(Readout.size(total - free)) of \(Readout.size(total)) used")
+            }
+            refresh
+            ToolButton("History", "clock.arrow.circlepath") { show(.activity) }
+            more
         }
+        .padding(.leading, 86).padding(.trailing, 27)
         .frame(height: 65)
     }
 
@@ -111,8 +78,13 @@ struct DashboardBar: View {
         return "Refresh (⌘R)"
     }
 
-    private var tools: some View {
+    private var more: some View {
         Menu {
+            Button {
+                session.section = .storage
+            } label: {
+                Label("Storage", systemImage: "internaldrive")
+            }
             Button {
                 show(.worktrees)
             } label: {
@@ -143,15 +115,10 @@ struct DashboardBar: View {
             Divider()
             SettingsLink { Label("Settings…", systemImage: "gearshape") }
         } label: {
-            HStack(spacing: 6) {
-                Text("Tools").font(.system(size: 13, weight: .medium))
-                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
-            }
-            .foregroundStyle(selection == nil ? Ink.orange : Color.primary)
-            .padding(.horizontal, 9).frame(height: 28)
-            .contentShape(Rectangle()).rowHover()
+            Image(systemName: "ellipsis.circle").font(.system(size: 15, weight: .medium))
+                .foregroundStyle(Ink.muted).frame(width: 30, height: 28).contentShape(Rectangle()).rowHover()
         }
         .menuIndicator(.hidden).menuStyle(.borderlessButton).fixedSize()
-        .help("Worktrees, rules, usage, coverage and settings")
+        .help("Storage, worktrees, rules, usage, coverage and settings")
     }
 }

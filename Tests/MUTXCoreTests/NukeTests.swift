@@ -19,7 +19,7 @@ struct NukeTests {
             liveness: f.context().liveness, policy: policy ?? f.policy, projectFolders: [f.root])
     }
 
-    @Test func levelsAreNestedAndNeverIncludeReportsPersonalFilesOrUnknownRules() throws {
+    @Test func levelsAreNestedAndOnlyMOABIncludesPersonalFilesButNeverReportsOrUnknownRules() throws {
         let f = try TidyFixture()
         let examples: [(String, TidyAction)] = [
             ("node-compile-cache", .trash), ("npx-cache", .trash),
@@ -34,12 +34,14 @@ struct NukeTests {
         let scan = survey(items)
         var policy = f.policy
         let plans = NukeLevel.allCases.map { NukePlan(level: $0, survey: scan, policy: policy) }
-        // Sweep moves files and worktrees; Deep adds reviewed commands and screenshots. Old sessions start off.
+        // Sweep moves files and worktrees; Deep adds reviewed commands and screenshots; MOAB adds personal media.
+        // Old sessions start off.
         let deep = Array(items.prefix(7)) + [items[9], items[13], items[15]]
+        let moab = deep + [items[10]]
         #expect(Set(plans[0].findings.map(\.id)) == Set(items.prefix(7).map(\.id)))
         #expect(Set(plans[1].findings.map(\.id)) == Set(deep.map(\.id)))
-        #expect(Set(plans[2].findings.map(\.id)) == Set(deep.map(\.id)))
-        #expect(plans[2].bytes == Int64(deep.count) * 4096)
+        #expect(Set(plans[2].findings.map(\.id)) == Set(moab.map(\.id)))
+        #expect(plans[2].bytes == Int64(moab.count) * 4096)
         #expect(!plans[2].expired(at: scan.date.addingTimeInterval(14_400)))
         #expect(plans[2].expired(at: scan.date.addingTimeInterval(14_401)))
         policy.modes["node-compile-cache"] = .off
@@ -50,7 +52,7 @@ struct NukeTests {
         #expect(!normal.contains("personal-media"))
     }
 
-    @Test func shorterWaitsAndPinnedPathsStayInTheOneShotContext() throws {
+    @Test func oneScanServesEveryLevelAndOnlyMOABTakesWhatWasUsedThisHour() throws {
         let f = try TidyFixture()
         let folder = try f.folder("home/Projects/Keep")
         var policy = f.policy
@@ -58,13 +60,25 @@ struct NukeTests {
         policy.modes["abandoned-agent-worktrees"] = .off
         let original = context(f, policy: policy)
         let fresh = NukeLevel.moab.context(original, keeping: [folder])
-        #expect(fresh.policy.protects(folder))
-        #expect(fresh.policy.hours["idle-dependencies"] == 48)
-        #expect(fresh.policy.hours["idle-build-outputs"] == 1)
+        #expect(fresh.policy.protects(folder) && !original.policy.protects(folder))
+        #expect(fresh.policy.hours["idle-dependencies"] == 0 && fresh.policy.hours["personal-media"] == 0)
+        #expect(NukeLevel.sweep.context(original).policy.hours == fresh.policy.hours)
         #expect(fresh.policy.modes["abandoned-agent-worktrees"] == .off)
-        #expect(!original.policy.protects(folder))
         #expect(original.policy.hours["idle-build-outputs"] == nil)
-        #expect(NukeLevel.sweep.context(original).policy.hours["idle-build-outputs"] == 1)
+        let now = Date()
+        func used(_ name: String, _ seconds: TimeInterval) throws -> TidyFinding {
+            let url = try f.file("home/\(name)")
+            return TidyFinding(
+                rule: "npx-cache", path: url.path, title: name, detail: "Fixture.", bytes: 4096,
+                lastActivity: now.addingTimeInterval(-seconds), owner: "Test", action: .trash,
+                fingerprint: try Fingerprint.of(url))
+        }
+        let recent = try used("recent", 600)
+        let old = try used("old", 7200)
+        let scan = survey([recent, old], at: now)
+        #expect(NukePlan(level: .sweep, survey: scan, policy: policy).findings == [old])
+        #expect(NukePlan(level: .deep, survey: scan, policy: policy).findings == [old])
+        #expect(Set(NukePlan(level: .moab, survey: scan, policy: policy).findings) == [recent, old])
     }
 
     @Test func changingScopeOrApprovingHiddenItemsCannotMoveAnything() async throws {

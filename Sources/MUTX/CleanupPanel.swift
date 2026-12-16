@@ -60,6 +60,8 @@ struct CleanupPreview: Sendable {
             case "app-caches": (title, icon) = ("Agent app caches", "square.stack.3d.up")
             case "electron-app-caches": (title, icon) = ("Electron app caches", "app.dashed")
             case "temporary-tool-folders": (title, icon) = ("Temporary tool folders", "hourglass")
+            case "personal-media": (title, icon) = ("Music, movies and downloads", "film")
+            case "personal-apps": (title, icon) = ("Large apps", "app")
             case "agent-app-logs", "agent-logs", "dev-tool-logs":
                 (title, icon) = (TidyEngine.rule(id)?.title ?? "Old logs", "doc.text")
             default:
@@ -88,8 +90,6 @@ struct CleanupPreview: Sendable {
 struct CleanupPanel: View {
     private struct Scan: Equatable {
         let revision: UInt64
-        let level: NukeLevel
-        let folders: [URL]
         let roots: [URL]
         let keeping: [URL]
         let waiting: Bool
@@ -98,29 +98,49 @@ struct CleanupPanel: View {
 
     @Environment(TidyModel.self) private var tidy
     @Environment(CleanupSession.self) private var session
-    @State private var preview: CleanupPreview?
-    @State private var inventory: DeveloperInventory?
-    @State private var verification = DeveloperInventory.Verification()
-    @State private var folders = [URL]()
+    /// One MOAB-wide scan. Each level is a filter over it, so switching levels never scans again.
+    @State private var previews = [NukeLevel: CleanupPreview]()
+    private var preview: CleanupPreview? { previews[tidy.intensity] }
     @State private var preparing = false
     @State private var preparedScan: Scan?
     @State private var progress: SurveyProgress?
-    @State private var verifying = false
-    @State private var personal = false
-    @State private var reviewing: ReviewRequest?
-    @State private var issuesExpanded = false
-    @State private var showAll = false
+    /// Everything is in by default. People only ever take things out.
+    @State private var excluded = Set<String>()
+    @State private var expanded: String?
+    @State private var confirming = false
 
     private var scan: Scan {
         Scan(
-            revision: tidy.revision, level: tidy.intensity,
-            folders: folders, roots: session.roots, keeping: session.pinnedFolders,
-            waiting: tidy.applying,
-            refresh: tidy.cleanupRefresh)
+            revision: tidy.revision, roots: session.roots,
+            keeping: session.pinnedFolders,
+            waiting: tidy.applying, refresh: tidy.cleanupRefresh)
     }
 
     private var plan: NukePlan? {
         preparedScan == scan ? preview?.plan : nil
+    }
+
+    private var chosen: [TidyFinding] {
+        plan?.findings.filter { !excluded.contains($0.id) } ?? []
+    }
+
+    /// Simulators, Docker data and Git's worktree records are deleted by their own tools, so Undo can't bring them back.
+    private var permanent: Int {
+        chosen.count { $0.action.kind == .command || $0.action.kind == .pruneWorktrees }
+    }
+
+    private var confirmation: String {
+        let personal = chosen.filter { $0.rule.hasPrefix("personal-") }.reduce(Int64(0)) { $0 &+ $1.bytes }
+        var lines = ["Anything in use or changed since the scan stays put."]
+        if personal > 0 {
+            lines.append("This includes \(Readout.size(personal)) of your music, movies, downloads and apps.")
+        }
+        lines.append(
+            permanent == 0
+                ? "Put things back from History."
+                : "\(permanent.formatted()) \(permanent == 1 ? "item" : "items"), such as simulators and Docker data, can’t be put back. Everything else can, from History."
+        )
+        return lines.joined(separator: " ")
     }
 
     private var loading: Bool {
@@ -131,228 +151,221 @@ struct CleanupPanel: View {
         preview?.census.complete == false || preview?.census.bollardProblem != nil || plan?.expired() == true
     }
 
-    private var scanProgress: SurveyProgress? {
-        progress
-    }
-
     private var scanTitle: String {
-        if tidy.applying { return "Rechecking selected items" }
-        if let status = scanProgress { return status.checking }
-        return "Finding projects and generated files"
+        if tidy.applying { return "Moving to Trash" }
+        if let status = progress { return status.checking }
+        return "Finding everything you can clear"
     }
 
     var body: some View {
         @Bindable var tidy = tidy
-        let scan = scan
-        let empty = plan?.findings.isEmpty != false
-        let rescan = requiresRefresh || empty
-        let sweeping = tidy.intensity == .sweep
+        let chosen = chosen
+        let bytes = chosen.reduce(Int64.zero) { $0 &+ $1.bytes }
+        let rescan = requiresRefresh || plan?.findings.isEmpty != false
         VStack(alignment: .leading, spacing: 16) {
             NukeDial(
-                level: $tidy.intensity, plan: plan, busy: loading || tidy.applying,
-                progress: scanProgress, status: scanTitle, hint: hint, button: button,
-                disabled: loading || tidy.applying || (rescan && tidy.busy) || tidy.policyProblem != nil,
+                level: $tidy.intensity, plan: plan, count: chosen.count, bytes: bytes,
+                busy: loading || tidy.applying, progress: progress, status: scanTitle, hint: hint,
+                button: button(chosen.count, bytes),
+                disabled: loading || tidy.applying || (rescan && tidy.busy) || tidy.policyProblem != nil
+                    || (!rescan && chosen.isEmpty),
                 rescan: rescan,
                 partial: preview.map {
                     !$0.census.complete || $0.census.bollardProblem != nil || !$0.problems.isEmpty
-                } ?? false,
-                review: {
-                    guard let plan, !requiresRefresh else { return }
-                    reviewing = ReviewRequest(
-                        title: "Review \(plan.level.name)", findings: plan.findings, nuke: plan)
-                }
+                } ?? false
             ) {
                 guard let plan, !rescan, !plan.expired(), preview?.census.complete == true else {
                     tidy.refreshTab(); return
                 }
-                if sweeping {
-                    Task { await tidy.apply(plan.findings, nuke: plan) }
+                if plan.level == .sweep {
+                    Task { await tidy.apply(chosen, nuke: plan) }
                 } else {
-                    reviewing = ReviewRequest(
-                        title: "Review \(plan.level.name)", findings: plan.findings, nuke: plan)
+                    confirming = true
                 }
             }
-            DeveloperScope(
-                folders: $folders, inventory: inventory, verification: verification, verifying: $verifying,
-                personal: $personal)
-            if let preview, let plan {
-                if !preview.census.complete || preview.census.bollardProblem != nil || !preview.problems.isEmpty
-                {
-                    scanIssues(preview)
-                }
-                contents(preview, plan)
+            if let preview, let plan { contents(preview, plan) }
+        }
+        .confirmationDialog(
+            "Nuke \(Readout.size(bytes))?", isPresented: $confirming, titleVisibility: .visible
+        ) {
+            Button("Nuke \(chosen.count.formatted()) items", role: .destructive) {
+                guard let plan else { return }
+                Task { await tidy.apply(chosen, nuke: plan) }
             }
+        } message: {
+            Text(confirmation)
         }
-        .onChange(of: tidy.intensity) {
-            showAll = false; issuesExpanded = false
-        }
+        .onChange(of: tidy.intensity) { expanded = nil }
         .task(id: scan) {
             progress = nil
             preparedScan = nil
-            preview = nil
-            inventory = nil
-            verification = .init()
+            previews = [:]
+            excluded = []
             guard !scan.waiting, !tidy.applying else { preparing = false; return }
             preparing = true
-            let policy = tidy.policy
             let context = await tidy.actions.context(tidy.bollard(), scan.roots)
             guard !Task.isCancelled else { return }
-            let result = await scan.level.survey(context, folders: scan.folders, keeping: scan.keeping) {
-                value in
+            let result = await NukeLevel.moab.survey(context, keeping: scan.keeping) { value in
                 guard !Task.isCancelled else { return }
                 await MainActor.run {
                     if !Task.isCancelled { progress = value }
                 }
             }
             guard !Task.isCancelled else { return }
-            let next = await CleanupPreview.build(
-                scan.level, survey: result.survey, policy: policy, roots: scan.roots, keeping: scan.keeping,
-                inventory: result)
+            // Build every level's list now, so switching levels never waits.
+            let policy = tidy.policy
+            let built = await withTaskGroup(of: CleanupPreview.self) { group in
+                for level in NukeLevel.allCases {
+                    group.addTask {
+                        await CleanupPreview.build(
+                            level, survey: result.survey, policy: policy, roots: scan.roots,
+                            keeping: scan.keeping,
+                            inventory: result)
+                    }
+                }
+                var all = [NukeLevel: CleanupPreview]()
+                for await preview in group { all[preview.plan.level] = preview }
+                return all
+            }
             guard !Task.isCancelled else { return }
-            inventory = result
-            preview = next
+            previews = built
             preparedScan = scan
             preparing = false
         }
-        .sheet(item: $reviewing) { TidyReview(request: $0) }
-        .sheet(isPresented: $personal) { PersonalReview() }
-        .sheet(isPresented: $verifying) {
-            if let inventory {
-                ProjectVerification(inventory: inventory, initial: verification) { proof in
-                    let next = await CleanupPreview.build(
-                        scan.level, survey: inventory.survey, policy: tidy.policy,
-                        roots: scan.roots, inventory: inventory, verification: proof)
-                    guard self.inventory?.survey.date == inventory.survey.date, !Task.isCancelled else {
-                        return
-                    }
-                    verification = proof
-                    preview = next
-                }
-            }
-        }
-        .onChange(of: scan) { verifying = false }
     }
 
-    private var button: String {
-        if tidy.applying { return "Rechecking…" }
+    private func button(_ count: Int, _ bytes: Int64) -> String {
+        if tidy.applying { return "Moving…" }
         if loading { return "Scanning…" }
-        if requiresRefresh { return "Refresh preview" }
+        if requiresRefresh { return "Scan again" }
         guard let plan else { return "Scan my Mac" }
         if plan.findings.isEmpty { return "Scan again" }
-        let count = plan.findings.count
-        let amount = "\(count.formatted()) \(count == 1 ? "item" : "items")"
-        return tidy.intensity == .sweep ? "Nuke \(amount)" : "Review \(amount)…"
+        if count == 0 { return "Nothing selected" }
+        return "Nuke \(bytes > 0 ? Readout.size(bytes) : "\(count.formatted()) items")"
     }
 
     private var hint: String {
         if tidy.policyProblem != nil { return "Resolve the settings error first." }
-        if tidy.applying { return "Items that changed will stay in place." }
+        if tidy.applying { return "Anything that changed stays in place." }
         if loading {
-            if let progress = scanProgress {
-                return "\(progress.completed) of \(progress.total) rules scanned"
-            }
-            return "Local files only · GitHub verification is optional."
+            if let progress { return "\(progress.completed) of \(progress.total) areas scanned" }
+            return "Scanning moves nothing."
         }
-        if plan?.expired() == true { return "This preview is over four hours old." }
-        if preview?.census.bollardProblem != nil { return "Bollard unavailable. Reconnect before cleaning." }
-        if preview?.census.complete == false { return "Process check incomplete. All items stay put." }
-        guard let plan else { return "Scanning leaves your files in place." }
-        if plan.findings.isEmpty { return "Nothing was moved." }
-        return tidy.intensity == .sweep
-            ? "Moves to Trash immediately. Undo in Activity." : "Nothing moves until you confirm."
-    }
-
-    @ViewBuilder private func scanIssues(_ preview: CleanupPreview) -> some View {
-        DisclosureGroup(isExpanded: $issuesExpanded) {
-            VStack(alignment: .leading, spacing: 5) {
-                if !preview.census.complete {
-                    Text("MUTX couldn’t check every active process. Refresh before cleaning.")
-                }
-                if let problem = preview.census.bollardProblem {
-                    Text(problem).textSelection(.enabled)
-                    Text("Open Bollard, or turn off the connection in Settings → Monitoring. Then refresh.")
-                }
-                ForEach(preview.problems.indices, id: \.self) { i in
-                    Text(preview.problems[i]).textSelection(.enabled)
-                }
-            }.foregroundStyle(Ink.muted).frame(maxWidth: .infinity, alignment: .leading).padding(.top, 5)
-        } label: {
-            Label(
-                preview.census.bollardProblem != nil
-                    ? "Bollard couldn’t check active folders"
-                    : preview.census.complete ? "Some folders were skipped" : "Activity scan incomplete",
-                systemImage: "exclamationmark.triangle"
-            ).foregroundStyle(Ink.warning)
-        }.font(.system(size: 12))
+        if plan?.expired() == true { return "This scan is over four hours old." }
+        if preview?.census.bollardProblem != nil {
+            return "Bollard is unavailable. Reconnect, then scan again."
+        }
+        if preview?.census.complete == false { return "MUTX couldn’t check running apps. Scan again." }
+        guard let plan else { return "Scanning moves nothing." }
+        if plan.findings.isEmpty { return "Nothing to clear." }
+        if permanent > 0 { return "Simulators and Docker data are deleted. Everything else goes to the Trash." }
+        return "Everything goes to the Trash. Put it back from History."
     }
 
     private func contents(_ preview: CleanupPreview, _ plan: NukePlan) -> some View {
-        let groups = preview.categories
-        let overflow = groups.dropFirst(groups.count > 4 ? 3 : groups.count)
-        let shown = showAll || overflow.isEmpty ? groups : Array(groups.prefix(3))
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             if preview.categories.isEmpty {
-                HStack(spacing: 12) {
-                    if plan.level == .moab {
-                        Text("Protected, active and unverified files stay where they are.")
-                    } else {
-                        let next = plan.level == .sweep ? NukeLevel.deep : .moab
+                if plan.level != .moab {
+                    let next = plan.level == .sweep ? NukeLevel.deep : .moab
+                    HStack(spacing: 12) {
                         LevelGlyph(level: next).foregroundStyle(Ink.orange).accessibilityHidden(true)
-                        Text(
-                            next == .deep
-                                ? "Deep also clears simulators, Docker, old Xcode and old sessions."
-                                : "MOAB also clears local models, virtual machines and device backups.")
+                        Text(next.explanation)
                         Spacer(minLength: 10)
                         Button("Try \(next.name)") { tidy.intensity = next }
                             .buttonStyle(.plain).foregroundStyle(Ink.orange).fontWeight(.medium)
                     }
+                    .font(.system(size: 13)).foregroundStyle(Ink.muted)
+                    .padding(.horizontal, 4).frame(minHeight: 32)
                 }
-                .font(.system(size: 13)).foregroundStyle(Ink.muted)
-                .padding(.horizontal, 4).frame(minHeight: 32)
             } else {
-                HStack(spacing: 12) {
-                    Text("Included").font(.system(size: 15, weight: .semibold)).tracking(-0.2)
-                    if showAll && !overflow.isEmpty {
-                        Button("Show less") { showAll = false }.buttonStyle(.plain).foregroundStyle(Ink.muted)
-                    }
-                    Spacer()
-                }.padding(.bottom, 10).padding(.top, 6)
                 Line()
-                let total = plan.bytes
-                ForEach(shown) { group in
-                    Button {
-                        reviewing = ReviewRequest(title: group.title, findings: group.items, nuke: plan)
-                    } label: {
-                        CleanupRow(group: group, total: total)
-                    }.buttonStyle(.plain).disabled(tidy.applying || requiresRefresh)
+                ForEach(preview.categories) { group in
+                    let ids = group.items.map(\.id)
+                    let left = ids.filter { !excluded.contains($0) }.count
+                    CleanupRow(
+                        group: group, included: left, expanded: expanded == group.id,
+                        toggle: {
+                            if left == 0 { excluded.subtract(ids) } else { excluded.formUnion(ids) }
+                        },
+                        open: { expanded = expanded == group.id ? nil : group.id }
+                    ).disabled(tidy.applying)
+                    if expanded == group.id {
+                        CleanupItems(
+                            items: group.items, byFolder: group.id == "personal-media", excluded: $excluded
+                        ).disabled(tidy.applying)
+                    }
                     Line()
-                }
-                if !overflow.isEmpty && !showAll {
-                    let bytes = overflow.reduce(Int64.zero) { $0 &+ $1.bytes }
-                    let remaining = overflow.reduce(0) { $0 + $1.items.count }
-                    Button {
-                        showAll = true
-                    } label: {
-                        HStack(spacing: 11) {
-                            Image(systemName: "ellipsis").frame(width: 22)
-                            Text("\(overflow.count) more categories").fontWeight(.medium)
-                            Text("\(remaining.formatted()) items").font(.system(size: 12))
-                            Spacer()
-                            Text(Readout.size(bytes)).fontWeight(.semibold)
-                            Image(systemName: "chevron.down").font(.system(size: 11, weight: .semibold))
-                        }.monospacedDigit().foregroundStyle(Ink.muted).padding(.horizontal, 6)
-                            .frame(height: 47).contentShape(Rectangle())
-                    }.buttonStyle(.plain).accessibilityHint("Show all categories")
-                    Line()
-                }
-                if total > 0 {
-                    Text("Empty Trash to free space. Shared files may free less than shown.")
-                        .font(.system(size: 12)).foregroundStyle(Ink.muted).padding(.top, 11)
                 }
             }
         }
     }
+}
 
+/// The largest items of one category, each with its own switch. Media files are listed by folder, so an album or a
+/// season is one line.
+private struct CleanupItems: View {
+    private struct Row: Identifiable {
+        let id: String
+        let title: String
+        let detail: String
+        let bytes: Int64
+        let ids: [String]
+    }
+
+    let items: [TidyFinding]
+    let byFolder: Bool
+    @Binding var excluded: Set<String>
+    private let limit = 200
+
+    private var rows: [Row] {
+        guard byFolder else {
+            return items.map {
+                Row(
+                    id: $0.id, title: $0.title, detail: $0.url?.shortPath ?? $0.detail, bytes: $0.bytes,
+                    ids: [$0.id])
+            }
+        }
+        let folders = Dictionary(grouping: items) { $0.url?.deletingLastPathComponent().path ?? $0.id }
+        return folders.map { path, files in
+            let folder = URL(filePath: path)
+            return Row(
+                id: path,
+                title: files.count == 1 ? files[0].title : "\(folder.lastPathComponent) · \(files.count) files",
+                detail: files.count == 1 ? (files[0].url?.shortPath ?? path) : folder.shortPath,
+                bytes: files.reduce(0) { $0 &+ $1.bytes }, ids: files.map(\.id))
+        }.sorted { $0.bytes == $1.bytes ? $0.id < $1.id : $0.bytes > $1.bytes }
+    }
+
+    var body: some View {
+        let rows = rows
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(rows.prefix(limit)) { row in
+                Toggle(
+                    isOn: Binding(
+                        get: { row.ids.contains { !excluded.contains($0) } },
+                        set: { on in
+                            if on { excluded.subtract(row.ids) } else { excluded.formUnion(row.ids) }
+                        })
+                ) {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(row.title).font(.system(size: 13)).lineLimit(1)
+                            Text(row.detail).font(.system(size: 11))
+                                .foregroundStyle(Ink.muted).lineLimit(1).truncationMode(.middle)
+                        }
+                        Spacer(minLength: 10)
+                        Text(Readout.size(row.bytes)).font(.system(size: 12, weight: .medium)).monospacedDigit()
+                    }
+                }
+                .toggleStyle(.checkbox).padding(.leading, 39).padding(.trailing, 30).frame(minHeight: 34)
+            }
+            if rows.count > limit {
+                Text("\((rows.count - limit).formatted()) smaller items follow the category switch.")
+                    .font(.system(size: 11)).foregroundStyle(Ink.muted).padding(.leading, 39).frame(
+                        minHeight: 28)
+            }
+        }.padding(.bottom, 6)
+    }
 }
 
 /// A shared icon vocabulary ties the overview to the same groups in review.
@@ -371,40 +384,41 @@ struct CleanupIcon: View {
 
 private struct CleanupRow: View {
     let group: CleanupPreview.Category
-    let total: Int64
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let included: Int
+    let expanded: Bool
+    let toggle: () -> Void
+    let open: () -> Void
     @State private var hovered = false
 
     var body: some View {
         HStack(spacing: 13) {
-            Image(systemName: group.icon).font(.system(size: 15, weight: .medium))
-                .foregroundStyle(hovered ? Ink.orange : Ink.muted).frame(width: 20)
-                .accessibilityHidden(true)
-            Text(group.title).font(.system(size: 14, weight: .medium)).lineLimit(1)
-                .layoutPriority(1)
-            Text("\(group.items.count.formatted()) \(group.items.count == 1 ? "item" : "items")")
-                .font(.system(size: 12)).foregroundStyle(Ink.muted)
-            Spacer(minLength: 10)
-            if total > 0 {
-                let fraction = Double(group.bytes) / Double(total)
-                ShareBar(fraction: fraction, tint: Ink.accent.opacity(hovered ? 1 : 0.88))
-                    .frame(width: 85)
-                    .help(fraction.formatted(.percent.precision(.fractionLength(0...1))) + " of this cleanup")
-                    .accessibilityHidden(true)
-            }
-            Text(Readout.size(group.bytes)).font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(group.bytes > 0 ? Color.primary : Ink.muted)
-                .frame(width: 88, alignment: .trailing)
-            Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(hovered ? Ink.orange : Ink.faint)
-                .offset(x: hovered && !reduceMotion ? 2 : 0)
+            Toggle(
+                "Include \(group.title)",
+                isOn: Binding(get: { included > 0 }, set: { _ in toggle() })
+            ).labelsHidden().toggleStyle(.switch).controlSize(.mini)
+            Button(action: open) {
+                HStack(spacing: 13) {
+                    Image(systemName: group.icon).font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(hovered ? Ink.orange : Ink.muted).frame(width: 20)
+                        .accessibilityHidden(true)
+                    Text(group.title).font(.system(size: 14, weight: .medium)).lineLimit(1).layoutPriority(1)
+                    Text(
+                        included == group.items.count
+                            ? "\(group.items.count.formatted()) \(group.items.count == 1 ? "item" : "items")"
+                            : "\(included.formatted()) of \(group.items.count.formatted())"
+                    ).font(.system(size: 12)).foregroundStyle(Ink.muted)
+                    Spacer(minLength: 10)
+                    Text(Readout.size(group.bytes)).font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(included > 0 ? Color.primary : Ink.muted)
+                        .frame(width: 88, alignment: .trailing)
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(hovered ? Ink.orange : Ink.faint).frame(width: 12)
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain).help(group.detail).accessibilityHint(group.detail)
         }
         .monospacedDigit().padding(.horizontal, 6).frame(height: 47)
-        .help(group.detail).accessibilityHint(group.detail)
-        .contentShape(Rectangle())
         .background(hovered ? Color.primary.opacity(0.04) : .clear, in: .rect(cornerRadius: 9))
         .onHover { hovered = $0 }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: hovered)
-        .accessibilityElement(children: .combine)
     }
 }

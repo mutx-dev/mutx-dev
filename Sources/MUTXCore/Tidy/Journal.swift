@@ -309,31 +309,6 @@ package actor TidyJournal {
         )
     {
         guard graceHours > 0 else { return (0, 0) }
-        // Trash can rename an item, and new files can arrive without changing the folder's inode.
-        func safeToPurge(_ path: String, original: String, identity: Identity) -> Bool {
-            let target = URL(filePath: path)
-            guard !Task.isCancelled, path.hasPrefix("/"), !path.utf8.contains(0),
-                !original.split(separator: "/").contains(where: { TidyPolicy.keeps(String($0)) }),
-                !TidyPolicy.keeps(target.lastPathComponent),
-                let (fd, _) = try? openRoot(target.deletingLastPathComponent())
-            else { return false }
-            defer { close(fd) }
-            guard Self.matches(fd, target.lastPathComponent, identity, purging: true),
-                !SystemKeep.marked(above: path)
-            else {
-                return false
-            }
-            if PythonEnvironment.isNamed((original as NSString).lastPathComponent),
-                !PythonEnvironment.isStandard(target)
-            {
-                return false
-            }
-            let walk = TreeWalk.walk(target, limit: 5_000_000, deadline: Date().addingTimeInterval(30))
-            guard walk.complete, !walk.dataless, !walk.kept, !Task.isCancelled,
-                let seconds = walk.newestSeconds
-            else { return false }
-            return identity.covers(seconds, walk.newestNanoseconds)
-        }
         refresh()
         var purged = 0
         var bytes: Int64 = 0
@@ -372,6 +347,65 @@ package actor TidyJournal {
             bytes &+= item.entry.promised
         }
         return (purged, bytes)
+    }
+
+    // Trash can rename an item, and new files can arrive without changing the folder's inode.
+    private func safeToPurge(_ path: String, original: String, identity: Identity) -> Bool {
+        let target = URL(filePath: path)
+        guard !Task.isCancelled, path.hasPrefix("/"), !path.utf8.contains(0),
+            !original.split(separator: "/").contains(where: { TidyPolicy.keeps(String($0)) }),
+            !TidyPolicy.keeps(target.lastPathComponent),
+            let (fd, _) = try? openRoot(target.deletingLastPathComponent())
+        else { return false }
+        defer { close(fd) }
+        guard Self.matches(fd, target.lastPathComponent, identity, purging: true),
+            !SystemKeep.marked(above: path)
+        else {
+            return false
+        }
+        if PythonEnvironment.isNamed((original as NSString).lastPathComponent),
+            !PythonEnvironment.isStandard(target)
+        {
+            return false
+        }
+        let walk = TreeWalk.walk(target, limit: 5_000_000, deadline: Date().addingTimeInterval(30))
+        guard walk.complete, !walk.dataless, !walk.kept, !Task.isCancelled,
+            let seconds = walk.newestSeconds
+        else { return false }
+        return identity.covers(seconds, walk.newestNanoseconds)
+    }
+
+    /// Permanently removes what one run moved to Trash, so the space comes back now. Each item goes only while it is
+    /// still the one MUTX moved and nothing inside changed; anything else stays and can still be put back. Held system items keep their grace period.
+    package func empty(run: String, now: Date) -> (items: Int, freed: Int64, left: Int) {
+        refresh()
+        var count = 0
+        var bytes: Int64 = 0
+        for id in itemIDs {
+            guard !Task.isCancelled else { break }
+            guard let item = items[id], item.entry.run == run, item.entry.state == .trashed, !item.held,
+                let trashed = item.entry.trashed, let identity = item.identity,
+                safeToPurge(trashed, original: item.entry.original, identity: identity)
+            else { continue }
+            if let admin = item.admin, let path = admin.trashed {
+                guard let identity = admin.identity,
+                    safeToPurge(path, original: admin.original, identity: identity)
+                else { continue }
+            }
+            guard Self.remove(URL(filePath: trashed), identity) else { continue }
+            if let admin = item.admin, let path = admin.trashed, let identity = admin.identity {
+                _ = Self.remove(URL(filePath: path), identity)
+            }
+            guard (try? append(Line(change: Change(id: id, state: .purged, date: now)))) != nil else {
+                continue
+            }
+            count += 1
+            bytes &+= item.entry.promised
+        }
+        let left = itemIDs.count {
+            items[$0].map { $0.entry.run == run && $0.entry.state == .trashed } ?? false
+        }
+        return (count, bytes, left)
     }
 
     /// Deletes `target` only while it is still the item MUTX moved there.

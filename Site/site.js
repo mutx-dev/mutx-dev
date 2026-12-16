@@ -174,10 +174,10 @@ const deep = [
   { title: 'Finished worktree', icon: 'branch', mb: 1720, path: '~/.codex/worktrees/a1b2/Orbit', detail: 'Merged changes, clean working tree and no active processes.' }
 ]
 const levels = {
-  sweep: { name: 'Sweep', power: 1, title: 'Clear everyday clutter', detail: 'Caches, logs and temporary files.', items: sweep },
-  deep: { name: 'Deep', power: 2, title: 'Clear old builds', detail: 'Adds idle builds, browser caches and finished worktrees.', items: deep },
+  sweep: { name: 'Sweep', power: 1, title: 'Clear builds and clutter', detail: 'Caches, logs, build output and agent worktrees.', items: sweep },
+  deep: { name: 'Deep', power: 2, title: 'Clear developer tools', detail: 'Also simulators, Docker, old Xcode, archives and old sessions.', items: deep },
   moab: {
-    name: 'MOAB', power: 3, title: 'Clean up dev folders', detail: 'More generated files and idle worktrees. Verify whole projects separately.',
+    name: 'MOAB', power: 3, title: 'Clear everything', detail: 'Also music, movies, downloads, apps, models, VMs and backups.',
     items: [
       ...deep,
       { title: 'Project artifacts', icon: 'folder', mb: 20440, path: '~/Developer/Atlas/target', detail: 'Rust build output. Cargo can rebuild it from source.' },
