@@ -524,6 +524,125 @@ struct TidyModelTests {
         model.forgetCorrections(of: "scratch")
         #expect(model.policy.corrections.isEmpty)
     }
+
+    @Test func aCheckInProgressLeavesTidyAvailableAndTheTidyStopsIt() async throws {
+        let fixture = try TidyFixture()
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let moved = try fixture.file("home/scratch/a.log", "a")
+        let changed = try fixture.file("home/scratch/b.log", "b")
+        let findings = [
+            try fixture.finding(moved, rule: "scratch"), try fixture.finding(changed, rule: "scratch"),
+        ]
+        let model = model(fixture, rules: [StubRule(id: "scratch")], defaults: defaults)
+        defer { model.stop() }
+        let (events, signal) = AsyncStream<String>.makeStream()
+        var received = events.makeAsyncIterator()
+        let checks = OSAllocatedUnfairLock(initialState: 0)
+        model.actions.survey = { context, _, _ in
+            let number = checks.withLock { count in
+                count += 1
+                return count
+            }
+            if number == 2 {
+                signal.yield("checking")
+                do { try await Task.sleep(for: .seconds(60)) } catch { signal.yield("stopped") }
+                // Had this landed, the moved item would still show and the changed one would be gone.
+                let stale = TidySurvey.Outcome(
+                    rule: "scratch", findings: [findings[0]], problem: nil, seconds: 0)
+                return TidySurvey(date: context.now, outcomes: [stale], liveness: context.liveness.summary)
+            }
+            let present = findings.filter { FileManager.default.fileExists(atPath: $0.path ?? "") }
+            let outcome = TidySurvey.Outcome(rule: "scratch", findings: present, problem: nil, seconds: 0)
+            return TidySurvey(date: context.now, outcomes: [outcome], liveness: context.liveness.summary)
+        }
+        typealias State = (applying: Bool, reviewable: Bool, phase: String?)
+        let during = OSAllocatedUnfairLock<State?>(initialState: nil)
+        let apply = model.actions.apply
+        model.actions.apply = { plan, context in
+            let state = await MainActor.run {
+                (applying: model.applying, reviewable: model.canReviewSurvey, phase: model.phase)
+            }
+            during.withLock { $0 = state }
+            return await apply(plan, context)
+        }
+        model.refresh()
+        await model.settled()
+        #expect(model.canReviewSurvey && model.survey?.findings.count == 2)
+
+        // The half-hourly re-check starts. Tidy Now, the menu bar's Tidy and Review's Tidy follow `applying`
+        // and `canReviewSurvey`, so they stay enabled while it runs.
+        model.refresh()
+        #expect(await received.next() == "checking")
+        #expect(model.busy && model.phase != nil)
+        #expect(!model.applying && model.canReviewSurvey)
+
+        // One item changes after it was found. The tidy re-checks it and leaves it in place.
+        try Data("written since".utf8).write(to: changed)
+        let run = try #require(await model.apply(findings, report: false))
+        #expect(await received.next() == "stopped")
+        let state = try #require(during.withLock { $0 })
+        #expect(state.applying && !state.reviewable && state.phase == nil)
+        #expect(run.entries.map(\.original) == [moved.path])
+        #expect(run.skipped.map(\.finding) == [findings[1].id])
+        #expect(!FileManager.default.fileExists(atPath: moved.path))
+        #expect(try String(contentsOf: changed, encoding: .utf8) == "written since")
+
+        // The stopped check's result never lands; the check that follows the tidy does.
+        await model.settled()
+        #expect(!model.busy && model.canReviewSurvey)
+        #expect(model.survey?.findings.map(\.path) == [changed.path])
+        #expect(checks.withLock { $0 } == 3)
+        signal.finish()
+    }
+
+    @Test func puttingBackDuringACheckStopsTheCheckFirst() async throws {
+        let fixture = try TidyFixture()
+        let suite = "mutx-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let item = try fixture.file("home/scratch/a.log", "a")
+        let model = model(fixture, rules: [StubRule(id: "scratch")], defaults: defaults)
+        defer { model.stop() }
+        let run = try #require(await model.apply([try fixture.finding(item, rule: "scratch")], report: false))
+        await model.settled()
+
+        let (events, signal) = AsyncStream<String>.makeStream()
+        var received = events.makeAsyncIterator()
+        let blocked = OSAllocatedUnfairLock(initialState: false)
+        model.actions.survey = { context, _, _ in
+            let first = blocked.withLock { started in
+                defer { started = true }
+                return !started
+            }
+            if first {
+                signal.yield("checking")
+                do { try await Task.sleep(for: .seconds(60)) } catch { signal.yield("stopped") }
+            }
+            return TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
+        }
+        let during = OSAllocatedUnfairLock<(applying: Bool, phase: String?)?>(initialState: nil)
+        let restore = model.actions.restore
+        model.actions.restore = { entries in
+            let state = await MainActor.run { (applying: model.applying, phase: model.phase) }
+            during.withLock { $0 = state }
+            return await restore(entries)
+        }
+        model.refresh()
+        #expect(await received.next() == "checking")
+        #expect(model.busy && !model.applying)
+
+        await model.restore(run.entries)
+        // The check was stopped before anything moved, so it couldn't land figures from before the put back.
+        let state = try #require(during.withLock { $0 })
+        #expect(state.applying && state.phase == nil)
+        #expect(await received.next() == "stopped")
+        #expect(try String(contentsOf: item, encoding: .utf8) == "a")
+        await model.settled()
+        #expect(!model.busy && !model.applying)
+        signal.finish()
+    }
 }
 
 struct TidyOverviewTests {

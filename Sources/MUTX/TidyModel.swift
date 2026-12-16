@@ -737,11 +737,7 @@ final class TidyModel {
         dismissResult()
         if let nuke { cleanupRun = CleanupRunState(level: nuke.level, count: findings.count) }
         applying = true
-        ticket += 1
-        task?.cancel()
-        phase = nil
-        progress = nil
-        runningScope = nil
+        stopCheck()
         let update: MoveProgress = { completed, total in
             await self.recordProgress(completed, total)
         }
@@ -789,6 +785,17 @@ final class TidyModel {
         return run
     }
 
+    /// Tidying, putting back and redoing re-check every item themselves, so a check in progress never blocks them.
+    /// It is stopped instead: its figures would date from before the move, and they would land while the move runs.
+    /// Each of these starts a fresh check when it ends.
+    private func stopCheck() {
+        ticket += 1
+        task?.cancel()
+        phase = nil
+        progress = nil
+        runningScope = nil
+    }
+
     func closeResult() {
         guard cleanupRun?.report != nil else { return }
         dismissResult()
@@ -833,6 +840,7 @@ final class TidyModel {
         guard !applying, !entries.isEmpty else { return }
         dismissResult()
         applying = true
+        stopCheck()
         let before = policy
         let failures = await actions.restore(entries)
         applying = false
@@ -910,6 +918,7 @@ final class TidyModel {
             return
         }
         applying = true
+        stopCheck()
         let context = await actions.context(bollard(), projectFolders())
         let run = await actions.redo(token.entries, context)
         applying = false
