@@ -341,6 +341,9 @@ package struct TidyEntry: Codable, Sendable, Identifiable, Hashable {
 
     /// What this entry promised to free.
     package var promised: Int64 { freeable ?? bytes }
+    /// What it counts toward the space cleanups gave back: nothing once put back, or while MUTX couldn't finish
+    /// deleting it. Every total of reclaimed space goes through this.
+    package var reclaimed: Int64 { [.restored, .retained].contains(state) ? 0 : promised }
 }
 
 package struct TidyRun: Codable, Sendable, Identifiable {

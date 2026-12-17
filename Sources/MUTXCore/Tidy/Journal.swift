@@ -587,8 +587,7 @@ package actor TidyJournal {
     package func reclaimed(since: Date) -> Int64 {
         refresh()
         return items.values.reduce(0) { total, item in
-            item.entry.date >= since && ![.restored, .retained].contains(item.entry.state)
-                ? total &+ item.entry.promised : total
+            item.entry.date >= since ? total &+ item.entry.reclaimed : total
         }
     }
 
