@@ -370,7 +370,8 @@ struct TidyExecutor: Sendable {
             // The space comes back as the purge folder is emptied, after the run. Record the volume again then.
             let (finished, journal, space, home) = (run, journal, space, context.home)
             await Purger.shared.start(
-                purge.url.appending(path: run.id, directoryHint: .isDirectory), in: purge.url
+                purge.url.appending(path: run.id, directoryHint: .isDirectory), in: purge.url,
+                qos: attended ? .userInitiated : .utility
             ) {
                 var emptied = finished
                 guard emptied.space != nil, let after = space(home) else { return }

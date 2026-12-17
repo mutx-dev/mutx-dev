@@ -62,13 +62,17 @@ package actor Purger {
     private var running = [String: Task<Void, Never>]()
 
     /// Starts deleting `folder`, a run folder directly inside `root`, unless that is already under way. `done` runs
-    /// once it's gone or MUTX gave up on what's left. Returns at once.
-    func start(_ folder: URL, in root: URL, done: (@Sendable () async -> Void)? = nil) {
+    /// once it's gone or MUTX gave up on what's left. Returns at once. A person waiting for the space gets
+    /// `.userInitiated`; on a busy Mac `.utility` work waits behind everything else.
+    func start(
+        _ folder: URL, in root: URL, qos: DispatchQoS.QoSClass = .utility,
+        done: (@Sendable () async -> Void)? = nil
+    ) {
         let key = folder.path
         guard running[key] == nil, folder.deletingLastPathComponent().path == root.path else { return }
-        running[key] = Task.detached(priority: .utility) {
+        running[key] = Task.detached {
             await withCheckedContinuation { finished in
-                DispatchQueue.global(qos: .utility).async {
+                DispatchQueue.global(qos: qos).async {
                     PurgeTree.empty(folder.lastPathComponent, in: root)
                     finished.resume()
                 }
