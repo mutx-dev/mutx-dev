@@ -189,7 +189,6 @@ extension UsageLog {
         var committed = start
         var fragment = Data()
         var discarding = false
-        let ignore: StaticString = provider == .codex ? #""type":"response_item""# : #""type":"user""#
         while offset < size {
             try Task.checkCancellation()
             let count = pread(fd, chunk.baseAddress, min(chunk.count, Int(size - offset)), off_t(offset))
@@ -208,7 +207,7 @@ extension UsageLog {
                             skipped += 1
                             discarding = true
                             fragment.removeAll(keepingCapacity: true)
-                        } else if !(fragment.isEmpty && Self.isPrompt(cursor, length: length, marker: ignore)) {
+                        } else if !(fragment.isEmpty && ignored(cursor, length: length)) {
                             fragment.append(cursor.assumingMemoryBound(to: UInt8.self), count: length)
                         } else {
                             discarding = true
@@ -218,7 +217,7 @@ extension UsageLog {
                     continue
                 }
                 let length = newline - cursor
-                if discarding || (fragment.isEmpty && Self.isPrompt(cursor, length: length, marker: ignore)) {
+                if discarding || (fragment.isEmpty && ignored(cursor, length: length)) {
                     discarding = false
                 } else if fragment.count + length > limit {
                     skipped += 1
@@ -258,10 +257,44 @@ extension UsageLog {
 
     /// The common non-metered rows can contain megabytes of tool output or inline attachments.
     /// Only match a top-level field. Nested objects in an assistant event can have their own type.
-    private static func isPrompt(_ line: UnsafeRawPointer, length: Int, marker: StaticString) -> Bool {
-        guard length > marker.utf8CodeUnitCount, line.load(as: UInt8.self) == 123,
-            let match = memmem(line, min(length, 256), marker.utf8Start, marker.utf8CodeUnitCount)
-        else { return false }
-        return memchr(line + 1, 123, UnsafeRawPointer(match) - line - 1) == nil
+    /// True when the line's opening shows a record this log never uses, so it is skipped without being searched or
+    /// kept: Claude prompts, and every Codex record but session metadata, turn context, token counts and thread
+    /// settings. Codex's compacted history and tool output can run to megabytes a line. A line whose opening
+    /// doesn't name its type plainly is read as before.
+    private func ignored(_ line: UnsafeRawPointer, length: Int) -> Bool {
+        guard let type = Self.topLevel(#""type":""#, in: line, length: length) else { return false }
+        switch provider {
+        case .claude:
+            return type.elementsEqual("user".utf8)
+        case .codex:
+            if type.elementsEqual("session_meta".utf8) || type.elementsEqual("turn_context".utf8) {
+                return false
+            }
+            guard type.elementsEqual("event_msg".utf8) else { return true }
+            guard let event = Self.topLevel(#""payload":{"type":""#, in: line, length: length) else {
+                return false
+            }
+            return
+                !(event.elementsEqual("token_count".utf8)
+                || event.elementsEqual("thread_settings_applied".utf8))
+        }
+    }
+
+    /// The string value after `key` in the first 256 bytes of a JSON line, when no object opens before the key, so
+    /// it belongs to the top level. Nil when it isn't there, or its value isn't a plain string in those bytes.
+    private static func topLevel(_ key: StaticString, in line: UnsafeRawPointer, length: Int)
+        -> UnsafeRawBufferPointer?
+    {
+        let window = min(length, 256)
+        guard window > key.utf8CodeUnitCount, line.load(as: UInt8.self) == 123,
+            let match = memmem(line, window, key.utf8Start, key.utf8CodeUnitCount),
+            memchr(line + 1, 123, UnsafeRawPointer(match) - line - 1) == nil
+        else { return nil }
+        let start = UnsafeRawPointer(match) + key.utf8CodeUnitCount
+        let rest = line + window - start
+        guard rest > 0, let quote = memchr(start, 34, rest) else { return nil }
+        let value = UnsafeRawBufferPointer(start: start, count: UnsafeRawPointer(quote) - start)
+        guard !value.contains(92) else { return nil }
+        return value
     }
 }
