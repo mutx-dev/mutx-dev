@@ -459,7 +459,7 @@ code { font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; letter-spacin
   .trees li { display: grid; grid-template-columns: 17px 1fr auto; column-gap: 9px; row-gap: 4px }
   .trees .tag { grid-area: 2 / 2; justify-self: start; font-size: 11.5px; padding: 2px 8px }
   .trees b { white-space: nowrap }
-  .term { font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere }
+  .term { font-size: 11px; white-space: pre-wrap }
   .item span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
   .more-rows svg { margin-left: 39px }
   .meters { grid-template-columns: 1fr }
