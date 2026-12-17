@@ -350,15 +350,6 @@ function cleanupDemo(app) {
 
 const app = document.querySelector('.demo')
 if (app.querySelector('canvas').getContext('2d') && app.querySelector('dialog').showModal) cleanupDemo(app)
-if ('IntersectionObserver' in window) {
-  horizon()
-  const observer = new IntersectionObserver(entries => {
-    for (const entry of entries) {
-      if (!entry.isIntersecting) continue
-      observer.unobserve(entry.target)
-      const index = [...entry.target.parentElement.children].indexOf(entry.target)
-      reveal(entry.target, 20, entry.target.matches('.tile') ? (index % 3) * 70 : 0)
-    }
-  }, { rootMargin: '0px 0px -8% 0px' })
-  document.querySelectorAll('.app, .features h2, .tile, .final').forEach(element => observer.observe(element))
-}
+// Content below the fold is never hidden and faded back in: a reveal that starts after the content is already on
+// screen makes it blink out while scrolling, worst on phones.
+if ('IntersectionObserver' in window) horizon()
