@@ -17,19 +17,48 @@ struct CommandTests {
         #expect(echo.out == Data("\(literal)\n".utf8))
     }
 
+    /// Runs `work` at `level` without awaiting its task, which would raise the task to the test's priority.
+    private func at<T: Sendable>(_ level: TaskPriority, _ work: @escaping @Sendable () async throws -> T)
+        async throws -> T
+    {
+        try await withCheckedThrowingContinuation { continuation in
+            Task.detached(priority: level) {
+                do { continuation.resume(returning: try await work()) } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
     @Test func childrenRunAtTheCallersPriority() async throws {
         func priority(_ level: TaskPriority) async throws -> Int {
-            let result = try await Task(priority: level) {
+            let result = try await at(level) { [directory] in
                 try await Command.run(
                     "/bin/sh", ["-c", "/bin/ps -o pri= -p $$"], in: directory, environment: [:])
-            }.value
+            }
             return try #require(
                 Int(String(decoding: result.out, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
             )
         }
         let background = try await priority(.background)
-        let person = try await priority(.userInitiated)
-        #expect(background < person)
+        let polite = try await priority(.utility)
+        let person = try await priority(.attended)
+        #expect(background < polite && polite < person)
+        // Only a person's work runs above utility.
+        #expect(try await priority(.medium) == polite)
+    }
+
+    @Test func onlyAttendedWorkKeepsItsUrgency() async throws {
+        #expect(try await at(.high) { TaskPriority.caller } == .attended)
+        #expect(try await at(.userInitiated) { TaskPriority.caller } == .attended)
+        #expect(try await at(.medium) { TaskPriority.caller } == .unattended)
+        #expect(try await at(.utility) { TaskPriority.caller } == .unattended)
+        #expect(try await at(.background) { TaskPriority.caller } == .background)
+        // A person awaiting unattended work raises it, so the commands it starts run attended too.
+        let raised = try await at(.attended) {
+            await Task.detached(priority: .unattended) { TaskPriority.caller }.value
+        }
+        #expect(raised == .attended)
     }
 
     @Test func drainsBothStreamsWhileWritingBinaryInput() async throws {

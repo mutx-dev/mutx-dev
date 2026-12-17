@@ -51,6 +51,8 @@ For an ordinary file or folder to qualify, MUTX checks the following conditions.
 
 The liveness check reads every process on half the cores, so the commands a run starts keep the rest, and a run reuses that census for at most 30 seconds. Personal files, apps, verified checkouts and worktrees get a census of their own after their last check, and Bollard is asked again each time. Developer outputs are proved in batches of up to 256, four at a time and for at most 3 seconds. A census follows the batch's last proof and serves the batch for 2 seconds, and the next output then gets a new one. Proofs are used for 10 seconds from the batch's start, and an older one is proved again. Browser caches checked within 2 seconds share a census too. A shared census reuses Bollard's workloads for 30 seconds, because Bollard takes seconds to answer.
 
+Work a person started and is waiting for runs at user-initiated priority: a cleanup scan they asked for or are watching, its review, the run, Put Back, Empty Trash and `mutx` commands typed at a terminal. Its census and the Git and Bollard processes it starts run at that priority too; at utility each took 30 to 60 times as long on a busy Mac. Scheduled and hook runs, the resident indexer, commands from agents and scripts, and re-checks of figures already on screen run at utility or background.
+
 Without Full Disk Access macOS won't let MUTX list `~/.Trash`. MUTX opens the folder search-only instead, which is enough to confirm the moved item by identity, put it back and remove it after its grace period. Finding an item moved just before a crash needs the listing, so that waits for Full Disk Access.
 
 **Actions by kind:**

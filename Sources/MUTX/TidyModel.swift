@@ -407,8 +407,11 @@ final class TidyModel {
         guard !applying, let scope = requestedScope else { return }
         guard runningScope != scope || surveyRoots != projectFolders() else { return }
         if runningScope != nil { pauseStandardSurvey() }
-        if !hasCurrentScope || Schedule.due(since: surveyed, minutes: minutes(), now: now) {
+        if !hasCurrentScope {
             refresh()
+        } else if Schedule.due(since: surveyed, minutes: minutes(), now: now) {
+            // The figures on screen stay while they are checked again, so nobody waits for this one.
+            refresh(priority: .unattended)
         }
     }
 
@@ -442,8 +445,9 @@ final class TidyModel {
         runningScope = nil
     }
 
-    /// Changing the foreground view cancels its predecessor. Only completed surveys can drive actions.
-    func refresh(projectFolders override: [URL]? = nil) {
+    /// Changing the foreground view cancels its predecessor. Only completed surveys can drive actions. Someone is
+    /// waiting unless the caller says otherwise.
+    func refresh(projectFolders override: [URL]? = nil, priority: TaskPriority = .attended) {
         guard !applying else { return }
         guard let scope = requestedScope else {
             pauseStandardSurvey()
@@ -465,7 +469,7 @@ final class TidyModel {
         phase = "Checking active processes"
         progress = nil
         let bollard = bollard()
-        task = Task(priority: .utility) {
+        task = Task(priority: priority) {
             let context = await actions.context(bollard, folders)
             guard !Task.isCancelled, id == ticket else { return }
             phase = "Reading file metadata"
@@ -521,7 +525,8 @@ final class TidyModel {
         measuringCoverage = true
         let folders = projectFolders()
         let bollard = bollard()
-        Task(priority: .utility) {
+        // Someone opened Coverage or asked for it, and waits for the figures.
+        Task(priority: .attended) {
             defer { measuringCoverage = false }
             // A resident indexer answers from its live index and warm territories in well under a second.
             if ResidentClient.running(in: DiskIndex.directory(default: TidyJournal.directory)),
@@ -731,7 +736,7 @@ final class TidyModel {
         let update: MoveProgress = { completed, total in
             await self.recordProgress(completed, total)
         }
-        let operation = Task {
+        let operation = Task(priority: .attended) {
             let context = await actions.context(bollard(), projectFolders())
             if let nuke {
                 return await nuke.apply(
@@ -783,13 +788,20 @@ final class TidyModel {
         runningScope = nil
     }
 
+    /// Runs work a person started at `.attended`, whichever task asked: a notification's Undo arrives on the system's
+    /// task, not from a button.
+    private func attended<T: Sendable>(_ work: @escaping @Sendable () async -> T) async -> T {
+        await Task.detached(priority: .attended) { await work() }.value
+    }
+
     /// Deletes what the finished nuke moved to Trash. Undo is gone for these items afterwards.
     func emptyTrash() async {
         guard let run = cleanupRun?.report?.run, cleanupRun?.freed == nil, cleanupRun?.emptying == false else {
             return
         }
         cleanupRun?.emptying = true
-        let result = await actions.journal.empty(run: run.id, now: .now)
+        let journal = actions.journal
+        let result = await attended { await journal.empty(run: run.id, now: .now) }
         cleanupRun?.emptying = false
         cleanupRun?.freed = result.freed
         cleanupRun?.left = result.left
@@ -843,7 +855,8 @@ final class TidyModel {
         applying = true
         stopCheck()
         let before = policy
-        let failures = await actions.restore(entries)
+        let restore = actions.restore
+        let failures = await attended { await restore(entries) }
         applying = false
         // Putting items back records corrections in the policy.
         (policy, policyProblem) = TidyPolicy.read(from: policyFile)
@@ -896,7 +909,7 @@ final class TidyModel {
 
     private func enqueue(_ work: @escaping @MainActor (TidyModel) async -> Void) {
         let previous = queue
-        queue = Task { [weak self] in
+        queue = Task(priority: .attended) { [weak self] in
             await previous?.value
             guard let self else { return }
             await work(self)
@@ -920,8 +933,9 @@ final class TidyModel {
         }
         applying = true
         stopCheck()
-        let context = await actions.context(bollard(), projectFolders())
-        let run = await actions.redo(token.entries, context)
+        let (context, redo, entries) = (actions.context, actions.redo, token.entries)
+        let (bollard, folders) = (bollard(), projectFolders())
+        let run = await attended { await redo(entries, await context(bollard, folders)) }
         applying = false
         token.entries = run.entries.filter { $0.state == .trashed }
         if let skip = run.skipped.first {
