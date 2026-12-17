@@ -251,6 +251,34 @@ struct DeveloperScopeTests {
         #expect(Set(run.entries.map(\.original)) == Set(outputs.map(\.path)), "\(run.skipped)")
     }
 
+    @Test func anOutputReachedAfterTheSharedCensusExpiredGetsANewOne() async throws {
+        let project = try DeveloperProject()
+        try await project.checkout()
+        let outputs = [try #require(try project.install().url), try #require(try project.build().url)]
+        let idle = project.context()
+        let preview = await DeveloperSweep.scan(idle)
+        let items = preview.findings.filter { outputs.map(\.path).contains($0.path ?? "") }
+        #expect(items.count == 2, "\(preview.findings.compactMap(\.path)) \(preview.problems)")
+        let captures = OSAllocatedUnfairLock(initialState: 0)
+        var executor = project.files.executor([DeveloperOutputRule()])
+        executor.clock = { idle.now }
+        executor.census = { _ in
+            captures.withLock { $0 += 1 }
+            return Liveness(holders: [], programs: [], complete: true)
+        }
+        let move = executor.trash
+        executor.trash = { url in
+            // Outlast `recheckSeconds`, so the second output can't use the census the first one did.
+            Thread.sleep(forTimeInterval: TidyExecutor.recheckSeconds + 0.2)
+            return try move(url)
+        }
+        let plan = TidyPlan(findings: items, created: idle.now)
+        let run = await executor.apply(plan, trigger: .manual, context: idle)
+        // One census when the run starts, one after both proofs and one for the output that outlived it.
+        #expect(captures.withLock { $0 } == 3)
+        #expect(Set(run.entries.map(\.original)) == Set(outputs.map(\.path)), "\(run.skipped)")
+    }
+
     @Test func packageBelowTheDiscoveryDepthChecksItsCounterpartInALinkedWorktree() async throws {
         let project = try DeveloperProject()
         try await project.checkout()
