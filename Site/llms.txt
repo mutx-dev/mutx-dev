@@ -8,11 +8,11 @@ Pick a level and press Nuke. One scan serves all three levels, and everything fo
 - Deep also clears simulators, Docker, old Xcode, archives, toolchains, old sessions and screenshots.
 - MOAB also clears music, movies, downloads, large apps, local models, virtual machine disks, agent `.context` folders and device backups. Possible copies aren't included.
 
-Sweep and Deep skip anything used in the last hour. Deep and MOAB ask once, naming the personal files included and anything Undo can't bring back, such as simulators and Docker data. Everything else goes to the Trash. Undo puts it back. Empty Trash permanently deletes only what that cleanup moved, and only while each item is unchanged.
+Sweep and Deep skip anything used in the last hour. Deep and MOAB ask once, naming the personal files included and anything Undo can't bring back, such as items deleted by Simulator or Docker commands. Undo can restore eligible items still in Trash, not permanently deleted items. Empty Trash permanently deletes only what that cleanup moved, and only while each item is unchanged.
 
 MUTX checks for changes, protected paths, uncommitted Git work and files in use. The optional signed [Bollard](https://getbollard.pages.dev/) app at `/Applications/Bollard.app` identifies active project folders to skip. Cleanup stops if that protection is enabled and MUTX cannot verify Bollard or read its report.
 
-Automatic rules and hourly cleanup are both off by default. Automatic moves can be deleted permanently after the chosen grace period. Use History for recovery.
+Unattended cleanup is off by default. In 3.1, eligible regenerable files skip Trash by default, including in automatic cleanup already enabled. Turn on Keep everything in Trash in Rules & Automation to send those eligible items to Trash instead. Direct Simulator and Docker commands remain permanent. Automatic moves to Trash can be deleted permanently after the chosen grace period.
 
 Storage measurements use file metadata. The cleanup rule for Claude Code projects whose folders are gone checks working directory fields in the first 64 KiB of up to three recent transcripts per project, even with Usage off. Moving transcripts always requires review. Reading Codex and Claude Code logs for usage estimates is a separate opt-in.
 

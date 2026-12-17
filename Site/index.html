@@ -30,7 +30,7 @@
     "@type": "SoftwareApplication",
     "name": "MUTX",
     "url": "https://mutx.dev/",
-    "description": "MUTX clears builds, caches, agent worktrees, simulators, models and everything else filling your Mac with one button. Anything that can’t rebuild itself goes to the Trash first.",
+    "description": "MUTX clears builds, caches, agent worktrees, simulators, models and everything else filling your Mac with one button. Recover items still in Trash. Eligible regenerable items can be deleted immediately.",
     "applicationCategory": "UtilitiesApplication",
     "operatingSystem": "macOS 14 or later",
     "softwareVersion": "3.1.0",
@@ -96,6 +96,7 @@
         <a class="try" href="#demo" hidden><span>Try it</span> <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 3v14m-6-6 6 6 6-6"/></svg></a>
       </div>
       <p class="compat"><a href="/download/macos/release-notes">v3.1.0</a> · Free · macOS 14+ · Apple silicon &amp; Intel</p>
+      <p class="compat"><strong>Upgrading to 3.1?</strong> Eligible caches, logs, and build output now skip Trash by default, including in automatic cleanup you already enabled. Turn on <strong>Keep everything in Trash</strong> in Rules &amp; Automation to send those items to Trash instead. <a href="https://github.com/mutx-dev/mutx-dev/blob/main/docs/guide.md#upgrading-to-31">What can be undone</a>.</p>
     </section>
 
     <section class="demo wrap" id="demo" aria-label="Interactive cleanup demo" hidden>
@@ -161,8 +162,8 @@
           </ul>
         </article>
         <article class="tile trash">
-          <h3>Undo anything. Or empty it for real.</h3>
-          <p>Anything that can’t rebuild itself goes to the Trash first.</p>
+          <h3>Put back what’s still in Trash.</h3>
+          <p>Restore eligible moves from Trash. Immediate deletions and cleanup run through Simulator or Docker commands can’t be undone.</p>
           <div class="mock receipt-mock">
             <b>78.6 <small>GB</small></b><span>in Trash · 1,214 items</span>
             <div class="buttons"><span class="pill solid">Empty Trash</span><span class="pill"><svg aria-hidden="true"><use href="#history"/></svg>Undo</span></div>
