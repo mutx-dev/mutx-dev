@@ -297,12 +297,14 @@ package struct TidyEntry: Codable, Sendable, Identifiable, Hashable {
         case purged
         /// Put back by the user.
         case restored
+        /// Rebuilds itself, so MUTX deleted it for good instead of moving it to Trash. Nothing to put back.
+        case deleted
     }
     package let id: String
     package let run: String
     package let rule: String
     package let original: String
-    /// Where the item went in Trash, if it was trashed.
+    /// Where the item went in Trash, if it was trashed. Nil for an item deleted for good.
     package let trashed: String?
     package let bytes: Int64
     package let date: Date
@@ -400,6 +402,8 @@ package struct TidyRun: Codable, Sendable, Identifiable {
     package var promised: Int64 { entries.reduce(0) { $0 &+ $1.promised } }
     /// The part of `promised` sitting in Trash: it comes back only when Trash is emptied.
     package var inTrash: Int64 { entries.filter { $0.state == .trashed }.reduce(0) { $0 &+ $1.promised } }
+    /// The part of `promised` MUTX deleted for good right away, because it rebuilds itself.
+    package var deleted: Int64 { entries.filter { $0.state == .deleted }.reduce(0) { $0 &+ $1.promised } }
     /// True when the run did nothing because another tidy held the lock.
     package var busy: Bool { entries.isEmpty && skipped == [.busy] }
 }

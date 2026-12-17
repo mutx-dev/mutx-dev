@@ -207,4 +207,18 @@ struct ActivityPresentationTests {
         #expect(stopped.release == 100.04)
         #expect(stopped.phase(at: 100.35) == 1)
     }
+
+    @Test func itemsDeletedForGoodCountAsClearedButNotAsTrashOrPutBack() {
+        var run = TidyRun(id: id, trigger: .manual, started: now)
+        run.entries = [entry(.deleted, freeable: 70), entry(.deleted, freeable: 30), entry()]
+        var presentation = CleanupRunState(level: .sweep, count: 3, started: 100)
+        presentation.complete(.init(run: run, failed: []), at: 111)
+        #expect(presentation.moved == 3 && presentation.trashed == 1)
+        #expect(presentation.deleted == 100 && presentation.bytes == 100)
+        #expect(run.deleted == 100 && run.inTrash == 20)
+        let receipt = ActivityReceipt(run)
+        #expect(receipt.outcome.contains("2 deleted for good") && receipt.outcome.contains("1 in Trash"))
+        #expect(receipt.estimate == 120)
+        #expect(TidyEntry.State.deleted.label == "Deleted for good")
+    }
 }

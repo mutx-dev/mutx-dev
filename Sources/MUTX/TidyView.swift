@@ -110,7 +110,7 @@ struct ReviewRequest: Identifiable {
 
 // MARK: Rules
 
-/// The master switch for unattended runs, with the grace period it implies.
+/// The master switch for unattended runs, with the grace period it implies, and whether anything skips Trash.
 struct AutomaticSwitch: View {
     @Environment(TidyModel.self) private var tidy
     @Environment(Permissions.self) private var permissions
@@ -134,6 +134,17 @@ struct AutomaticSwitch: View {
                 TidyFormat.permission(
                     automatic: tidy.policy.automatic, scheduled: scheduled,
                     grace: tidy.policy.graceHours)
+            ).font(.system(size: 12)).foregroundStyle(Ink.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle(
+                "Keep everything in Trash",
+                isOn: Binding(
+                    get: { tidy.policy.keepInTrash }, set: { on in tidy.update { $0.keepInTrash = on } })
+            ).toggleStyle(.switch).controlSize(.small).font(.system(size: 13, weight: .medium)).padding(.top, 8)
+            Text(
+                tidy.policy.keepInTrash
+                    ? "Caches and scratch that rebuild themselves go to Trash too, so you can put them back."
+                    : "Caches and scratch that rebuild themselves are deleted for good, so their space comes back at once. Everything else goes to Trash."
             ).font(.system(size: 12)).foregroundStyle(Ink.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -407,7 +418,11 @@ private struct Explanation: View {
                     fact("Usual idle time", TidyFormat.hours(tidy.policy.hours[rule.id] ?? rule.defaultHours))
                 }
             }
-            fact("What happens", finding.action.explanation)
+            fact(
+                "What happens",
+                TidyEngine.removesForGood(finding, policy: tidy.policy)
+                    ? "Deletes it for good, so the space comes back at once. Its tool rebuilds it when needed."
+                    : finding.action.explanation)
             if finding.actionable {
                 fact(
                     "Right before acting",
@@ -867,7 +882,7 @@ struct ActivityReceipt {
     init(_ run: TidyRun) {
         date = run.started.formatted(date: .abbreviated, time: .shortened) + " · " + run.trigger.label
         estimate = TidyOverview.reclaimed(run)
-        var trash = 0, held = 0, removed = 0, restored = 0, purged = 0
+        var trash = 0, held = 0, removed = 0, restored = 0, purged = 0, deleted = 0
         for entry in run.entries {
             switch entry.state {
             case .trashed where entry.held: held += 1
@@ -875,9 +890,11 @@ struct ActivityReceipt {
             case .restored: restored += 1
             case .purged: purged += 1
             case .removed: removed += 1
+            case .deleted: deleted += 1
             }
         }
         var parts = [String]()
+        if deleted > 0 { parts.append("\(deleted) deleted for good") }
         if trash > 0 { parts.append("\(trash) in Trash") }
         if held > 0 { parts.append("\(held) held by MUTX") }
         if removed > 0 { parts.append("\(removed) removed") }
@@ -933,6 +950,10 @@ struct CleanupReportView: View {
                 Text("Cleanup estimate \(Readout.size(receipt.estimate))")
                     .font(.system(size: 14, weight: .semibold)).monospacedDigit()
                 if let change = receipt.volume { Text(change).foregroundStyle(Ink.muted) }
+                if current.removed.contains(where: { $0.state == .deleted }) {
+                    Text("Items that rebuild themselves were deleted for good, so their space is free already.")
+                        .foregroundStyle(Ink.muted)
+                }
                 if trashed.contains(where: { !$0.held }) {
                     Text("Items in Trash still take up space. You can put them back until Trash is emptied.")
                         .foregroundStyle(Ink.muted)
@@ -1238,6 +1259,7 @@ extension TidyEntry.State {
         case .removed: "Removed"
         case .purged: "Emptied from Trash"
         case .restored: "Put back"
+        case .deleted: "Deleted for good"
         }
     }
 
@@ -1247,6 +1269,7 @@ extension TidyEntry.State {
         case .removed: "arrow.triangle.branch"
         case .purged: "xmark.bin"
         case .restored: "arrow.uturn.backward"
+        case .deleted: "trash.slash"
         }
     }
 }

@@ -1,0 +1,186 @@
+import Darwin
+import Foundation
+
+extension TidyEngine {
+    /// True when cleaning up `finding` deletes it for good instead of moving it to Trash, if its volume allows.
+    /// Only standard rules are regenerable; the one-time reviews' own rules always go to Trash.
+    package static func removesForGood(_ finding: TidyFinding, policy: TidyPolicy) -> Bool {
+        guard let rule = rule(finding.rule) else { return false }
+        return TidyExecutor.removesForGood(finding, rule: rule, policy: policy)
+    }
+}
+
+/// MUTX's own folder for items it deletes for good: `Purge` beside the journal, with one folder per run. Acting moves
+/// an item into its run's folder with one rename, as cheap as a move to Trash, and `Purger` deletes the folder
+/// afterwards, off the run's critical path. Only an item on the folder's own volume can go there.
+struct PurgeFolder: Sendable {
+    let url: URL
+
+    /// The run's folder, created if needed and opened without following any symbolic link. It and the purge folder
+    /// must belong to the person, be private to them and sit on `device`. Nil otherwise, and the item goes to Trash.
+    func open(run: String, device: Int64) -> (fd: Int32, url: URL)? {
+        guard Self.plain(run) else { return nil }
+        if mkdir(url.path, 0o700) != 0 && errno != EEXIST { return nil }
+        guard let (root, key) = try? openRoot(url) else { return nil }
+        defer { close(root) }
+        var info = stat()
+        guard Int64(key.device) == device, fstat(root, &info) == 0, info.st_mode & 0o077 == 0 else {
+            return nil
+        }
+        if mkdirat(root, run, 0o700) != 0 && errno != EEXIST { return nil }
+        let fd = openat(root, run, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), Int64(info.st_dev) == device,
+            info.st_mode & 0o077 == 0
+        else {
+            close(fd)
+            return nil
+        }
+        return (fd, url.appending(path: run, directoryHint: .isDirectory))
+    }
+
+    /// Run folders still inside, which a quit or crash left before they were deleted.
+    func leftovers() -> [URL] {
+        guard let (root, _) = try? openRoot(url) else { return [] }
+        defer { close(root) }
+        return (PurgeTree.names(root) ?? []).compactMap { name in
+            let text = String(decoding: name.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            return Self.plain(text) ? url.appending(path: text, directoryHint: .isDirectory) : nil
+        }
+    }
+
+    /// Run and entry ids are lowercase UUIDs. Nothing else is created or deleted here.
+    static func plain(_ name: String) -> Bool {
+        UUID(uuidString: name) != nil && name == name.lowercased()
+    }
+}
+
+/// Deletes run folders inside the purge folder in the background. Each folder is deleted once at a time, its items
+/// several at once.
+package actor Purger {
+    package static let shared = Purger()
+    private var running = [String: Task<Void, Never>]()
+
+    /// Starts deleting `folder`, a run folder directly inside `root`, unless that is already under way. `done` runs
+    /// once it's gone or MUTX gave up on what's left. Returns at once.
+    func start(_ folder: URL, in root: URL, done: (@Sendable () async -> Void)? = nil) {
+        let key = folder.path
+        guard running[key] == nil, folder.deletingLastPathComponent().path == root.path else { return }
+        running[key] = Task.detached(priority: .utility) {
+            await withCheckedContinuation { finished in
+                DispatchQueue.global(qos: .utility).async {
+                    PurgeTree.empty(folder.lastPathComponent, in: root)
+                    finished.resume()
+                }
+            }
+            await done?()
+            await self.finished(key)
+        }
+    }
+
+    private func finished(_ key: String) { running[key] = nil }
+
+    /// Returns once nothing is being deleted. The command line waits for this before it exits.
+    package func drained() async {
+        while let task = running.values.first { await task.value }
+    }
+}
+
+/// Deletion that stays inside one folder: every step is relative to an open folder, a symbolic link is removed
+/// rather than followed, and a folder on another device, such as a mount point, is never entered or removed.
+enum PurgeTree {
+    /// Deletes `name` inside `root` and everything in it, several items at once. What can't be deleted stays.
+    static func empty(_ name: String, in root: URL) {
+        guard PurgeFolder.plain(name), let (parent, key) = try? openRoot(root) else { return }
+        defer { close(parent) }
+        let run = Array(name.utf8CString)
+        var info = stat()
+        guard fstatat(parent, run, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFDIR,
+            info.st_dev == key.device
+        else { return }
+        let fd = openat(parent, run, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, opened.st_dev == info.st_dev, opened.st_ino == info.st_ino,
+            let items = names(fd)
+        else {
+            close(fd)
+            return
+        }
+        // Half the cores, like the liveness check, so whatever runs next keeps the rest. At most four: each worker
+        // holds a descriptor per level of the tree it is in.
+        let workers = max(1, min(items.count, 4, ProcessInfo.processInfo.activeProcessorCount / 2))
+        let queue = Ticket()
+        DispatchQueue.concurrentPerform(iterations: workers) { _ in
+            while case let current = queue.next(), current < items.count {
+                _ = remove(items[current], in: fd, device: key.device)
+            }
+        }
+        close(fd)
+        _ = unlinkat(parent, run, AT_REMOVEDIR)
+    }
+
+    /// Removes the entry `name` (NUL-terminated) of the open folder `parent`. True when it's gone.
+    static func remove(_ name: [CChar], in parent: Int32, device: dev_t) -> Bool {
+        var info = stat()
+        guard fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT }
+        guard info.st_mode & S_IFMT == S_IFDIR else { return unlinkat(parent, name, 0) == 0 || errno == ENOENT }
+        guard info.st_dev == device else { return false }
+        var fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0, errno == EACCES, info.st_uid == geteuid(),
+            fchmodat(parent, name, 0o700, AT_SYMLINK_NOFOLLOW) == 0
+        {
+            fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        }
+        guard fd >= 0 else { return errno == ENOENT }
+        defer { close(fd) }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, opened.st_dev == info.st_dev, opened.st_ino == info.st_ino else {
+            return false
+        }
+        // Read-only folders, such as some package caches, need write and search permission to be emptied.
+        if opened.st_mode & 0o700 != 0o700, opened.st_uid == geteuid() {
+            _ = fchmod(fd, (opened.st_mode & 0o7777) | 0o700)
+        }
+        guard let children = names(fd) else { return false }
+        var empty = true
+        for child in children where !remove(child, in: fd, device: device) { empty = false }
+        return empty && (unlinkat(parent, name, AT_REMOVEDIR) == 0 || errno == ENOENT)
+    }
+
+    /// The entries of the open folder `fd`, NUL-terminated, without `.` and `..`. Read in full before anything is
+    /// deleted, because removing entries while reading a folder may skip some.
+    static func names(_ fd: Int32) -> [[CChar]]? {
+        let copy = dup(fd)
+        guard copy >= 0 else { return nil }
+        guard let folder = fdopendir(copy) else {
+            close(copy)
+            return nil
+        }
+        defer { closedir(folder) }
+        rewinddir(folder)
+        var result = [[CChar]]()
+        while let entry = readdir(folder) {
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafeBytes(of: entry.pointee.d_name) { raw in
+                Array(raw.prefix(length).map { CChar(bitPattern: $0) }) + [0]
+            }
+            if name == [46, 0] || name == [46, 46, 0] { continue }
+            result.append(name)
+        }
+        return result
+    }
+}
+
+/// Hands out increasing numbers to the workers emptying one run folder.
+private final class Ticket: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += 1
+        return value - 1
+    }
+}

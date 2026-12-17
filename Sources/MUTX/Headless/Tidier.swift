@@ -921,6 +921,7 @@ struct Tidier: Sendable {
             if let freed = run.space?.freed {
                 parts.append("free space \(freed >= 0 ? "+" : "−")\(size(abs(freed))) during the run")
             }
+            if run.deleted > 0 { parts.append("\(size(run.deleted)) deleted for good") }
             if run.inTrash > 0 { parts.append("\(size(run.inTrash)) returns when Trash is emptied") }
         }
         if let purge = run.purge {
@@ -963,7 +964,7 @@ struct Tidier: Sendable {
         [
             "run": run.id, "trigger": run.trigger.rawValue, "started": stamp(run.started),
             "finished": run.finished.map(stamp) ?? NSNull(), "bytes": run.bytes, "promised": run.promised,
-            "inTrash": run.inTrash,
+            "inTrash": run.inTrash, "deleted": run.deleted,
             "space": run.space.map { space -> Any in
                 [
                     "freeBefore": space.before.free,

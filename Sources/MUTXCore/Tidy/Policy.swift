@@ -15,6 +15,9 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     package var protected: [String] = []
     /// Hours an automatically trashed item stays in Trash before MUTX empties it. 0 leaves Trash alone.
     package var graceHours = 72
+    /// Moves items that rebuild themselves to Trash like everything else. Off by default: those are deleted for good
+    /// at once, so the space comes back without emptying Trash.
+    package var keepInTrash = false
     /// Rules a person has seen and accepted as automatic. A rule that is automatic only by default runs as review in
     /// unattended runs until it is listed here, so a rule added in an update never acts on its own unannounced.
     package var consented: [String] = []
@@ -50,7 +53,7 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     static let defaultGraceHours = 72
 
     private enum CodingKeys: String, CodingKey {
-        case automatic, modes, hours, protected, graceHours, consented, corrections
+        case automatic, modes, hours, protected, graceHours, keepInTrash, consented, corrections
     }
 
     package init() {}
@@ -72,6 +75,7 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
         ).sorted()
         graceHours = (try values.decodeIfPresent(Int.self, forKey: .graceHours) ?? Self.defaultGraceHours)
             .clamped(to: Self.graceRange)
+        keepInTrash = try values.decodeIfPresent(Bool.self, forKey: .keepInTrash) ?? false
         consented = Array(Set(try values.decodeIfPresent([String].self, forKey: .consented) ?? [])).sorted()
         // Dropping a correction can only let a rule act alone again where its mode already allows, so an entry this
         // build can't read is skipped instead of failing the file and with it every protection.
@@ -90,13 +94,15 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
         if !hours.isEmpty { try values.encode(hours, forKey: .hours) }
         if !protected.isEmpty { try values.encode(protected, forKey: .protected) }
         if graceHours != Self.defaultGraceHours { try values.encode(graceHours, forKey: .graceHours) }
+        if keepInTrash { try values.encode(true, forKey: .keepInTrash) }
         if !consented.isEmpty { try values.encode(Array(Set(consented)).sorted(), forKey: .consented) }
         if !corrections.isEmpty { try values.encode(corrections, forKey: .corrections) }
     }
 
     package static func == (a: Self, b: Self) -> Bool {
         a.automatic == b.automatic && a.modes == b.modes && a.hours == b.hours && a.protected == b.protected
-            && a.graceHours == b.graceHours && Set(a.consented) == Set(b.consented)
+            && a.graceHours == b.graceHours && a.keepInTrash == b.keepInTrash
+            && Set(a.consented) == Set(b.consented)
             && a.corrections == b.corrections && a.unknownModes == b.unknownModes && a.home == b.home
     }
 

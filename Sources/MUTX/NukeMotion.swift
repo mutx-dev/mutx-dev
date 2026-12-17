@@ -10,7 +10,12 @@ struct CleanupRunState: Identifiable {
     var started: TimeInterval = CACurrentMediaTime()
     private(set) var finished: TimeInterval?
     private(set) var report: CleanupReport?
+    /// What sits in Trash, and how many items.
     private(set) var bytes: Int64 = 0
+    private(set) var trashed = 0
+    /// What was deleted for good because it rebuilds itself. Its space is back already.
+    private(set) var deleted: Int64 = 0
+    /// Items cleared either way.
     private(set) var moved = 0
     /// Set once the person empties this run's items from Trash.
     var freed: Int64?
@@ -22,9 +27,17 @@ struct CleanupRunState: Identifiable {
         guard finished == nil else { return }
         self.report = report
         finished = time
-        for item in report.removed where item.state == .trashed {
-            moved += 1
-            bytes &+= item.bytes
+        for item in report.removed {
+            switch item.state {
+            case .trashed:
+                moved += 1
+                trashed += 1
+                bytes &+= item.bytes
+            case .deleted:
+                moved += 1
+                deleted &+= item.promised
+            case .removed, .purged, .restored: break
+            }
         }
     }
 
