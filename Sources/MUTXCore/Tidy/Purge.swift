@@ -55,6 +55,32 @@ struct PurgeFolder: Sendable {
     }
 }
 
+/// One run's purge folders, opened at most once per volume, so each item costs only its rename. Used by one run's
+/// act loop, one item at a time.
+final class PurgeBins: @unchecked Sendable {
+    private let purge: PurgeFolder
+    private let run: String
+    private var opened = [Int64: (fd: Int32, url: URL)?]()
+
+    init(_ purge: PurgeFolder, run: String) {
+        self.purge = purge
+        self.run = run
+    }
+
+    /// The run's folder on `device`, or nil when MUTX can't use one there and the item goes to Trash.
+    func folder(on device: Int64) -> (fd: Int32, url: URL)? {
+        if let known = opened[device] { return known }
+        let bin = purge.open(run: run, device: device)
+        opened[device] = bin
+        return bin
+    }
+
+    func close() {
+        for case let (fd, _)? in opened.values { Darwin.close(fd) }
+        opened = [:]
+    }
+}
+
 /// Deletes run folders inside the purge folder in the background. Each folder is deleted once at a time, its items
 /// several at once.
 package actor Purger {

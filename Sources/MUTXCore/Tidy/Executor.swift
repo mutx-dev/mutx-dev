@@ -312,6 +312,8 @@ struct TidyExecutor: Sendable {
         if let before = space(context.home) { run.space = .init(before: before) }
         do { try await journal.begin(run) } catch { return stop(findings[...], journalFailure) }
         var nextProgress = ContinuousClock.now
+        let bins = purge.map { PurgeBins($0, run: run.id) }
+        defer { bins?.close() }
         for (index, finding) in findings.enumerated() {
             if let progress, index > 0, .now >= nextProgress {
                 await progress(index, findings.count)
@@ -343,7 +345,7 @@ struct TidyExecutor: Sendable {
             do {
                 let (entry, identity, admin) = try await act(
                     finding, id: id, run: run.id, attended: attended, planned: plan.created,
-                    permission: permission, fresh, activity)
+                    permission: permission, fresh, activity, bins: bins)
                 run.entries.append(entry)
                 do {
                     try await journal.record(entry, identity: identity, unattended: !attended, admin: admin)
@@ -531,7 +533,7 @@ struct TidyExecutor: Sendable {
     /// Checks everything, records the intent, then acts. Errors thrown after the intent are wrapped in `Attempted`.
     private func act(
         _ finding: TidyFinding, id: String, run: String, attended: Bool, planned: Date, permission: Permission,
-        _ context: TidyContext, _ activity: Activity
+        _ context: TidyContext, _ activity: Activity, bins: PurgeBins?
     ) async throws -> (TidyEntry, TidyJournal.Identity?, TidyJournal.Admin?) {
         guard let rule = rules.first(where: { $0.id == finding.rule }) else {
             throw Failure("MUTX doesn’t know the rule \(finding.rule).")
@@ -660,8 +662,7 @@ struct TidyExecutor: Sendable {
             // Items that rebuild themselves are deleted for good when the purge folder on their volume opens.
             let bin =
                 Self.removesForGood(finding, rule: rule, policy: context.policy)
-                ? purge?.open(run: run, device: spot.device) : nil
-            defer { if let bin { close(bin.fd) } }
+                ? bins?.folder(on: spot.device) : nil
             let destination = bin?.url.appending(path: id)
             try await intend(target: spot, purge: destination)
             do {
