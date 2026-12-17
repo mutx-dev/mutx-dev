@@ -231,6 +231,52 @@ struct UsageReaderTests {
         #expect(result.samples.first?.hour == now.addingTimeInterval(-4 * 3_600))
     }
 
+    @Test func codexRecordsWithoutUsageAreSkippedWithoutCountingAsDamaged() async throws {
+        let home = try UsageHome()
+        defer { withExtendedLifetime(home) {} }
+        let time = "2026-12-12T13:05:00Z"
+        let history = String(repeating: "h", count: 4 * 1024 * 1024 + 10)
+        let lines = [
+            #"{"timestamp":"\#(time)","ordinal":0,"type":"session_meta","payload":{"id":"same"}}"#,
+            #"{"timestamp":"\#(time)","ordinal":1,"type":"turn_context","payload":{"model":"gpt-5.4"}}"#,
+            // Compacted history can be megabytes a line. It holds no usage, so it isn't a damaged record.
+            #"{"timestamp":"\#(time)","ordinal":2,"type":"compacted","payload":{"message":"\#(history)"}}"#,
+            // An event that only mentions a marker in its text is not a token count.
+            #"{"timestamp":"\#(time)","type":"event_msg","payload":{"type":"agent_message","message":"\"token_count\""}}"#,
+            codex(time, 500, 100, 40),
+            codex("2026-12-12T13:06:00Z", 520, 103, 51),
+        ]
+        try home.write(".codex/sessions/2026/12/session.jsonl", lines)
+        let snapshot = try await home.reader.read(now: now, calendar: utc)
+        #expect(!snapshot.isPartial)
+        #expect(snapshot.samples.map(\.model) == ["gpt-5.4"])
+        #expect(snapshot.samples.map(\.requests) == [2])
+        #expect(snapshot.samples.first?.tokens == TokenCounts(input: 417, cached: 103, output: 51))
+    }
+
+    @Test func manyLogsReadInParallelGiveTheSameTotalsAsOne() async throws {
+        let home = try UsageHome()
+        defer { withExtendedLifetime(home) {} }
+        var all = [String]()
+        for index in 0..<40 {
+            let lines = (0..<5).map { minute in
+                claude("2026-12-12T1\(index % 3):0\(minute):00Z", "r\(index)-\(minute)", index + minute + 1)
+            }
+            all += lines
+            try home.write(".claude/projects/p\(index)/s.jsonl", lines)
+        }
+        let together = try UsageHome()
+        defer { withExtendedLifetime(together) {} }
+        try together.write(".claude/projects/one/s.jsonl", all)
+        let split = try await home.reader.read(now: now, calendar: utc)
+        let single = try await together.reader.read(now: now, calendar: utc)
+        func totals(_ snapshot: UsageSnapshot) -> [Date: TokenCounts] {
+            snapshot.samples.reduce(into: [:]) { $0[$1.hour, default: TokenCounts()] += $1.tokens }
+        }
+        #expect(totals(split) == totals(single))
+        #expect(split.samples.reduce(0) { $0 + $1.requests } == 200)
+    }
+
     private func window(_ minutes: Int, _ used: Double, resetIn seconds: Int) -> String {
         let reset = Int(now.timeIntervalSince1970) + seconds
         return #"{"window_minutes":\#(minutes),"used_percent":\#(used),"resets_at":\#(reset)}"#
