@@ -39,12 +39,13 @@ struct PurgeFolder: Sendable {
         return (fd, url.appending(path: run, directoryHint: .isDirectory))
     }
 
-    /// Run folders still inside, which a quit or crash left before they were deleted.
+    /// Run folders still inside: a quit or crash left them before they were deleted, or something in them couldn't
+    /// be deleted, or isn't MUTX's to delete.
     func leftovers() -> [URL] {
         guard let (root, _) = try? openRoot(url) else { return [] }
         defer { close(root) }
         return (PurgeTree.names(root) ?? []).compactMap { name in
-            let text = String(decoding: name.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            let text = PurgeTree.text(name)
             return Self.plain(text) ? url.appending(path: text, directoryHint: .isDirectory) : nil
         }
     }
@@ -87,30 +88,31 @@ package actor Purger {
     package static let shared = Purger()
     private var running = [String: Task<Void, Never>]()
 
-    /// Starts deleting `folder`, a run folder directly inside `root`, unless that is already under way. `done` runs
-    /// once it's gone or MUTX gave up on what's left. Returns at once. A person waiting for the space gets
-    /// `.userInitiated`; on a busy Mac `.utility` work waits behind everything else.
+    /// Starts deleting, in `folder`, a run folder directly inside `root`, the entries named in `approved`: the ids of
+    /// the run's journal entries recorded as deleted. Anything else in the folder stays. Returns at once, unless that
+    /// folder is already under way. `done` gets the approved entries that couldn't be deleted completely. A person
+    /// waiting for the space gets `.userInitiated`; on a busy Mac `.utility` work waits behind everything else.
     func start(
-        _ folder: URL, in root: URL, qos: DispatchQoS.QoSClass = .utility,
-        done: (@Sendable () async -> Void)? = nil
+        _ folder: URL, in root: URL, approved: Set<String>, qos: DispatchQoS.QoSClass = .utility,
+        done: @escaping @Sendable (_ left: Set<String>) async -> Void
     ) {
         let key = folder.path
         guard running[key] == nil, folder.deletingLastPathComponent().path == root.path else { return }
         running[key] = Task.detached {
-            await withCheckedContinuation { finished in
+            let left = await withCheckedContinuation { finished in
                 DispatchQueue.global(qos: qos).async {
-                    PurgeTree.empty(folder.lastPathComponent, in: root)
-                    finished.resume()
+                    finished.resume(
+                        returning: PurgeTree.empty(folder.lastPathComponent, in: root, approved: approved))
                 }
             }
-            await done?()
+            await done(left)
             await self.finished(key)
         }
     }
 
     private func finished(_ key: String) { running[key] = nil }
 
-    /// Returns once nothing is being deleted. The command line waits for this before it exits.
+    /// Returns once nothing is being deleted. The command line waits for this before it reports and exits.
     package func drained() async {
         while let task = running.values.first { await task.value }
     }
@@ -119,35 +121,38 @@ package actor Purger {
 /// Deletion that stays inside one folder: every step is relative to an open folder, a symbolic link is removed
 /// rather than followed, and a folder on another device, such as a mount point, is never entered or removed.
 enum PurgeTree {
-    /// Deletes `name` inside `root` and everything in it, several items at once. What can't be deleted stays.
-    static func empty(_ name: String, in root: URL) {
-        guard PurgeFolder.plain(name), let (parent, key) = try? openRoot(root) else { return }
+    /// Deletes the entries of `name` inside `root` that `approved` names, several at once, then `name` if that left
+    /// it empty. Returns the approved entries still there, wholly or in part. Other entries are never touched: an
+    /// item MUTX refused after moving it, or found in place of what it moved, has no approved name.
+    static func empty(_ name: String, in root: URL, approved: Set<String>) -> Set<String> {
+        guard PurgeFolder.plain(name), let (parent, key) = try? openRoot(root) else { return approved }
         defer { close(parent) }
         let run = Array(name.utf8CString)
         var info = stat()
-        guard fstatat(parent, run, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_mode & S_IFMT == S_IFDIR,
-            info.st_dev == key.device
-        else { return }
+        guard fstatat(parent, run, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return errno == ENOENT ? [] : approved
+        }
+        guard info.st_mode & S_IFMT == S_IFDIR, info.st_dev == key.device else { return approved }
         let fd = openat(parent, run, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { return approved }
+        defer { close(fd) }
         var opened = stat()
         guard fstat(fd, &opened) == 0, opened.st_dev == info.st_dev, opened.st_ino == info.st_ino,
-            let items = names(fd)
-        else {
-            close(fd)
-            return
-        }
+            let entries = names(fd)
+        else { return approved }
+        let items = entries.filter { approved.contains(text($0)) }
         // Half the cores, like the liveness check, so whatever runs next keeps the rest. At most four: each worker
         // holds a descriptor per level of the tree it is in.
         let workers = max(1, min(items.count, 4, ProcessInfo.processInfo.activeProcessorCount / 2))
         let queue = Ticket()
+        let left = Left()
         DispatchQueue.concurrentPerform(iterations: workers) { _ in
             while case let current = queue.next(), current < items.count {
-                _ = remove(items[current], in: fd, device: key.device)
+                if !remove(items[current], in: fd, device: key.device) { left.add(items[current]) }
             }
         }
-        close(fd)
         _ = unlinkat(parent, run, AT_REMOVEDIR)
+        return left.names
     }
 
     /// Removes the entry `name` (NUL-terminated) of the open folder `parent`. True when it's gone.
@@ -178,6 +183,11 @@ enum PurgeTree {
         return empty && (unlinkat(parent, name, AT_REMOVEDIR) == 0 || errno == ENOENT)
     }
 
+    /// A NUL-terminated entry name as text.
+    static func text(_ name: [CChar]) -> String {
+        String(decoding: name.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
     /// The entries of the open folder `fd`, NUL-terminated, without `.` and `..`. Read in full before anything is
     /// deleted, because removing entries while reading a folder may skip some.
     static func names(_ fd: Int32) -> [[CChar]]? {
@@ -199,6 +209,25 @@ enum PurgeTree {
             result.append(name)
         }
         return result
+    }
+}
+
+/// The entries the workers emptying one run folder couldn't delete completely.
+private final class Left: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries = Set<String>()
+
+    func add(_ name: [CChar]) {
+        let text = PurgeTree.text(name)
+        lock.lock()
+        entries.insert(text)
+        lock.unlock()
+    }
+
+    var names: Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries
     }
 }
 

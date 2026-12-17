@@ -38,6 +38,10 @@ struct TidyExecutor: Sendable {
     var space: @Sendable (URL) -> VolumeSpace? = { VolumeSpace.current(at: $0) }
     /// Where items that rebuild themselves go to be deleted for good. Nil moves them to Trash like everything else.
     var purge: PurgeFolder?
+    /// `renameatx_np`, for moves into and out of the purge folder.
+    var rename: @Sendable (_ from: Int32, _ name: String, _ to: Int32, _ newName: String) -> Int32 = {
+        renameatx_np($0, $1, $2, $3, UInt32(RENAME_EXCL))
+    }
 
     /// A plan older than this is refused: what it describes may have changed in ways no fingerprint shows.
     static let planSeconds: TimeInterval = 4 * 3600
@@ -368,13 +372,16 @@ struct TidyExecutor: Sendable {
         run.finished = Date()
         run.space?.after = space(context.home)
         try? await journal.finish(run)
-        if let purge, run.entries.contains(where: { $0.state == .deleted }) {
-            // The space comes back as the purge folder is emptied, after the run. Record the volume again then.
+        if let purge, case let approved = await journal.purgeable(run: run.id), !approved.isEmpty {
+            // The space comes back as the purge folder is emptied, after the run. Record what stayed and the volume
+            // again then.
             let (finished, journal, space, home) = (run, journal, space, context.home)
             await Purger.shared.start(
                 purge.url.appending(path: run.id, directoryHint: .isDirectory), in: purge.url,
+                approved: approved,
                 qos: attended ? .userInitiated : .utility
-            ) {
+            ) { left in
+                try? await journal.purged(run: finished.id, left: left)
                 var emptied = finished
                 guard emptied.space != nil, let after = space(home) else { return }
                 emptied.space?.after = after
@@ -839,25 +846,28 @@ struct TidyExecutor: Sendable {
 
     /// Renames `url` into its run's purge folder as `name`, in one step relative to the verified parent, never
     /// replacing anything. `Purger` deletes it afterwards. If something else took its place between the checks and
-    /// the rename, it is put back, or else moved to Trash, so the purge folder never deletes it, and the move refused.
+    /// the rename, it is put back, or else moved to Trash, and the move refused. Either way it never gets a journal
+    /// entry, so the purge never deletes it.
     private func moveToPurge(
         _ url: URL, _ spot: TidyJournal.Spot, fingerprint: String?, rule: String?,
         into bin: (fd: Int32, url: URL), as name: String
     ) throws {
         let fd = try verifiedParent(url, spot, fingerprint: fingerprint, rule: rule)
         defer { close(fd) }
-        guard renameatx_np(fd, url.lastPathComponent, bin.fd, name, UInt32(RENAME_EXCL)) == 0 else {
+        guard rename(fd, url.lastPathComponent, bin.fd, name) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         var info = stat()
         guard fstatat(bin.fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, Int64(info.st_dev) == spot.device,
             UInt64(info.st_ino) == spot.inode
         else {
-            guard renameatx_np(bin.fd, name, fd, url.lastPathComponent, UInt32(RENAME_EXCL)) == 0 else {
-                let moved = try? trash(bin.url.appending(path: name))
+            guard rename(bin.fd, name, fd, url.lastPathComponent) == 0 else {
+                // The journal never records this name as deleted, so the purge leaves it wherever it stays.
+                let staged = bin.url.appending(path: name)
                 throw Failure(
-                    "It changed while MUTX moved it."
-                        + (moved.map { " It’s in Trash at \($0.path)." } ?? ""))
+                    "It changed while MUTX moved it. "
+                        + ((try? trash(staged)).map { "It’s in Trash at \($0.path)." }
+                            ?? "It’s at \(staged.path), which MUTX won’t delete."))
             }
             throw Failure("It changed while MUTX moved it, so MUTX put it back.")
         }
@@ -1116,11 +1126,18 @@ struct TidyExecutor: Sendable {
     }
 
     /// Must hold the lock. Records what a crash interrupted, then starts deleting what earlier runs left in the purge
-    /// folder. The journal comes first, because an interrupted item is recognised there.
+    /// folder. The journal comes first: an interrupted item is recognised there, and the purge deletes only what the
+    /// journal records as deleted for good.
     private func reconcileLocked() async {
         _ = await journal.reconcile(trash: trashFolder)
         guard let purge else { return }
-        for folder in purge.leftovers() { await Purger.shared.start(folder, in: purge.url) }
+        for folder in purge.leftovers() {
+            let (journal, run) = (journal, folder.lastPathComponent)
+            await Purger.shared.start(folder, in: purge.url, approved: await journal.purgeable(run: run)) {
+                left in
+                try? await journal.purged(run: run, left: left)
+            }
+        }
     }
 
     /// Put trashed entries back, holding the tidy lock so no run acts meanwhile. Returns why each failure happened,

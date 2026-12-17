@@ -566,7 +566,8 @@ struct HeadlessTests {
         let json = try object(report)
         #expect(
             Set(json.keys) == [
-                "run", "trigger", "started", "finished", "bytes", "promised", "inTrash", "deleted", "space",
+                "run", "trigger", "started", "finished", "bytes", "promised", "inTrash", "deleted", "retained",
+                "space",
                 "purge", "entries",
                 "skipped",
             ])

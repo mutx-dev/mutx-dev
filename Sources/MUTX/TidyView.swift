@@ -882,7 +882,7 @@ struct ActivityReceipt {
     init(_ run: TidyRun) {
         date = run.started.formatted(date: .abbreviated, time: .shortened) + " · " + run.trigger.label
         estimate = TidyOverview.reclaimed(run)
-        var trash = 0, held = 0, removed = 0, restored = 0, purged = 0, deleted = 0
+        var trash = 0, held = 0, removed = 0, restored = 0, purged = 0, deleted = 0, retained = 0
         for entry in run.entries {
             switch entry.state {
             case .trashed where entry.held: held += 1
@@ -891,10 +891,12 @@ struct ActivityReceipt {
             case .purged: purged += 1
             case .removed: removed += 1
             case .deleted: deleted += 1
+            case .retained: retained += 1
             }
         }
         var parts = [String]()
         if deleted > 0 { parts.append("\(deleted) deleted for good") }
+        if retained > 0 { parts.append("\(retained) not fully deleted") }
         if trash > 0 { parts.append("\(trash) in Trash") }
         if held > 0 { parts.append("\(held) held by MUTX") }
         if removed > 0 { parts.append("\(removed) removed") }
@@ -953,6 +955,12 @@ struct CleanupReportView: View {
                 if current.removed.contains(where: { $0.state == .deleted }) {
                     Text("Items that rebuild themselves were deleted for good, so their space is free already.")
                         .foregroundStyle(Ink.muted)
+                }
+                if current.removed.contains(where: { $0.state == .retained }) {
+                    Text(
+                        "MUTX couldn’t delete some items completely, so their space isn’t free. It tries again next launch."
+                    )
+                    .foregroundStyle(Ink.muted)
                 }
                 if trashed.contains(where: { !$0.held }) {
                     Text("Items in Trash still take up space. You can put them back until Trash is emptied.")
@@ -1260,6 +1268,7 @@ extension TidyEntry.State {
         case .purged: "Emptied from Trash"
         case .restored: "Put back"
         case .deleted: "Deleted for good"
+        case .retained: "Not fully deleted"
         }
     }
 
@@ -1270,6 +1279,7 @@ extension TidyEntry.State {
         case .purged: "xmark.bin"
         case .restored: "arrow.uturn.backward"
         case .deleted: "trash.slash"
+        case .retained: "exclamationmark.triangle"
         }
     }
 }

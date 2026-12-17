@@ -755,6 +755,15 @@ final class TidyModel {
         if nuke != nil {
             let receipt = await makeReport(run)
             cleanupRun?.complete(receipt)
+            if run.entries.contains(where: { $0.state == .deleted }) {
+                // What was deleted for good goes in the background. Correct the result once it's gone.
+                let journal = actions.journal
+                Task {
+                    let settled = await TidyEngine.settled(run, journal: journal)
+                    cleanupRun?.settle(settled)
+                    await reloadJournal()
+                }
+            }
         } else if report {
             await show(run)
         }

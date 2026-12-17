@@ -300,6 +300,23 @@ package enum TidyEngine {
         await TidyExecutor().apply(plan, trigger: trigger, context: context)
     }
 
+    /// `run` once what it deleted for good is gone, with each entry's state and the volume's space as the journal
+    /// records them then. An item MUTX couldn't delete completely is `.retained`, so its space isn't counted as freed.
+    package static func settled(_ run: TidyRun, journal: TidyJournal = .shared) async -> TidyRun {
+        guard run.entries.contains(where: { $0.state == .deleted }) else { return run }
+        await Purger.shared.drained()
+        guard let recorded = await journal.runs(limit: .max).first(where: { $0.id == run.id }) else {
+            return run
+        }
+        let states = Dictionary(recorded.entries.map { ($0.id, $0.state) }) { first, _ in first }
+        var settled = run
+        settled.space = recorded.space ?? run.space
+        for index in settled.entries.indices {
+            if let state = states[settled.entries[index].id] { settled.entries[index].state = state }
+        }
+        return settled
+    }
+
     /// Time to measure what one finding frees, and for a whole plan.
     static let freeableSeconds: Double = 3
     static let freeableBudget: Double = 30

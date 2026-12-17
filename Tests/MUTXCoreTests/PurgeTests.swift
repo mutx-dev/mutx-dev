@@ -144,14 +144,24 @@ struct PurgeTests {
         #expect(exists(fixture.home.appending(path: "keep")))
     }
 
-    @Test(.timeLimit(.minutes(3))) func aMountPointInsideThePurgeFolderIsNeverEntered() async throws {
+    @Test(.timeLimit(.minutes(3))) func aMountPointInsideThePurgeFolderIsNeverEnteredOrCountedAsFreed()
+        async throws
+    {
         let fixture = try TidyFixture()
         let root = try fixture.folder("support/Purge")
         #expect(chmod(root.path, 0o700) == 0)
-        let run = TidyExecutor.newID()
+        let run = TidyRun(id: TidyExecutor.newID(), trigger: .manual, started: Date())
         let item = TidyExecutor.newID()
-        let local = try fixture.file("support/Purge/\(run)/\(item)/local.o")
-        let mount = try fixture.folder("support/Purge/\(run)/\(item)/volume")
+        let local = try fixture.file("support/Purge/\(run.id)/\(item)/local.o")
+        let mount = try fixture.folder("support/Purge/\(run.id)/\(item)/volume")
+        let journal = TidyJournal(directory: fixture.support)
+        try await journal.begin(run)
+        try await journal.record(
+            TidyEntry(
+                id: item, run: run.id, rule: "scratch",
+                original: fixture.home.appending(path: "scratch/x").path,
+                trashed: nil, bytes: 8192, date: Date(), state: .deleted, restore: nil, freeable: 8192),
+            identity: nil, unattended: false)
         let image = fixture.root.appending(path: "volume.dmg")
         try Self.hdiutil([
             "create", "-size", "4m", "-fs", "APFS", "-volname", "mutx-purge-test", "-layout", "NONE", "-quiet",
@@ -168,14 +178,82 @@ struct PurgeTests {
         #expect(
             lstat(root.path, &outer) == 0 && lstat(mount.path, &volume) == 0 && outer.st_dev != volume.st_dev)
 
-        await Purger.shared.start(root.appending(path: run, directoryHint: .isDirectory), in: root)
+        let executor = fixture.executor([StubRule(id: "scratch")], purge: true)
+        await executor.reconcile()
         await Purger.shared.drained()
 
         #expect(!exists(local))
         #expect(try String(contentsOf: inside, encoding: .utf8) == "on another volume")
+        // The volume stayed, so the item isn't gone and its space isn't counted.
+        let receipt = try #require(await journal.runs().first { $0.id == run.id })
+        #expect(receipt.entries.map(\.state) == [.retained])
+        #expect(receipt.deleted == 0 && receipt.retained == 1)
+        #expect(await journal.reclaimed(since: .distantPast) == 0)
+        // A report made when the run returned is corrected the same way.
+        var returned = receipt
+        returned.entries[0].state = .deleted
+        let settled = await TidyEngine.settled(returned, journal: journal)
+        #expect(settled.entries.map(\.state) == [.retained] && settled.deleted == 0)
+
+        // Once the volume is gone, the next launch finishes the job.
+        try Self.hdiutil(["detach", mount.path, "-force", "-quiet"])
+        await executor.reconcile()
+        await Purger.shared.drained()
+        let retried = try #require(await journal.runs().first { $0.id == run.id })
+        #expect(retried.entries.map(\.state) == [.deleted] && retried.deleted == 8192)
+        #expect(!exists(root.appending(path: run.id)))
     }
 
-    @Test func leftoversAndInterruptedDeletionsAreFinishedAtTheNextLaunch() async throws {
+    @Test func anItemMUTXRefusedAfterMovingItIsNeverDeleted() async throws {
+        let fixture = try TidyFixture()
+        let swapped = try fixture.file("home/scratch/swapped.tmp")
+        let other = try fixture.file("home/scratch/other.tmp")
+        let replacement = try fixture.file("home/elsewhere/replacement/precious.txt")
+            .deletingLastPathComponent()
+        let away = fixture.root.appending(path: "away")
+        var executor = fixture.executor([StubRule(id: "scratch")], purge: true)
+        // Something else takes the item's place just as it moves, then putting it back and Trash both fail.
+        executor.rename = { from, name, to, newName in
+            if newName == swapped.lastPathComponent {
+                errno = EEXIST
+                return -1
+            }
+            guard renameatx_np(from, name, to, newName, UInt32(RENAME_EXCL)) == 0 else { return -1 }
+            if name == swapped.lastPathComponent {
+                #expect(renameat(to, newName, AT_FDCWD, away.path) == 0)
+                #expect(renameat(AT_FDCWD, replacement.path, to, newName) == 0)
+            }
+            return 0
+        }
+        executor.trash = { _ in throw Failure("Trash is unavailable.") }
+
+        let run = await executor.apply(
+            TidyPlan(
+                findings: [
+                    try fixture.finding(swapped, rule: "scratch"), try fixture.finding(other, rule: "scratch"),
+                ],
+                created: Date()), trigger: .manual, context: fixture.context())
+
+        #expect(run.entries.map(\.original) == [other.path] && run.entries.map(\.state) == [.deleted])
+        let reason = try #require(run.skipped.first?.reason)
+        #expect(run.skipped.count == 1 && reason.contains("won’t delete"))
+        let folder = purgeFolder(fixture).appending(path: run.id, directoryHint: .isDirectory)
+        await Purger.shared.drained()
+        // The next launch empties leftovers too. Neither deletes what the journal doesn't record as deleted.
+        await executor.reconcile()
+        await Purger.shared.drained()
+
+        let left = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        #expect(left.count == 1 && !run.entries.contains { $0.id == left.first })
+        let kept = folder.appending(path: try #require(left.first)).appending(path: "precious.txt")
+        #expect(try String(contentsOf: kept, encoding: .utf8) == "fixture")
+        #expect(reason.contains(folder.appending(path: try #require(left.first)).path))
+        #expect(exists(away) && !exists(other))
+        let journal = TidyJournal(directory: fixture.support)
+        #expect(await journal.purgeable(run: run.id) == Set(run.entries.map(\.id)))
+    }
+
+    @Test func interruptedDeletionsAreFinishedAtTheNextLaunchAndNothingUnrecordedIsDeleted() async throws {
         let fixture = try TidyFixture()
         let item = try fixture.file("home/scratch/crash/a.log").deletingLastPathComponent()
         let spot = try #require(TidyJournal.Spot(item))
@@ -192,7 +270,7 @@ struct PurgeTests {
                 target: spot, purge: destination.path))
         // MUTX quit after the rename, before it recorded the item or emptied the folder.
         #expect(rename(item.path, destination.path) == 0)
-        // An older run's folder nothing emptied, and something MUTX never puts there.
+        // A run folder the journal has no deleted entries for, and something MUTX never puts there.
         let older = try fixture.file("support/Purge/\(TidyExecutor.newID())/\(TidyExecutor.newID())/b.log")
         let stray = try fixture.file("support/Purge/notes.txt")
 
@@ -202,8 +280,7 @@ struct PurgeTests {
         let entries = try #require(await journal.runs().first { $0.id == run.id }).entries
         #expect(entries.map(\.state) == [.deleted] && entries.first?.original == item.path)
         #expect(!exists(destination) && !exists(bin.url))
-        #expect(!exists(older.deletingLastPathComponent().deletingLastPathComponent()))
-        #expect(exists(stray))
+        #expect(exists(older) && exists(stray))
     }
 
     private static func hdiutil(_ arguments: [String]) throws {

@@ -78,6 +78,7 @@ struct CleanupRunView: View {
                 Text(
                     "\(run.moved.formatted()) \(run.moved == 1 ? "item" : "items") cleared"
                         + (run.deleted > 0 && run.trashed > 0 ? " · \(run.trashed.formatted()) in Trash" : "")
+                        + (run.retained == 0 ? "" : " · \(run.retained.formatted()) not fully deleted")
                         + (kept == 0 ? "" : " · \(kept.formatted()) left in place")
                 )
                 .font(.system(size: 14, weight: .medium))
@@ -93,6 +94,12 @@ struct CleanupRunView: View {
                                 : "Gone for good. Shared files may free a little less."
                 )
                 .foregroundStyle(.white.opacity(0.72)).fixedSize(horizontal: false, vertical: true)
+                if run.retained > 0 {
+                    Text(
+                        "MUTX couldn’t delete all of \(run.retained == 1 ? "one item" : "\(run.retained.formatted()) items"), so \(run.retained == 1 ? "its" : "their") space isn’t counted. It tries again next launch."
+                    )
+                    .foregroundStyle(.white.opacity(0.72)).fixedSize(horizontal: false, vertical: true)
+                }
             } else {
                 Text("Your files are still in place. Check the report for details.")
                     .foregroundStyle(.white.opacity(0.74)).lineLimit(3).fixedSize(

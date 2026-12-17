@@ -299,6 +299,9 @@ package struct TidyEntry: Codable, Sendable, Identifiable, Hashable {
         case restored
         /// Rebuilds itself, so MUTX deleted it for good instead of moving it to Trash. Nothing to put back.
         case deleted
+        /// Approved for deleting for good, but MUTX couldn't delete all of it, for example because a locked file or a
+        /// mounted volume is inside. Its space isn't back. MUTX tries again at its next launch. Nothing to put back.
+        case retained
     }
     package let id: String
     package let run: String
@@ -404,6 +407,8 @@ package struct TidyRun: Codable, Sendable, Identifiable {
     package var inTrash: Int64 { entries.filter { $0.state == .trashed }.reduce(0) { $0 &+ $1.promised } }
     /// The part of `promised` MUTX deleted for good right away, because it rebuilds itself.
     package var deleted: Int64 { entries.filter { $0.state == .deleted }.reduce(0) { $0 &+ $1.promised } }
+    /// Entries approved for deleting for good that MUTX couldn't delete completely. Not counted in `deleted`.
+    package var retained: Int { entries.count { $0.state == .retained } }
     /// True when the run did nothing because another tidy held the lock.
     package var busy: Bool { entries.isEmpty && skipped == [.busy] }
 }

@@ -561,12 +561,34 @@ package actor TidyJournal {
         return nil
     }
 
+    /// Ids of `run`'s entries MUTX moved to the purge folder to delete for good. The purge deletes only entries with
+    /// these names, so an item MUTX refused after moving it, or one a crash left unrecorded, is never deleted.
+    package func purgeable(run: String) -> Set<String> {
+        refresh()
+        return Set(
+            itemIDs.filter { id in
+                items[id].map { $0.entry.run == run && [.deleted, .retained].contains($0.entry.state) } ?? false
+            })
+    }
+
+    /// Records how emptying `run`'s purge folder went. Entries in `left` are still there, wholly or in part, so their
+    /// space isn't back and the next launch tries again; the rest of what was approved is gone.
+    package func purged(run: String, left: Set<String>, now: Date = Date()) throws {
+        for id in purgeable(run: run) {
+            guard let current = items[id]?.entry.state else { continue }
+            let state: TidyEntry.State = left.contains(id) ? .retained : .deleted
+            if state != current { try append(Line(change: Change(id: id, state: state, date: now))) }
+        }
+    }
+
     /// Bytes entries since `since` that haven't been put back promised to free. Items still in Trash give theirs
-    /// back when Trash is emptied; deleted items as soon as the purge folder is emptied.
+    /// back when Trash is emptied; deleted items as soon as the purge folder is emptied. Retained items count once
+    /// MUTX manages to delete them.
     package func reclaimed(since: Date) -> Int64 {
         refresh()
         return items.values.reduce(0) { total, item in
-            item.entry.date >= since && item.entry.state != .restored ? total &+ item.entry.promised : total
+            item.entry.date >= since && ![.restored, .retained].contains(item.entry.state)
+                ? total &+ item.entry.promised : total
         }
     }
 
