@@ -50,8 +50,15 @@ package struct Liveness: Sendable {
     package let holders: [Holder]
     package let programs: Set<String>
     package let summary: Summary
-    /// Normalized holder paths, sorted bytewise, with the index of their holder.
-    private let index: [(key: [UInt8], holder: Int)]
+    /// Normalized holder paths, back to back.
+    private let keys: [UInt8]
+    /// Where each key lies in `keys` and whose it is, in bytewise order of the keys.
+    private let index: [Entry]
+    private struct Entry {
+        let start: Int
+        let count: Int
+        let holder: Int
+    }
 
     package init(
         holders: [Holder], programs: Set<String>, complete: Bool, bollard: Bool = false,
@@ -63,20 +70,39 @@ package struct Liveness: Sendable {
             processes: Set(holders.map(\.pid)).count, paths: holders.count, complete: complete,
             bollard: bollard,
             bollardProblem: bollardProblem, hidden: hidden)
-        // memcmp rather than lexicographicallyPrecedes: a busy Mac has tens of thousands of holders, and the generic
-        // comparison made this sort take seconds in debug builds.
-        index = holders.indices.map { (Self.key(holders[$0].path), $0) }
-            .sorted { Self.precedes($0.key, $1.key) }
+        var keys = [UInt8]()
+        var index = [Entry]()
+        index.reserveCapacity(holders.count)
+        for (position, holder) in holders.enumerated() {
+            let key = Self.key(holder.path)
+            index.append(Entry(start: keys.count, count: key.count, holder: position))
+            keys += key
+        }
+        // libc sorts one buffer: a busy Mac has up to a hundred thousand holders, and sorting them as Swift arrays
+        // took seconds in debug builds. Equal keys keep their holders' order.
+        keys.withUnsafeBufferPointer { keys in
+            index.withUnsafeMutableBufferPointer { index in
+                qsort_b(index.baseAddress, index.count, MemoryLayout<Entry>.stride) { left, right in
+                    let left = left!.load(as: Entry.self)
+                    let right = right!.load(as: Entry.self)
+                    let order = Self.order(Self.key(left, in: keys), Self.key(right, in: keys))
+                    return order != 0 ? order : left.holder < right.holder ? -1 : 1
+                }
+            }
+        }
+        self.keys = keys
+        self.index = index
+    }
+
+    private static func key(_ entry: Entry, in keys: UnsafeBufferPointer<UInt8>) -> UnsafeBufferPointer<UInt8> {
+        UnsafeBufferPointer(start: keys.baseAddress.map { $0 + entry.start }, count: entry.count)
     }
 
     /// Bytewise order, a prefix before what extends it.
-    private static func precedes(_ left: [UInt8], _ right: [UInt8]) -> Bool {
-        left.withUnsafeBufferPointer { left in
-            right.withUnsafeBufferPointer { right in
-                let order = memcmp(left.baseAddress, right.baseAddress, min(left.count, right.count))
-                return order != 0 ? order < 0 : left.count < right.count
-            }
-        }
+    private static func order(_ left: UnsafeBufferPointer<UInt8>, _ right: UnsafeBufferPointer<UInt8>) -> Int32
+    {
+        let order = memcmp(left.baseAddress, right.baseAddress, min(left.count, right.count))
+        return order != 0 ? order : left.count == right.count ? 0 : left.count < right.count ? -1 : 1
     }
 
     /// Capture every working directory and open file of the user’s processes, plus Bollard workloads if enabled.
@@ -108,12 +134,10 @@ package struct Liveness: Sendable {
         guard summary.complete else { return Holder(pid: 0, name: "unknown", path: url.path) }
         let key = Self.key(url.path)
         if key == [UInt8(ascii: "/")] { return holders.first }
-        if let exact = exactly(key) { return exact }
-        let inside = key + [UInt8(ascii: "/")]
-        let at = lowerBound(inside)
-        if at < index.count && index[at].key.starts(with: inside) { return holders[index[at].holder] }
+        if let exact = first(key) { return exact }
+        if let inside = first(key + [UInt8(ascii: "/")], prefix: true) { return inside }
         guard let parent = Self.dependencyParent(key) else { return nil }
-        return exactly(parent)
+        return first(parent)
     }
 
     private static func dependencyParent(_ key: [UInt8]) -> [UInt8]? {
@@ -129,9 +153,29 @@ package struct Liveness: Sendable {
         "vendor", "deriveddata", ".gradle", "__pycache__", ".tox",
     ]
 
-    private func exactly(_ key: [UInt8]) -> Holder? {
-        let at = lowerBound(key)
-        return at < index.count && index[at].key == key ? holders[index[at].holder] : nil
+    /// The holder of the first key equal to `key`, or with `prefix`, the first key that starts with it.
+    private func first(_ key: [UInt8], prefix: Bool = false) -> Holder? {
+        keys.withUnsafeBufferPointer { keys in
+            key.withUnsafeBufferPointer { key in
+                var low = 0
+                var high = index.count
+                while low < high {
+                    let middle = (low + high) / 2
+                    if Self.order(Self.key(index[middle], in: keys), key) < 0 {
+                        low = middle + 1
+                    } else {
+                        high = middle
+                    }
+                }
+                guard low < index.count else { return nil }
+                let found = Self.key(index[low], in: keys)
+                let match =
+                    prefix
+                    ? found.count >= key.count && memcmp(found.baseAddress, key.baseAddress, key.count) == 0
+                    : Self.order(found, key) == 0
+                return match ? holders[index[low].holder] : nil
+            }
+        }
     }
 
     /// True when a process whose executable name is in `names` is running.
@@ -139,22 +183,36 @@ package struct Liveness: Sendable {
         !programs.isDisjoint(with: names)
     }
 
-    private func lowerBound(_ key: [UInt8]) -> Int {
-        var low = 0
-        var high = index.count
-        while low < high {
-            let middle = (low + high) / 2
-            if Self.precedes(index[middle].key, key) { low = middle + 1 } else { high = middle }
-        }
-        return low
+    /// APFS is normalization- and usually case-insensitive, so equal names must compare equal here.
+    static func key(_ path: String) -> [UInt8] {
+        if let key = plainKey(path) { return key }
+        return foldedKey(path)
     }
 
-    /// APFS is normalization- and usually case-insensitive, so equal names must compare equal here.
-    private static func key(_ path: String) -> [UInt8] {
+    /// The general form, through Foundation.
+    static func foldedKey(_ path: String) -> [UInt8] {
         var path = StorageLocation.physical(URL(filePath: path)).path
         while path.count > 1, path.hasSuffix("/") { path.removeLast() }
         return Array(path.precomposedStringWithCanonicalMapping.lowercased().utf8)
     }
+
+    /// `foldedKey` without Foundation, for an absolute path of printable ASCII whose components are all names: no
+    /// empty, `.` or `..` component and no trailing slash. Nil for any other path. Nearly every path a process holds
+    /// is one, and folding tens of thousands of them through Foundation took seconds on a busy Mac. The checks are
+    /// libc's and the standard library's, which stay fast in debug builds.
+    static func plainKey(_ path: String) -> [UInt8]? {
+        guard path != "/" else { return Array(path.utf8) }
+        let plain = path.withCString { bytes in
+            bytes[0] == CChar(UInt8(ascii: "/")) && strspn(bytes, printable) == path.utf8.count
+                && strstr(bytes, "//") == nil && strstr(bytes, "/./") == nil && strstr(bytes, "/../") == nil
+        }
+        guard plain, !path.hasSuffix("/"), !path.hasSuffix("/."), !path.hasSuffix("/..") else { return nil }
+        let physical = path.hasPrefix("/var/") || path.hasPrefix("/tmp/") || path == "/tmp"
+        return Array(((physical ? "/private" : "") + path.lowercased()).utf8)
+    }
+
+    /// Every printable ASCII character, for `strspn`.
+    private static let printable = (0x20...0x7e).map { CChar($0) } + [0]
 }
 
 /// One pass over the current user's processes with libproc.

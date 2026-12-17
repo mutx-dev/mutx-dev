@@ -107,6 +107,19 @@ struct WorktreeCensusTests {
         #expect(!record.holds.contains { $0.kind == .detached || $0.kind == .unpushed })
     }
 
+    @Test(arguments: ["sha1", "sha256"])
+    func blobIDsMatchGitHashObject(_ format: String) async throws {
+        let fixture = try TidyFixture()
+        let git = Git(at: try fixture.folder("repo"))
+        try await git.text("init", "-q", "--template=", "--object-format=\(format)")
+        for text in ["", "line\n", "no newline", String(repeating: "x\n", count: 50_000)] {
+            let data = Data(text.utf8)
+            let hashed = try await git.run(["hash-object", "--no-filters", "--stdin"], input: data)
+            let id = String(decoding: hashed.out, as: UTF8.self).trimmingCharacters(in: .newlines)
+            #expect(id.isObjectID && WorktreeCensus.blobID(data, like: id) == id)
+        }
+    }
+
     @Test func onlySecretsGitListsAsIgnoredKeepAWorktree() async throws {
         let fixture = try TidyFixture()
         let git = try await checkout(fixture)

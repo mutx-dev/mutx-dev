@@ -284,7 +284,7 @@ struct TidyReview: View {
             }.frame(minHeight: 39)
         }
         .padding(23)
-        .task {
+        .task(priority: .attended) {
             let findings = await TidyEngine.freeable(request.findings)
             if !Task.isCancelled { measured = findings }
         }

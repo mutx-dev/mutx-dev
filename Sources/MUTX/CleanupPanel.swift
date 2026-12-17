@@ -208,7 +208,8 @@ struct CleanupPanel: View {
             Text(confirmation)
         }
         .onChange(of: tidy.intensity) { expanded = nil }
-        .task(id: scan) {
+        // The panel is open, so someone is waiting for this scan.
+        .task(id: scan, priority: .attended) {
             progress = nil
             preparedScan = nil
             previews = [:]

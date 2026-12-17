@@ -6,7 +6,7 @@ import MUTXSystem
 extension SpaceReview {
     /// An explicit local review. Neither the inventory nor the possible matches enter the survey cache.
     package static func copies(_ context: TidyContext) async -> Self {
-        let task = Task.detached(priority: .utility) { CopyScan(context).review() }
+        let task = Task.detached(priority: .caller) { CopyScan(context).review() }
         return await withTaskCancellationHandler {
             await task.value
         } onCancel: {

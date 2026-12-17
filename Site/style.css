@@ -323,7 +323,7 @@ html:has(dialog[open]) { overflow: hidden }
   display: flex;
   flex-direction: column;
   padding: 26px 26px 0;
-  overflow: hidden;
+  overflow: clip;
   border-radius: 22px;
   background: linear-gradient(170deg, #161617, #0d0d0e);
   border: 1px solid #ffffff17;
@@ -459,7 +459,7 @@ code { font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; letter-spacin
   .trees li { display: grid; grid-template-columns: 17px 1fr auto; column-gap: 9px; row-gap: 4px }
   .trees .tag { grid-area: 2 / 2; justify-self: start; font-size: 11.5px; padding: 2px 8px }
   .trees b { white-space: nowrap }
-  .term { font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere }
+  .term { font-size: 11px; white-space: pre-wrap }
   .item span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
   .more-rows svg { margin-left: 39px }
   .meters { grid-template-columns: 1fr }
@@ -495,6 +495,22 @@ code { font: 12.5px/1.5 ui-monospace, "SF Mono", Menlo, monospace; letter-spacin
   .alert[open] { animation: pop .22s cubic-bezier(.2,.9,.3,1.2) }
   .tile { transition: border-color .25s }
   .tile:hover { border-color: #ffffff2a }
+}
+/* Boxes settle in as they scroll into view, tied to scroll position and run by the compositor, so they move with the
+   finger, reverse when scrolling back and never vanish once shown. Browsers without scroll timelines show them still. */
+@supports ((animation-timeline: view()) and (animation-range: entry)) {
+  @media (prefers-reduced-motion: no-preference) {
+    .features h2, .tile, .final > * {
+      animation: settle linear both;
+      animation-timeline: view();
+      animation-range: entry 0% entry 75%;
+    }
+    .final > * { animation-range: entry 0% cover 35% }
+  }
+}
+@keyframes settle {
+  from { opacity: .18; translate: 0 56px; scale: .94 }
+  to { opacity: 1; translate: 0 0; scale: 1 }
 }
 @keyframes rise { from { opacity: 0; transform: translateY(14px) } }
 @keyframes pop { from { opacity: 0; transform: scale(.94) } }

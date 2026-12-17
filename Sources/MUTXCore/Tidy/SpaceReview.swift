@@ -46,7 +46,7 @@ package struct SpaceReview: Sendable {
     static func scan(_ context: TidyContext, minimumBytes: Int64) async -> Self {
         let disk = DiskIndex.current
         let resident = SharedIndex.current
-        let task = Task.detached(priority: .utility) {
+        let task = Task.detached(priority: .caller) {
             let shared =
                 resident ?? context.caches.flatMap { SharedIndex.open(in: DiskIndex.directory(default: $0)) }
             let scan = MediaScan(context, minimum: minimumBytes, disk: disk, shared: shared)

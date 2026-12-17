@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 
 /// A provider, model, source, speed and session in one local clock hour. Session IDs are hashed.
 public struct UsageSample: Equatable, Sendable {
@@ -346,73 +347,132 @@ private struct UsageScan {
             for key in file.ledger.claimed { owners[key] = id }
         }
         var waiting = [(UsageListing, UsageFile)]()
+        var scheduled = [(UsageListing, Plan)]()
         for listing in walk.listings {
-            try Task.checkCancellation()
             guard let plan = plans[listing.version.id] else { continue }
-            changed = true
-            var file: UsageFile
-            let fd: Int32
-            switch plan {
-            case .resume(let open):
-                plans[listing.version.id] = nil
-                fd = open
-                file = store.files[listing.version.id]!
-                file.log.now = now
-                stats.resumed += 1
-            case .full:
-                guard let open = UsageWalk.open(listing.path, from: home) else {
+            // A resumed log's descriptor now belongs to its read, which closes it.
+            plans[listing.version.id] = nil
+            scheduled.append((listing, plan))
+        }
+        // Logs are parsed in parallel, a batch at a time, then accounted one by one in listing order, as before:
+        // parsing a log reads only that log, while accounting depends on the logs before it.
+        let workers = max(2, ProcessInfo.processInfo.activeProcessorCount / 2)
+        var next = 0
+        while next < scheduled.count {
+            if Task.isCancelled {
+                for case (_, .resume(let fd)) in scheduled[next...] { close(fd) }
+                throw CancellationError()
+            }
+            let batch = Array(scheduled[next..<min(next + workers * 4, scheduled.count)])
+            next += batch.count
+            let parsed = parse(batch, store: store, workers: workers)
+            for ((listing, plan), outcome) in zip(batch, parsed) {
+                changed = true
+                if case .resume = plan { stats.resumed += 1 }
+                if case .full = plan, outcome.opened { stats.parsed += 1 }
+                guard case .read(var file, let cursor, let info, let from) = outcome else {
                     skipped += 1
                     store.files[listing.version.id] = nil
                     continue
                 }
-                fd = open
-                file = UsageFile(
-                    version: listing.version,
-                    log: UsageLog(provider: listing.provider, name: listing.path.last!, now: now))
-                stats.parsed += 1
-            }
-            defer { close(fd) }
-            var info = stat()
-            guard fstat(fd, &info) == 0, Int(info.st_mode) & Int(S_IFMT) == Int(S_IFREG),
-                UsageVersion(info).id == listing.version.id,
-                let cursor = try file.log.read(fd, from: file.cursor.offset, size: Int64(info.st_size))
-            else {
-                skipped += 1
-                store.files[listing.version.id] = nil
-                continue
-            }
-            stats.bytes += cursor.offset - file.cursor.offset
-            // An active transcript may have grown between listing and opening.
-            file.version = UsageVersion(info)
-            file.cursor = cursor
-            file.resumable = file.log.isSettled
-            switch file.provider {
-            case .claude:
-                file.ledger.account(
-                    claude: file.log.responses, file: listing.version.id, owners: &owners, since: start,
-                    now: now,
-                    calendar: calendar)
-                file.log.responses = []
-                store.files[listing.version.id] = file
-            case .codex:
-                if case .full = plan {
-                    ticks[file.log.session, default: []] += file.log.ticks
-                    searched.insert(listing.path)
+                stats.bytes += cursor.offset - from
+                // An active transcript may have grown between listing and opening.
+                file.version = UsageVersion(info)
+                file.cursor = cursor
+                file.resumable = file.log.isSettled
+                switch file.provider {
+                case .claude:
+                    file.ledger.account(
+                        claude: file.log.responses, file: listing.version.id, owners: &owners, since: start,
+                        now: now,
+                        calendar: calendar)
+                    file.log.responses = []
+                    store.files[listing.version.id] = file
+                case .codex:
+                    if case .full = plan {
+                        ticks[file.log.session, default: []] += file.log.ticks
+                        searched.insert(listing.path)
+                    }
+                    if file.log.fork != nil, !file.ledger.started || file.ledger.checkingPrefix {
+                        // Its parent may be a log this scan hasn't read yet.
+                        waiting.append((listing, file))
+                        continue
+                    }
+                    account(&file, store: store)
+                    store.files[listing.version.id] = file
                 }
-                if file.log.fork != nil, !file.ledger.started || file.ledger.checkingPrefix {
-                    // Its parent may be a log this scan hasn't read yet.
-                    waiting.append((listing, file))
-                    continue
-                }
-                account(&file, store: store)
-                store.files[listing.version.id] = file
+                publish(store)
             }
-            publish(store)
         }
         for (listing, var file) in waiting {
             try Task.checkCancellation()
             account(&file, store: store)
             store.files[listing.version.id] = file
+        }
+    }
+
+    private enum Parsed {
+        /// The log couldn't be opened.
+        case unopened
+        /// It was opened but isn't the listed regular file any more, or couldn't be read.
+        case unreadable
+        case read(UsageFile, UsageCursor, stat, from: Int64)
+
+        var opened: Bool {
+            if case .unopened = self { return false }
+            return true
+        }
+    }
+
+    /// Reads each log of `batch` from its cursor on up to `workers` threads, closing every descriptor.
+    private func parse(_ batch: [(UsageListing, Plan)], store: UsageStore, workers: Int) -> [Parsed] {
+        let (home, now) = (home, now)
+        let files = batch.map { listing, plan -> UsageFile? in
+            if case .resume = plan { return store.files[listing.version.id] }
+            return nil
+        }
+        let next = OSAllocatedUnfairLock(initialState: 0)
+        return [Parsed](unsafeUninitializedCapacity: batch.count) { buffer, count in
+            nonisolated(unsafe) let slots = buffer.baseAddress
+            DispatchQueue.concurrentPerform(iterations: min(workers, batch.count)) { _ in
+                while true {
+                    let index = next.withLock { value in
+                        defer { value += 1 }
+                        return value
+                    }
+                    guard index < batch.count else { return }
+                    let (listing, plan) = batch[index]
+                    var file: UsageFile
+                    let fd: Int32
+                    switch plan {
+                    case .resume(let open):
+                        fd = open
+                        file = files[index]!
+                        file.log.now = now
+                    case .full:
+                        guard let open = UsageWalk.open(listing.path, from: home) else {
+                            (slots! + index).initialize(to: .unopened)
+                            continue
+                        }
+                        fd = open
+                        file = UsageFile(
+                            version: listing.version,
+                            log: UsageLog(provider: listing.provider, name: listing.path.last!, now: now))
+                    }
+                    defer { close(fd) }
+                    var info = stat()
+                    let from = file.cursor.offset
+                    guard fstat(fd, &info) == 0, Int(info.st_mode) & Int(S_IFMT) == Int(S_IFREG),
+                        UsageVersion(info).id == listing.version.id,
+                        let cursor = try? file.log.read(fd, from: from, size: Int64(info.st_size))
+                    else {
+                        (slots! + index).initialize(to: .unreadable)
+                        continue
+                    }
+                    (slots! + index).initialize(to: .read(file, cursor, info, from: from))
+                }
+            }
+            count = batch.count
         }
     }
 

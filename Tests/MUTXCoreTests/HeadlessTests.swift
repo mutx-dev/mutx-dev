@@ -164,6 +164,19 @@ struct HeadlessTests {
 
     // MARK: Arguments
 
+    @Test func onlyAPersonAtATerminalRunsAttended() {
+        #expect(Headless.priority(["--plan"], attended: true) == .attended)
+        #expect(Headless.priority(["--tidy"], attended: true) == .attended)
+        #expect(Headless.priority(["--undo", "run-1"], attended: true) == .attended)
+        #expect(Headless.priority(["--resident", "--enable"], attended: true) == .attended)
+        #expect(Headless.priority(["--plan"], attended: false) == .unattended)
+        #expect(Headless.priority(["--mcp"], attended: false) == .unattended)
+        #expect(Headless.priority(["--tidy", "--trigger", "scheduled"], attended: true) == .unattended)
+        #expect(Headless.priority(["--tidy", "--trigger", "hook"], attended: true) == .unattended)
+        #expect(Headless.priority(["--resident"], attended: true) == .unattended)
+        #expect(Headless.priority(["--sample"], attended: true) == .unattended)
+    }
+
     @Test func argumentsParseStrictlyAndLeaveAppLaunchesAlone() throws {
         #expect(!Headless.requestsCommand(["-appearance", "light"]))
         #expect(Headless.requestsCommand(["--sample"]))

@@ -22,7 +22,7 @@ extension SpaceReview {
             let url = finding.url, let other = item.compareWith,
             items.contains(where: { $0.finding == finding && $0.compareWith == other })
         else { throw Failure("Scan for copies again before comparing.") }
-        let task = Task.detached(priority: .utility) {
+        let task = Task.detached(priority: .caller) {
             let rule = CopyReviewRule()
             let kind = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
             let previous = getiopolicy_np(kind, IOPOL_SCOPE_THREAD)

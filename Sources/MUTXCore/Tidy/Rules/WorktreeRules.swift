@@ -63,7 +63,7 @@ package func worktreeHolds(
     // Removal keeps a branch's commits in the repository, and the executor pins a detached HEAD under refs/mutx/
     // first, so neither loses anything while the repository is durable. In a temporary folder the volatile hold
     // below keeps them.
-    holds += record.holds.filter { $0.kind != .unpushed && $0.kind != .detached }
+    holds += record.holds.filter(\.kind.keeps)
     if let place = volatileLocation(record.path, context, shared: shared) {
         if record.dirty {
             holds.append(.init(.volatile, "In \(place): uncommitted work is lost when macOS clears it"))
@@ -81,7 +81,7 @@ package func worktreeHolds(
     {
         holds.append(.init(.synced, "In an iCloud folder"))
     }
-    if !record.measured || record.lastActivity == nil {
+    if (record.sized && !record.measured) || record.lastActivity == nil {
         holds.append(.init(.unmeasured, "Couldn’t measure all of it"))
     }
     if record.harness == .human {
@@ -568,9 +568,10 @@ struct WorktreeReportRule: TidyRule {
             let origin = record.harness.origin
             let source =
                 record.harness == .human ? "" : " \(origin.prefix(1).uppercased() + origin.dropFirst())."
+            let size = record.sized ? "" : " Size not measured."
             return TidyFinding(
                 rule: id, path: record.path.path, title: MUTXCore.title(record),
-                detail: "Kept: \(holds.map(\.text).joined(separator: "; ")).\(source)",
+                detail: "Kept: \(holds.map(\.text).joined(separator: "; ")).\(source)\(size)",
                 bytes: record.bytes, lastActivity: record.lastActivity, owner: record.harness.owner,
                 action: TidyAction(.report, kinds),
                 fingerprint: fingerprint)

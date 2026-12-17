@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import os
@@ -66,6 +67,10 @@ package struct WorktreeRecord: Sendable, Identifiable, Hashable {
     package let bytes: Int64
     /// False when the tree walk stopped early, so `bytes` and `lastActivity` are lower bounds.
     package let measured: Bool
+    /// False when a survey didn't walk the tree because a hold in `holds` already keeps it from every rule and no
+    /// disk index knew its size. `bytes` is then 0, `lastActivity` covers only HEAD, its reflog and the index, and
+    /// `measured` is false.
+    package let sized: Bool
     /// The checkout folder's identity and its HEAD and index files' identities, captured before inspection.
     package let fingerprint: String?
     package let stamp: String
@@ -81,6 +86,10 @@ package struct WorktreeRecord: Sendable, Identifiable, Hashable {
             case recent, unattributed, ruleOff = "rule-off"
             /// In a temporary folder macOS clears, with work found nowhere else. Flagged only.
             case volatile
+
+            /// Whether this hold, found in the checkout, keeps it from every cleanup rule. Removal keeps a branch's
+            /// commits in the repository and the executor pins a detached HEAD first, so those two don't.
+            package var keeps: Bool { self != .unpushed && self != .detached }
         }
         package let kind: Kind
         package let text: String
@@ -141,7 +150,9 @@ package struct WorktreeSurvey: Sendable {
 /// Uses read-only Git commands with optional locks off, so the index and object metadata stay untouched.
 package enum WorktreeCensus {
     package static let sharedTemporary = URL(filePath: "/private/tmp", directoryHint: .isDirectory)
-    private static let concurrency = 6
+    /// Inspections mostly wait for Git processes and disk reads rather than compute, so more run at once than a Mac
+    /// has cores.
+    private static let concurrency = 12
     private static let inspectBudget: TimeInterval = 120
     private static let walkBudget: TimeInterval = 30
     private static let mergeLimit = 50
@@ -192,7 +203,8 @@ package enum WorktreeCensus {
             }
             guard
                 let record = try await inspect(
-                    entry, repo, context, temporaries: temporaries(context, shared), t3: t3, deadline: deadline)
+                    entry, repo, context, temporaries: temporaries(context, shared), t3: t3, deadline: deadline,
+                    walkHeld: true)
             else { throw Failure("MUTX couldn’t inspect it.") }
             return record
         }
@@ -530,12 +542,18 @@ package enum WorktreeCensus {
         // the same tail of worktrees on every run.
         let paths = jobs.map(\.0.path)
         let t3 = await offload { T3State.read(home: context.home, now: context.now, worktrees: paths) }
+        var heads = [URL: [String]]()
+        for (entry, repo) in jobs {
+            if let head = entry.head { heads[repo.common, default: []].append(head) }
+        }
+        let unpushed = Dictionary(
+            uniqueKeysWithValues: heads.map { ($0.key, Unpushed(repository($0.key), heads: $0.value)) })
         let inspected = try await bounded(jobs) { job -> (@Sendable () async throws -> WorktreeRecord?)? in
             let (entry, repo) = job
             return {
                 try await inspect(
                     entry, repo, context, temporaries: temporaries, t3: t3,
-                    deadline: Date().addingTimeInterval(inspectBudget))
+                    deadline: Date().addingTimeInterval(inspectBudget), unpushed: unpushed[repo.common])
             }
         }
 
@@ -583,39 +601,49 @@ package enum WorktreeCensus {
         guard lstat(root.path, &top) == 0, (top.st_mode & S_IFMT) == S_IFDIR else { return [] }
         // Paths below a physical root are physical, since only real folders are entered.
         let cache = SurveyCache.current.flatMap { $0.place(root.path) == nil ? nil : $0 }
+        let reader = DirectoryReader()
         var found = [URL]()
-        var pending = [(root, 0)]
+        // Plain paths: temporary folders hold thousands of entries, and building a URL for each costs more than
+        // listing them.
+        var pending = [(root.path, 0)]
         while let (folder, level) = pending.popLast() {
             var marker = stat()
-            if lstat(folder.appending(path: ".git").path, &marker) == 0,
-                [S_IFDIR, S_IFREG].contains(marker.st_mode & S_IFMT)
-            {
-                found.append(folder)
+            if lstat(folder + "/.git", &marker) == 0, [S_IFDIR, S_IFREG].contains(marker.st_mode & S_IFMT) {
+                found.append(URL(filePath: folder, directoryHint: .isDirectory))
                 continue
             }
-            guard level < depth, let names = subfolders(of: folder, physical: true, cache) else { continue }
+            guard level < depth, let names = subfolders(of: folder, physical: true, cache, reader) else {
+                continue
+            }
             for name in names where !ProjectDiscovery.isIgnoredDirectory(name) {
-                pending.append((folder.appending(path: name, directoryHint: .isDirectory), level + 1))
+                pending.append((folder == "/" ? "/" + name : folder + "/" + name, level + 1))
             }
         }
         return found
     }
 
     /// Names of the folders directly in `folder` on its own device, kept in `cache` while `folder` is unchanged.
-    private static func subfolders(of folder: URL, physical: Bool, _ cache: SurveyCache?) -> [String]? {
-        let place = cache?.place(folder.path, physical: physical)
+    /// One `getattrlistbulk` per batch of entries instead of an `lstat` for each.
+    private static func subfolders(
+        of folder: String, physical: Bool, _ cache: SurveyCache?, _ reader: DirectoryReader
+    ) -> [String]? {
+        let place = cache?.place(folder, physical: physical)
         if let place, let kept = cache?.folder(place.key), kept.identity == place.identity {
             return kept.children
         }
+        let fd = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
         var top = stat()
-        guard lstat(folder.path, &top) == 0,
-            let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path)
-        else { return nil }
-        let children = names.filter { name in
-            var st = stat()
-            return lstat(folder.appending(path: name).path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR
-                && st.st_dev == top.st_dev
+        guard fstat(fd, &top) == 0 else { return nil }
+        var children = [String]()
+        let failure = reader.read(fd) { entry in
+            guard entry.error == 0, entry.type == S_IFDIR, !entry.isMountPoint, entry.info.st_dev == top.st_dev,
+                let name = entry.name
+            else { return }
+            children.append(name)
         }
+        guard failure == 0 else { return nil }
         if let cache, let place, PathIdentity(top) == place.identity {
             cache.remember(SurveyCache.Folder(identity: place.identity, children: children), at: place.key)
         }
@@ -899,10 +927,11 @@ package enum WorktreeCensus {
         let lastActivity: Date?
         let bytes: Int64
         let measured: Bool
+        let sized: Bool
 
         /// Nothing in it depends on a deadline, so a later survey may reuse it.
         var settled: Bool {
-            measured && !precious.contains("…") && !holds.contains { $0.text.hasPrefix("Couldn’t") }
+            (measured || !sized) && !precious.contains("…") && !holds.contains { $0.text.hasPrefix("Couldn’t") }
         }
     }
 
@@ -910,7 +939,8 @@ package enum WorktreeCensus {
     /// repository's own folder, refs, info, submodules or the user's Git ignore and attribute files, and the
     /// checkout and its HEAD and index have the same identities, HEAD and branch.
     private static func inspect(
-        _ entry: Entry, _ repo: Repo, _ context: TidyContext, temporaries: [URL], t3: T3State, deadline: Date
+        _ entry: Entry, _ repo: Repo, _ context: TidyContext, temporaries: [URL], t3: T3State, deadline: Date,
+        unpushed: Unpushed? = nil, walkHeld: Bool = false
     ) async throws -> WorktreeRecord? {
         var st = stat()
         guard let head = entry.head, head.isObjectID, head.contains(where: { $0 != "0" }),
@@ -936,7 +966,7 @@ package enum WorktreeCensus {
         if inspection == nil {
             let fresh = try await examine(
                 entry, repo, head: head, fingerprint: fingerprint, stamp: stamp, admin: admin,
-                deadline: deadline)
+                deadline: deadline, unpushed: unpushed, walkHeld: walkHeld)
             if let cache, let admin, fresh.settled {
                 cache.remember(
                     fresh, at: key,
@@ -978,13 +1008,15 @@ package enum WorktreeCensus {
             base: found.landedIn ?? repo.bases.first?.name, landed: found.landedIn != nil,
             fetched: repo.fetched,
             upstreamGone: entry.branch.map(repo.gone.contains) ?? false, holds: holds, t3: owner,
-            lastActivity: found.lastActivity, bytes: found.bytes, measured: found.measured,
+            lastActivity: found.lastActivity, bytes: found.bytes, measured: found.measured, sized: found.sized,
             fingerprint: fingerprint, stamp: stamp, holder: context.liveness.holder(of: entry.path))
     }
 
+    /// `unpushed` shares one history walk among the repository's worktrees. `walkHeld` walks the tree even when a
+    /// hold already keeps the worktree, as revalidation does.
     private static func examine(
         _ entry: Entry, _ repo: Repo, head: String, fingerprint: String?, stamp: String, admin: URL?,
-        deadline: Date
+        deadline: Date, unpushed shared: Unpushed?, walkHeld: Bool
     ) async throws -> Inspection {
         var git = Git(at: entry.path)
         git.settings = ["--git-dir=.git"]
@@ -1000,8 +1032,13 @@ package enum WorktreeCensus {
         let sorted = IgnoredFiles.classify(ignored)
         var precious = sorted.precious
         if status.truncated { precious.append("…") }
-        let count = try await git.text("rev-list", "--count", head, "--not", "--remotes")
-        guard let unpushed = Int(count) else { throw Failure("Git returned an unexpected commit count.") }
+        var unpushed = await shared?.count(head)
+        if unpushed == nil {
+            let count = try await git.text("rev-list", "--count", head, "--not", "--remotes")
+            guard let counted = Int(count) else { throw Failure("Git returned an unexpected commit count.") }
+            unpushed = counted
+        }
+        guard let unpushed else { throw Failure("Git returned an unexpected commit count.") }
         var landedIn: String?
         for base in repo.bases where try await landed(head, in: base.oid, git) {
             landedIn = base.name
@@ -1057,13 +1094,85 @@ package enum WorktreeCensus {
                 newest = max(newest ?? date, date)
             }
         }
-        let stats = await offload { TreeStats.measure(path, deadline: walk()) }
-        if let tree = stats.newest { newest = max(newest ?? tree, tree) }
+        // A hold found here keeps the worktree from every rule, so its size and newest file serve only display.
+        // Walking a large checkout costs more than everything else here; take them from a disk index or skip them.
+        let held = !walkHeld && holds.contains { $0.kind.keeps }
+        let stats = await offload { held ? indexed(path) : TreeStats.measure(path, deadline: walk()) }
+        if let tree = stats?.newest { newest = max(newest ?? tree, tree) }
         return Inspection(
             fingerprint: fingerprint, stamp: stamp, head: head, branch: entry.branch, common: repo.common.path,
             bases: repo.bases, changes: changes, precious: precious, rebuildable: sorted.rebuildable,
-            unpushed: unpushed, landedIn: landedIn, holds: holds, lastActivity: newest, bytes: stats.bytes,
-            measured: stats.complete)
+            unpushed: unpushed, landedIn: landedIn, holds: holds, lastActivity: newest,
+            bytes: stats?.bytes ?? 0,
+            measured: stats?.complete ?? false, sized: stats != nil)
+    }
+
+    /// What a walk of `url` would report, from the survey's disk index or the resident indexer's, without reading
+    /// the tree. Nil when neither can answer.
+    private static func indexed(_ url: URL) -> TreeStats? {
+        (DiskIndex.current?.walk(url, limit: 5_000_000) ?? SharedIndex.current?.walk(url, limit: 5_000_000))?
+            .stats
+    }
+
+    /// The unpushed commit counts of a repository's linked worktrees, from one `rev-list` for all of them, started by
+    /// whichever inspection asks first. Commits reachable from a remote-tracking ref have only such ancestors, so the
+    /// commits listed that a head reaches through listed parents are exactly what `rev-list --count <head> --not
+    /// --remotes` counts.
+    final class Unpushed: Sendable {
+        private let git: Git
+        private let heads: [String]
+        private let walk = OSAllocatedUnfairLock<Task<[String: Int]?, Never>?>(initialState: nil)
+
+        init(_ git: Git, heads: [String]) {
+            self.git = git
+            // An unborn branch lists as all zeros, which Git would refuse for the whole walk.
+            self.heads = Array(Set(heads.filter { $0.isObjectID && $0.contains { $0 != "0" } })).sorted()
+        }
+
+        /// Nil when the shared walk failed, so the caller asks Git about its head alone.
+        func count(_ head: String) async -> Int? {
+            let task = walk.withLock { walk in
+                if let walk { return walk }
+                let (git, heads) = (git, heads)
+                let started = Task { try? await Self.counts(heads, git) }
+                walk = started
+                return started
+            }
+            return await withTaskCancellationHandler {
+                await task.value?[head]
+            } onCancel: {
+                task.cancel()
+            }
+        }
+
+        static func counts(_ heads: [String], _ git: Git) async throws -> [String: Int]? {
+            guard !heads.isEmpty else { return [:] }
+            let listing = try await git.string(["rev-list", "--parents"] + heads + ["--not", "--remotes"])
+            var index = [Substring: Int]()
+            var parents = [[Substring]]()
+            for line in listing.split(separator: "\n") {
+                let ids = line.split(separator: " ")
+                guard let commit = ids.first, ids.allSatisfy({ String($0).isObjectID }), index[commit] == nil
+                else { return nil }
+                index[commit] = parents.count
+                parents.append(Array(ids.dropFirst()))
+            }
+            let edges = parents.map { $0.compactMap { index[$0] } }
+            var seen = [Int](repeating: -1, count: edges.count)
+            var counts = [String: Int]()
+            for (mark, head) in heads.enumerated() {
+                var stack = index[Substring(head)].map { [$0] } ?? []
+                var count = 0
+                while let commit = stack.popLast() {
+                    guard seen[commit] != mark else { continue }
+                    seen[commit] = mark
+                    count += 1
+                    stack += edges[commit]
+                }
+                counts[head] = count
+            }
+            return counts
+        }
     }
 
     /// Counts changed paths in `git status --porcelain=v1 -z` output and lists the ignored ones. A rename or copy
@@ -1254,11 +1363,14 @@ package enum WorktreeCensus {
         guard bases.status == 0, !bases.truncated, found.count == 1 else { return false }
         let ancestor = String(found[0])
         if ancestor == head { return true }
-        let branch = try await changes(ancestor, head, git)
+        // One Git process compares both; the second comparison only counts when the branch changed something.
+        let diffs = try await changes(
+            ancestor == base ? [(ancestor, head)] : [(ancestor, head), (head, base)], git)
+        let branch = diffs[0]
         if branch.isEmpty { return true }
         // A nonempty change strictly ahead of the base has no counterpart to compare.
         if ancestor == base { return false }
-        let gap = try await changes(head, base, git)
+        let gap = diffs[1]
         let overlap = branch.keys.filter { gap[$0] != nil }
         guard overlap.count <= mergeLimit else { return false }
         for path in overlap {
@@ -1270,10 +1382,9 @@ package enum WorktreeCensus {
             let merged = try await git.run(
                 ["merge-file", "-p", "--object-id", ours.oid, original.oid, theirs.oid], accepting: Set(0...255)
             )
-            guard merged.status == 0, !merged.truncated else { return false }
-            let hash = try await git.run(["hash-object", "--no-filters", "--stdin"], input: merged.out)
-            guard String(decoding: hash.out, as: UTF8.self).trimmingCharacters(in: .newlines) == ours.oid
-            else { return false }
+            guard merged.status == 0, !merged.truncated, blobID(merged.out, like: ours.oid) == ours.oid else {
+                return false
+            }
         }
         return true
     }
@@ -1283,24 +1394,49 @@ package enum WorktreeCensus {
         let oid: String
     }
 
-    /// Paths that differ between two commits, with each side's blob (nil when absent).
-    private static func changes(_ from: String, _ to: String, _ git: Git) async throws
-        -> [String: (old: Blob?, new: Blob?)]
+    /// The object ID `hash-object --no-filters` gives `data` as a blob, in the hash function of `example`.
+    static func blobID(_ data: Data, like example: String) -> String {
+        var object = Data("blob \(data.count)\0".utf8)
+        object.append(data)
+        let digest =
+            example.utf8.count == 64
+            ? Array(SHA256.hash(data: object)) : Array(Insecure.SHA1.hash(data: object))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// For each pair of commits, the paths that differ from the first to the second with each side's blob (nil when
+    /// absent), from one `diff-tree --stdin`. Each input line names a commit and then the commit to compare it with,
+    /// and `--always` heads every comparison with that commit, so an empty one still shows.
+    private static func changes(_ pairs: [(from: String, to: String)], _ git: Git) async throws
+        -> [[String: (old: Blob?, new: Blob?)]]
     {
-        let fields = try await git.fields([
-            "diff-tree", "-r", "-z", "--no-renames", "--no-abbrev", "--ignore-submodules=none", from, to,
-        ])
-        var result = [String: (old: Blob?, new: Blob?)]()
-        var index = 0
-        while index + 1 < fields.count {
-            let meta = fields[index].dropFirst().split(separator: " ").map(String.init)
-            index += 2
-            guard meta.count >= 4 else { throw Failure("Git returned an unexpected comparison.") }
-            func blob(_ mode: String, _ oid: String) -> Blob? {
-                mode == "000000" ? nil : Blob(mode: mode, oid: oid)
-            }
-            result[fields[index - 1]] = (blob(meta[0], meta[2]), blob(meta[1], meta[3]))
+        let unexpected = Failure("Git returned an unexpected comparison.")
+        let fields = try await git.bytes(
+            [
+                "diff-tree", "--stdin", "--always", "-r", "-z", "--no-renames", "--no-abbrev",
+                "--ignore-submodules=none",
+            ],
+            input: Data(pairs.map { "\($0.to) \($0.from)\n" }.joined().utf8)
+        ).nulFields()
+        func blob(_ mode: String, _ oid: String) -> Blob? {
+            mode == "000000" ? nil : Blob(mode: mode, oid: oid)
         }
+        var result = [[String: (old: Blob?, new: Blob?)]]()
+        var index = 0
+        while index < fields.count {
+            let field = fields[index]
+            index += 1
+            guard field.hasPrefix(":") else {
+                guard result.count < pairs.count, field == pairs[result.count].to else { throw unexpected }
+                result.append([:])
+                continue
+            }
+            let meta = field.dropFirst().split(separator: " ").map(String.init)
+            guard !result.isEmpty, index < fields.count, meta.count >= 4 else { throw unexpected }
+            result[result.count - 1][fields[index]] = (blob(meta[0], meta[2]), blob(meta[1], meta[3]))
+            index += 1
+        }
+        guard result.count == pairs.count else { throw unexpected }
         return result
     }
 
@@ -1335,13 +1471,18 @@ package enum WorktreeCensus {
         return (results, skipped)
     }
 
-    /// Dispatch doesn't inherit task-local values. Pass the survey's caches to the blocking walk.
+    /// Dispatch doesn't inherit task-local values or priority. Pass the survey's caches to the blocking walk and run
+    /// it at the caller's priority: at utility, a walk's disk reads wait behind every busier process's.
     private static func offload<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
         let cache = SurveyCache.current
         let index = DiskIndex.current
         let shared = SharedIndex.current
+        // The same classes `Command` gives the survey's Git processes.
+        let priority = Task.currentPriority
+        let qos: DispatchQoS.QoSClass =
+            priority >= .userInitiated ? .userInitiated : priority <= .background ? .background : .utility
         return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
+            DispatchQueue.global(qos: qos).async {
                 let result = SurveyCache.$current.withValue(cache) {
                     DiskIndex.$current.withValue(index) {
                         SharedIndex.$current.withValue(shared) { work() }
