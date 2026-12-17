@@ -41,12 +41,14 @@ struct TidyExecutor: Sendable {
     static let planSeconds: TimeInterval = 4 * 3600
     /// A census older than this is taken again before the next item. Bollard's workloads are read this often too.
     static let censusSeconds: TimeInterval = 30
-    /// Developer outputs are proved a batch at a time, then share one census taken after the batch's last proof.
-    /// The batch stops growing after `proofSeconds` and its census is used for `recheckSeconds`, about as long as
-    /// one census per output used to take on a busy Mac. An output the census is too old for is proved again.
-    /// Browser caches share a census for `recheckSeconds` too.
-    static let proofBatch = 64
-    static let proofSeconds: TimeInterval = 1
+    /// Developer outputs are proved a batch at a time, four at once, then share a census taken after the batch's
+    /// last proof. The batch stops growing after `proofSeconds`. A census serves it for `recheckSeconds`, about as
+    /// long as one census per output used to take on a busy Mac, and the next output then gets a new one. Proofs are
+    /// used for `proofLife` from the batch's start, as long as one used to wait for the census and Bollard. An older
+    /// one is proved again. Browser caches share a census for `recheckSeconds` too.
+    static let proofBatch = 256
+    static let proofSeconds: TimeInterval = 3
+    static let proofLife: TimeInterval = 10
     static let recheckSeconds: TimeInterval = 2
     /// Time allowed to re-walk one target before acting on it.
     static let walkSeconds: TimeInterval = 120
@@ -369,7 +371,8 @@ struct TidyExecutor: Sendable {
         _ activity: Activity
     ) async {
         let batch = upcoming.prefix { $0.rule == rule.id }.prefix(Self.proofBatch).map(WorktreeState.stripped)
-        let end = Date().addingTimeInterval(Self.proofSeconds)
+        let began = Date()
+        let end = began.addingTimeInterval(Self.proofSeconds)
         var users = [String: Result<[URL], any Error>]()
         await withTaskGroup(of: (String, Result<[URL], any Error>).self) { group in
             var rest = batch[...]
@@ -391,7 +394,7 @@ struct TidyExecutor: Sendable {
             }
         }
         guard !Task.isCancelled else { return }
-        await activity.share(users)
+        await activity.share(users, since: began)
     }
 
     /// A developer output's proof with the census taken after it.
@@ -410,6 +413,7 @@ struct TidyExecutor: Sendable {
         private var captured: Date
         private var workloads: (result: Result<BollardActivity, any Error>, read: Date)?
         private var proofs = [String: Result<[URL], any Error>]()
+        private var proved = Date.distantPast
         private var shared: (census: TidyContext, captured: Date)?
 
         init(_ executor: TidyExecutor, _ context: TidyContext, captured: Date, bollard: Bool) {
@@ -427,18 +431,25 @@ struct TidyExecutor: Sendable {
             return context
         }
 
-        func share(_ users: [String: Result<[URL], any Error>]) async {
+        func share(_ users: [String: Result<[URL], any Error>], since began: Date) async {
             shared = nil
             proofs = users
+            proved = began
             shared = (await capture(reusingWorkloads: true), Date())
         }
 
-        /// Nil once the shared census is older than `recheckSeconds`.
-        func proof(of finding: TidyFinding) -> Proof? {
-            guard let shared, Date().timeIntervalSince(shared.captured) <= TidyExecutor.recheckSeconds,
-                let users = proofs[finding.id]
+        /// Nil once the batch is older than `proofLife`. Takes a new census when the shared one is older than
+        /// `recheckSeconds`, so every census still follows the proofs it serves.
+        func proof(of finding: TidyFinding) async -> Proof? {
+            guard let users = proofs[finding.id],
+                Date().timeIntervalSince(proved) <= TidyExecutor.proofLife
             else { return nil }
-            return Proof(users: users, census: shared.census)
+            if let shared, Date().timeIntervalSince(shared.captured) <= TidyExecutor.recheckSeconds {
+                return Proof(users: users, census: shared.census)
+            }
+            let census = await capture(reusingWorkloads: true)
+            shared = (census, Date())
+            return Proof(users: users, census: census)
         }
 
         private func capture(reusingWorkloads: Bool) async -> TidyContext {
