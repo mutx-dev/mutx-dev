@@ -16,13 +16,13 @@ See the [tap instructions](https://github.com/mutx-dev/homebrew-tap#mutx-for-mac
 
 ## Your first cleanup
 
-Pick a level and press **Nuke**. Scanning moves nothing, and everything you nuke goes to the Trash.
+Pick a level and press **Nuke**. Scanning moves nothing. Caches and scratch that rebuild themselves are deleted for good, so the space comes back at once; everything else you nuke goes to the Trash.
 
 - **Sweep** clears caches, logs, build output and agent worktrees.
 - **Deep** also clears simulators, Docker, old Xcode, archives, toolchains, old sessions and screenshots.
 - **MOAB** also clears music, movies, downloads, large apps, local models, virtual machine disks, agent `.context` folders and device backups.
 
-One scan serves all three levels, so switching is instant. Everything found is included: turn off a category, or open it to leave out single items. Sweep and Deep skip anything used in the last hour; MOAB doesn't. Deep and MOAB ask once before moving. When the cleanup finishes, **Empty Trash** deletes what it moved and gives the space back.
+One scan serves all three levels, so switching is instant. Everything found is included: turn off a category, or open it to leave out single items. Sweep and Deep skip anything used in the last hour; MOAB doesn't. Deep and MOAB ask once before moving. When the cleanup finishes, **Empty Trash** deletes what it moved to Trash and gives that space back too.
 
 MUTX rechecks each item and skips protected, changed or busy files. The optional [Bollard](https://getbollard.pages.dev/) companion also identifies active project folders. [Install the signed app](docs/guide.md#use-mutx-with-bollard) to use it.
 

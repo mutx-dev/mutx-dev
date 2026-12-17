@@ -51,10 +51,15 @@ final class TidyFixture: Sendable {
     }
 
     /// Idle checks run two hours ahead, so fixtures made a moment ago count as idle for rules that need one hour.
-    func executor(_ rules: [any TidyRule], holders: [Liveness.Holder] = [], complete: Bool = true)
+    /// Without `purge` items that rebuild themselves go to the stand-in Trash too, as they do when the purge folder
+    /// can't be made, so tests of Trash, Undo and grace act on any rule.
+    func executor(
+        _ rules: [any TidyRule], holders: [Liveness.Holder] = [], complete: Bool = true, purge: Bool = false
+    )
         -> TidyExecutor
     {
         var executor = TidyExecutor(rules: rules, directory: support)
+        if !purge { executor.purge = nil }
         executor.census = { _ in Liveness(holders: holders, programs: [], complete: complete) }
         executor.clock = { Date().addingTimeInterval(7200) }
         let trash = trash

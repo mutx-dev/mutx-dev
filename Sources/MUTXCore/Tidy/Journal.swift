@@ -89,6 +89,8 @@ package actor TidyJournal {
         var freeable: Int64?
         var worktree: TidyEntry.Worktree?
         var repository: TidyEntry.Repository?
+        /// Where in the purge folder an item that rebuilds itself goes to be deleted for good.
+        var purge: String?
     }
 
     /// Why an intended action didn't happen. `failed` is false when MUTX stopped before acting.
@@ -455,7 +457,8 @@ package actor TidyJournal {
 
     /// Completes intents left without an outcome by a crash. Call only while holding the tidy lock, so no other
     /// process is between acting and recording. An item still in place was never touched; one found in its
-    /// volume's Trash by identity is recorded as trashed, so Undo works; anything else is recorded as failed.
+    /// volume's Trash by identity is recorded as trashed, so Undo works; one found where the purge folder takes it
+    /// is recorded as deleted; anything else is recorded as failed. Call before emptying the purge folder.
     func reconcile(trash: (URL) -> URL?) -> Int {
         refresh()
         var resolved = 0
@@ -469,6 +472,21 @@ package actor TidyJournal {
                             outcome: Outcome(
                                 id: intent.id, reason: "MUTX stopped before acting on this item.", failed: false
                             ))
+                    } else if let purge = intent.purge {
+                        line =
+                            Self.purging(target, at: purge)
+                            ? Line(
+                                entry: TidyEntry(
+                                    id: intent.id, run: run, rule: intent.rule ?? "", original: target.path,
+                                    trashed: nil, bytes: intent.bytes ?? 0, date: Date(), state: .deleted,
+                                    restore: nil, freeable: intent.freeable),
+                                unattended: intent.unattended)
+                            : Line(
+                                outcome: Outcome(
+                                    id: intent.id,
+                                    reason:
+                                        "MUTX stopped while deleting this item, and it isn’t in place or in MUTX’s purge folder.",
+                                    failed: true))
                     } else if let (found, identity) = Self.find(
                         target, in: trash(url.deletingLastPathComponent()))
                     {
@@ -510,6 +528,16 @@ package actor TidyJournal {
         return resolved
     }
 
+    /// True when the item at `spot` is now at `path` in the purge folder, which only MUTX empties.
+    private static func purging(_ spot: Spot, at path: String) -> Bool {
+        let url = URL(filePath: path)
+        guard let (fd, _) = try? openRoot(url.deletingLastPathComponent()) else { return false }
+        defer { close(fd) }
+        var info = stat()
+        return fstatat(fd, url.lastPathComponent, &info, AT_SYMLINK_NOFOLLOW) == 0
+            && Int64(info.st_dev) == spot.device && UInt64(info.st_ino) == spot.inode
+    }
+
     /// The item in `trash` whose device and inode match `spot`, with the identity Undo needs.
     private static func find(_ spot: Spot, in trash: URL?) -> (URL, Identity)? {
         guard let trash, let (fd, bin) = try? openRoot(trash) else { return nil }
@@ -533,12 +561,33 @@ package actor TidyJournal {
         return nil
     }
 
+    /// Ids of `run`'s entries MUTX moved to the purge folder to delete for good. The purge deletes only entries with
+    /// these names, so an item MUTX refused after moving it, or one a crash left unrecorded, is never deleted.
+    package func purgeable(run: String) -> Set<String> {
+        refresh()
+        return Set(
+            itemIDs.filter { id in
+                items[id].map { $0.entry.run == run && [.deleted, .retained].contains($0.entry.state) } ?? false
+            })
+    }
+
+    /// Records how emptying `run`'s purge folder went. Entries in `left` are still there, wholly or in part, so their
+    /// space isn't back and the next launch tries again; the rest of what was approved is gone.
+    package func purged(run: String, left: Set<String>, now: Date = Date()) throws {
+        for id in purgeable(run: run) {
+            guard let current = items[id]?.entry.state else { continue }
+            let state: TidyEntry.State = left.contains(id) ? .retained : .deleted
+            if state != current { try append(Line(change: Change(id: id, state: state, date: now))) }
+        }
+    }
+
     /// Bytes entries since `since` that haven't been put back promised to free. Items still in Trash give theirs
-    /// back when Trash is emptied.
+    /// back when Trash is emptied; deleted items as soon as the purge folder is emptied. Retained items count once
+    /// MUTX manages to delete them.
     package func reclaimed(since: Date) -> Int64 {
         refresh()
         return items.values.reduce(0) { total, item in
-            item.entry.date >= since && item.entry.state != .restored ? total &+ item.entry.promised : total
+            item.entry.date >= since ? total &+ item.entry.reclaimed : total
         }
     }
 

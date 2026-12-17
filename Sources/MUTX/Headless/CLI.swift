@@ -43,7 +43,13 @@ enum Headless {
         let arguments = Array(arguments.dropFirst())
         guard requestsCommand(arguments) else { return }
         reexecuteThroughSymlink()
-        Task.detached(priority: priority(arguments)) { exit(await run(arguments) ?? 0) }
+        Task.detached(priority: priority(arguments)) {
+            let code = await run(arguments) ?? 0
+            // Reports wait for what a run deleted for good. Anything still being deleted finishes before exit, or at
+            // the next launch.
+            await Purger.shared.drained()
+            exit(code)
+        }
         dispatchMain()
     }
 

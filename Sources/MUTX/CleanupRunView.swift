@@ -49,7 +49,7 @@ struct CleanupRunView: View {
         VStack(alignment: .leading, spacing: 15) {
             Text(
                 tidy.stopping
-                    ? "Stopping cleanup" : tidy.moveCount == nil ? "Checking your files" : "Moving to Trash"
+                    ? "Stopping cleanup" : tidy.moveCount == nil ? "Checking your files" : "Cleaning up"
             )
             .font(.system(size: 27, weight: .semibold)).tracking(-0.7)
             Text(
@@ -67,25 +67,39 @@ struct CleanupRunView: View {
             Text(
                 run.moved == 0
                     ? "Nothing moved"
-                    : run.freed.map { "\(Readout.size($0)) freed" } ?? "\(Readout.size(run.bytes)) in Trash"
+                    : run.freed != nil || run.deleted > 0
+                        ? "\(Readout.size(run.deleted &+ (run.freed ?? 0))) freed"
+                        : "\(Readout.size(run.bytes)) in Trash"
             )
             .font(.system(size: 34, weight: .semibold)).tracking(-1.1)
             .monospacedDigit().lineLimit(1).minimumScaleFactor(0.68)
             if run.moved > 0 {
                 let kept = max(0, run.count - run.moved)
                 Text(
-                    "\(run.moved.formatted()) \(run.moved == 1 ? "item" : "items") moved"
+                    "\(run.moved.formatted()) \(run.moved == 1 ? "item" : "items") cleared"
+                        + (run.deleted > 0 && run.trashed > 0 ? " · \(run.trashed.formatted()) in Trash" : "")
+                        + (run.retained == 0 ? "" : " · \(run.retained.formatted()) not fully deleted")
                         + (kept == 0 ? "" : " · \(kept.formatted()) left in place")
                 )
                 .font(.system(size: 14, weight: .medium))
                 Text(
-                    run.freed == nil
-                        ? "Empty it to get the space back now, or Undo to put everything back."
-                        : run.left > 0
-                            ? "\(run.left.formatted()) changed or protected \(run.left == 1 ? "item stays" : "items stay"). Undo puts \(run.left == 1 ? "it" : "them") back."
-                            : "Gone for good. Shared files may free a little less."
+                    run.trashed == 0
+                        ? "Gone for good. Caches and scratch like these rebuild themselves when needed."
+                        : run.freed == nil
+                            ? run.deleted > 0
+                                ? "What rebuilds itself is gone for good. Empty Trash to get the rest back now, or Undo to put it back."
+                                : "Empty it to get the space back now, or Undo to put everything back."
+                            : run.left > 0
+                                ? "\(run.left.formatted()) changed or protected \(run.left == 1 ? "item stays" : "items stay"). Undo puts \(run.left == 1 ? "it" : "them") back."
+                                : "Gone for good. Shared files may free a little less."
                 )
                 .foregroundStyle(.white.opacity(0.72)).fixedSize(horizontal: false, vertical: true)
+                if run.retained > 0 {
+                    Text(
+                        "MUTX couldn’t delete all of \(run.retained == 1 ? "one item" : "\(run.retained.formatted()) items"), so \(run.retained == 1 ? "its" : "their") space isn’t counted. It tries again next launch."
+                    )
+                    .foregroundStyle(.white.opacity(0.72)).fixedSize(horizontal: false, vertical: true)
+                }
             } else {
                 Text("Your files are still in place. Check the report for details.")
                     .foregroundStyle(.white.opacity(0.74)).lineLimit(3).fixedSize(
@@ -93,7 +107,7 @@ struct CleanupRunView: View {
             }
         }.accessibilityElement(children: .combine)
         HStack(spacing: 19) {
-            if run.moved > 0 && run.freed == nil {
+            if run.trashed > 0 && run.freed == nil {
                 Button(run.emptying ? "Emptying…" : "Empty Trash") { Task { await tidy.emptyTrash() } }
                     .buttonStyle(PrimaryAction(emphasized: true)).disabled(run.emptying)
                     .help("Permanently delete what this cleanup moved. Nothing else in Trash is touched.")
@@ -102,7 +116,7 @@ struct CleanupRunView: View {
                 Button("Done") { tidy.closeResult() }
                     .buttonStyle(PrimaryAction(emphasized: true)).keyboardShortcut(.defaultAction)
             }
-            if run.moved > 0 && (run.freed == nil || run.left > 0) && !run.emptying && tidy.banner != nil {
+            if run.trashed > 0 && (run.freed == nil || run.left > 0) && !run.emptying && tidy.banner != nil {
                 Button {
                     tidy.undoBanner()
                 } label: {
@@ -118,7 +132,7 @@ struct CleanupRunView: View {
         let skipped = report.run.skipped
         return VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(skipped.isEmpty ? "Moved to Trash" : "What stayed in place")
+                Text(skipped.isEmpty ? "Cleaned up" : "What stayed in place")
                     .font(.system(size: 15, weight: .semibold)).tracking(-0.2)
                 Spacer()
                 Button("View report…") { tidy.report = report }

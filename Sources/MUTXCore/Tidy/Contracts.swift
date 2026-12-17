@@ -297,12 +297,17 @@ package struct TidyEntry: Codable, Sendable, Identifiable, Hashable {
         case purged
         /// Put back by the user.
         case restored
+        /// Rebuilds itself, so MUTX deleted it for good instead of moving it to Trash. Nothing to put back.
+        case deleted
+        /// Approved for deleting for good, but MUTX couldn't delete all of it, for example because a locked file or a
+        /// mounted volume is inside. Its space isn't back. MUTX tries again at its next launch. Nothing to put back.
+        case retained
     }
     package let id: String
     package let run: String
     package let rule: String
     package let original: String
-    /// Where the item went in Trash, if it was trashed.
+    /// Where the item went in Trash, if it was trashed. Nil for an item deleted for good.
     package let trashed: String?
     package let bytes: Int64
     package let date: Date
@@ -336,6 +341,9 @@ package struct TidyEntry: Codable, Sendable, Identifiable, Hashable {
 
     /// What this entry promised to free.
     package var promised: Int64 { freeable ?? bytes }
+    /// What it counts toward the space cleanups gave back: nothing once put back, or while MUTX couldn't finish
+    /// deleting it. Every total of reclaimed space goes through this.
+    package var reclaimed: Int64 { [.restored, .retained].contains(state) ? 0 : promised }
 }
 
 package struct TidyRun: Codable, Sendable, Identifiable {
@@ -400,6 +408,10 @@ package struct TidyRun: Codable, Sendable, Identifiable {
     package var promised: Int64 { entries.reduce(0) { $0 &+ $1.promised } }
     /// The part of `promised` sitting in Trash: it comes back only when Trash is emptied.
     package var inTrash: Int64 { entries.filter { $0.state == .trashed }.reduce(0) { $0 &+ $1.promised } }
+    /// The part of `promised` MUTX deleted for good right away, because it rebuilds itself.
+    package var deleted: Int64 { entries.filter { $0.state == .deleted }.reduce(0) { $0 &+ $1.promised } }
+    /// Entries approved for deleting for good that MUTX couldn't delete completely. Not counted in `deleted`.
+    package var retained: Int { entries.count { $0.state == .retained } }
     /// True when the run did nothing because another tidy held the lock.
     package var busy: Bool { entries.isEmpty && skipped == [.busy] }
 }

@@ -10,7 +10,15 @@ struct CleanupRunState: Identifiable {
     var started: TimeInterval = CACurrentMediaTime()
     private(set) var finished: TimeInterval?
     private(set) var report: CleanupReport?
+    /// What sits in Trash, and how many items.
     private(set) var bytes: Int64 = 0
+    private(set) var trashed = 0
+    /// What was deleted for good because it rebuilds itself. Counted as back from the start; corrected by `settle`
+    /// once the purge folder is emptied.
+    private(set) var deleted: Int64 = 0
+    /// Items approved for deleting for good that MUTX couldn't delete completely. Their space isn't back.
+    private(set) var retained = 0
+    /// Items cleared either way.
     private(set) var moved = 0
     /// Set once the person empties this run's items from Trash.
     var freed: Int64?
@@ -22,10 +30,28 @@ struct CleanupRunState: Identifiable {
         guard finished == nil else { return }
         self.report = report
         finished = time
-        for item in report.removed where item.state == .trashed {
-            moved += 1
-            bytes &+= item.bytes
+        for item in report.removed {
+            switch item.state {
+            case .trashed:
+                moved += 1
+                trashed += 1
+                bytes &+= item.bytes
+            case .deleted:
+                moved += 1
+                deleted &+= item.promised
+            case .retained:
+                moved += 1
+                retained += 1
+            case .removed, .purged, .restored: break
+            }
         }
+    }
+
+    /// Takes what deleting for good actually did, once it's done: `run` as the journal records it then.
+    mutating func settle(_ run: TidyRun) {
+        guard report?.run.id == run.id else { return }
+        deleted = run.deleted
+        retained = run.retained
     }
 
     var release: TimeInterval? {

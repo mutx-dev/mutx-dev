@@ -88,8 +88,12 @@ struct HeadlessEnvironment: Sendable {
             survey: { await TidyEngine.survey($0, rules: $1) },
             publish: { await TidyEngine.publish($0, context: $1) },
             status: { TidyStatus.read() },
-            apply: { await TidyEngine.apply($0, trigger: $1, context: $2) },
-            tidy: { await TidyEngine.tidy(trigger: $0, context: $1) },
+            // Reports wait for what was deleted for good, so they never count space that didn't come back.
+            apply: { await TidyEngine.settled(await TidyEngine.apply($0, trigger: $1, context: $2)) },
+            tidy: {
+                let (survey, run) = await TidyEngine.tidy(trigger: $0, context: $1)
+                return (survey, await TidyEngine.settled(run))
+            },
             runs: { await TidyJournal.shared.runs(limit: .max) },
             undoable: { await TidyJournal.shared.undoable($0) },
             restore: { await TidyEngine.restore($0) },
@@ -921,6 +925,12 @@ struct Tidier: Sendable {
             if let freed = run.space?.freed {
                 parts.append("free space \(freed >= 0 ? "+" : "−")\(size(abs(freed))) during the run")
             }
+            if run.deleted > 0 { parts.append("\(size(run.deleted)) deleted for good") }
+            if run.retained > 0 {
+                parts.append(
+                    "\(run.retained) \(run.retained == 1 ? "item" : "items") not fully deleted, retried next launch"
+                )
+            }
             if run.inTrash > 0 { parts.append("\(size(run.inTrash)) returns when Trash is emptied") }
         }
         if let purge = run.purge {
@@ -963,7 +973,7 @@ struct Tidier: Sendable {
         [
             "run": run.id, "trigger": run.trigger.rawValue, "started": stamp(run.started),
             "finished": run.finished.map(stamp) ?? NSNull(), "bytes": run.bytes, "promised": run.promised,
-            "inTrash": run.inTrash,
+            "inTrash": run.inTrash, "deleted": run.deleted, "retained": run.retained,
             "space": run.space.map { space -> Any in
                 [
                     "freeBefore": space.before.free,

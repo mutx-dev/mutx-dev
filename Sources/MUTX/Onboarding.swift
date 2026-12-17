@@ -438,8 +438,8 @@ struct Onboarding: View {
                 .pickerStyle(.menu).fixedSize()
                 Text(
                     grace == 0
-                        ? "Items stay in Trash until you empty it."
-                        : "After this period, MUTX can permanently delete items it moved automatically."
+                        ? "Items stay in Trash until you empty it. Caches that rebuild themselves skip Trash."
+                        : "After this period, MUTX can permanently delete items it moved automatically. Caches that rebuild themselves skip Trash."
                 ).font(.system(size: 12)).foregroundStyle(Ink.muted).padding(.top, -14)
             } else {
                 ReportMessage(message: "Hourly cleanup is off. Turn it on anytime in Settings.", icon: "clock")

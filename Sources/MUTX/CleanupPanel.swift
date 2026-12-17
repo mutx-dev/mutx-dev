@@ -129,17 +129,29 @@ struct CleanupPanel: View {
         chosen.count { $0.action.kind == .command || $0.action.kind == .pruneWorktrees }
     }
 
+    /// Caches and scratch that rebuild themselves skip Trash, so their space comes back at once.
+    private var deleting: Int {
+        chosen.count { TidyEngine.removesForGood($0, policy: tidy.policy) }
+    }
+
     private var confirmation: String {
         let personal = chosen.filter { $0.rule.hasPrefix("personal-") }.reduce(Int64(0)) { $0 &+ $1.bytes }
         var lines = ["Anything in use or changed since the scan stays put."]
         if personal > 0 {
             lines.append("This includes \(Readout.size(personal)) of your music, movies, downloads and apps.")
         }
+        if deleting > 0 {
+            lines.append(
+                "\(deleting.formatted()) \(deleting == 1 ? "item rebuilds itself and is" : "items rebuild themselves and are") deleted for good."
+            )
+        }
+        if permanent > 0 {
+            lines.append(
+                "\(permanent.formatted()) \(permanent == 1 ? "item" : "items"), such as simulators and Docker data, can’t be put back."
+            )
+        }
         lines.append(
-            permanent == 0
-                ? "Put things back from History."
-                : "\(permanent.formatted()) \(permanent == 1 ? "item" : "items"), such as simulators and Docker data, can’t be put back. Everything else can, from History."
-        )
+            permanent + deleting == 0 ? "Put things back from History." : "Everything else can, from History.")
         return lines.joined(separator: " ")
     }
 
@@ -152,7 +164,7 @@ struct CleanupPanel: View {
     }
 
     private var scanTitle: String {
-        if tidy.applying { return "Moving to Trash" }
+        if tidy.applying { return "Cleaning up" }
         if let status = progress { return status.checking }
         return "Finding everything you can clear"
     }
@@ -259,7 +271,15 @@ struct CleanupPanel: View {
         if preview?.census.complete == false { return "MUTX couldn’t check running apps. Scan again." }
         guard let plan else { return "Scanning moves nothing." }
         if plan.findings.isEmpty { return "Nothing to clear." }
-        if permanent > 0 { return "Simulators and Docker data are deleted. Everything else goes to the Trash." }
+        if permanent > 0 {
+            return deleting > 0
+                ? "Simulators, Docker data and caches that rebuild themselves are deleted. Everything else goes to the Trash."
+                : "Simulators and Docker data are deleted. Everything else goes to the Trash."
+        }
+        if deleting > 0 {
+            return
+                "Caches and scratch that rebuild themselves are deleted for good. Everything else goes to the Trash."
+        }
         return "Everything goes to the Trash. Put it back from History."
     }
 

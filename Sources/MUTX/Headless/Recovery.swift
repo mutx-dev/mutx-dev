@@ -15,7 +15,7 @@ extension Tidier {
             }
         } else {
             runs = history.filter { run in
-                run.entries.contains { $0.state == .trashed || $0.state == .purged }
+                run.entries.contains { [.trashed, .purged, .deleted, .retained].contains($0.state) }
             }
         }
         let available = await environment.undoable(runs.flatMap(\.entries).filter { $0.state == .trashed })
@@ -74,6 +74,10 @@ extension Tidier {
         switch entry.state {
         case .restored: return "Already put back."
         case .removed: return "This action has no Trash copy."
+        case .deleted: return "MUTX deleted this for good because it rebuilds itself. It has no Trash copy."
+        case .retained:
+            return
+                "MUTX started deleting this for good because it rebuilds itself, but couldn’t finish. It has no Trash copy. MUTX tries again next launch."
         case .trashed where entry.held: return "The system helper checks availability when you request Undo."
         case .trashed, .purged: break
         }
@@ -84,7 +88,7 @@ extension Tidier {
 
     /// Fixed instructions for a missing Trash copy. No action is executed and the receipt supplies no code.
     private static func recreation(_ entry: TidyEntry) -> (kind: String, steps: [String])? {
-        guard entry.state == .trashed || entry.state == .purged else { return nil }
+        guard [.trashed, .purged, .deleted, .retained].contains(entry.state) else { return nil }
         if entry.repository != nil {
             return (
                 "github-checkout",

@@ -8,11 +8,11 @@ MUTX checks open files and active processes. The optional signed [Bollard](https
 
 The [three levels](guide.md#clean-up) are one-time cleanups. Changing levels leaves saved rules, idle times and schedules unchanged. One survey at MOAB's breadth serves all three; each level is a filter over it. Everything a level finds is included until the user turns off a category or item. Sweep and Deep skip anything with activity in the last hour; MOAB applies only each rule's own checks.
 
-- **Sweep** clears tool caches, logs, diagnostic reports, temporary tool files, build output and agent worktrees that are landed, abandoned or clean. It moves items without asking.
+- **Sweep** clears tool caches, logs, diagnostic reports, temporary tool files, build output and agent worktrees that are landed, abandoned or clean. It acts without asking. What rebuilds itself is [deleted for good](#deleted-for-good); everything else moves to Trash.
 - **Deep** adds simulators, Docker build cache, dangling images and stopped containers, old Xcode versions, archives, toolchains, old agent sessions and screenshots, and caches from closed browsers. It asks once.
 - **MOAB** adds music, movies, downloads, large apps, local models, virtual machine disks, agent `.context` folders and device backups. It asks once.
 
-The confirmation for Deep and MOAB names the personal files included and how many items run a permanent command (simulators, Docker data, Git worktree records). Everything else moves to Trash. After a run, **Empty Trash** permanently deletes what that run moved, checking each item, and every file inside a folder, against the identity and move time in the journal. Changed items stay in Trash and Undo still covers them.
+The confirmation for Deep and MOAB names the personal files included, how many items run a permanent command (simulators, Docker data, Git worktree records) and how many rebuild themselves and are deleted for good. Everything else moves to Trash. After a run, **Empty Trash** permanently deletes what that run moved, checking each item, and every file inside a folder, against the identity and move time in the journal. Changed items stay in Trash and Undo still covers them.
 
 **Browser caches** in Deep and MOAB cover known web and code cache layouts under `~/Library/Caches` for supported Chromium browsers and Firefox. The `browser-caches` rule checks for a closed browser, an idle profile and 24 hours of inactivity by default. It skips unrecognized cache contents. History, cookies, logins and site data stay in place.
 
@@ -57,7 +57,7 @@ Without Full Disk Access macOS won't let MUTX list `~/.Trash`. MUTX opens the fo
 
 **Actions by kind:**
 
-- `trash`: Finder Trash, with a persistent receipt.
+- `trash`: Finder Trash, with a persistent receipt. For a `regenerable` rule, MUTX [deletes the item for good](#deleted-for-good) instead.
 - `removeWorktree`: for a clean linked worktree. At plan time MUTX records its commit, branch and a hash of `git status`. Just before acting, under a per-repository lock, it recomputes them, and it refuses if anything changed or Git is mid-operation. It then moves the folder to Trash, then Git's record of the worktree, but only if a dry-run prune lists exactly that entry. It never runs a real prune, `git clean` or `--force`. Undo puts the record back, then the folder, then runs `git worktree repair`.
 - `pruneWorktrees`: removes admin data only.
 - `command`: a short allowlist of vendor commands, such as `xcrun simctl delete <udid>`.
@@ -85,7 +85,7 @@ MUTX checks processes again after Git verification, including Bollard workloads 
 **Dependencies and build output.** Two rules share one walk of the project folders and the same evidence for every folder. Git ignores it and tracks nothing inside it. Git tracks the manifest beside it (`package.json`, `Package.swift`, `Cargo.toml`, …). Where the kind has lockfiles, one pins what an install would restore. No process works anywhere in the checkout or in a worktree that links to the folder. The checkout has no edit, index change or untracked file newer than the rule's idle time. For build output, MUTX read the whole tree, so its newest write counts as activity.
 
 - `idle-dependencies` (`recoverable`, two weeks): `node_modules`, `.venv`, `venv`, `Pods`, `.terraform` and `.pixi`. Restoring them takes a lockfile install (`npm ci`, `uv sync`, `pod install`), which the finding names. Packages installed by hand don't come back.
-- `idle-build-outputs` (`regenerable`, 72 hours): `.build`, `target`, `DerivedData` inside a checkout, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.gradle`, `.angular`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.tox`, `.nox`, `.zig-cache`, `zig-cache`, `.stack-work` and `dist-newstyle`. The next build recreates them. These folders must be idle for three days by default. The scan and the final check both keep nested checkouts. The selected Trash period applies to these builds too.
+- `idle-build-outputs` (`regenerable`, 72 hours): `.build`, `target`, `DerivedData` inside a checkout, `.next`, `.turbo`, `.nuxt`, `.svelte-kit`, `.parcel-cache`, `.gradle`, `.angular`, `.dart_tool`, `.mypy_cache`, `.pytest_cache`, `.ruff_cache`, `.tox`, `.nox`, `.zig-cache`, `zig-cache`, `.stack-work` and `dist-newstyle`. The next build recreates them. These folders must be idle for three days by default. The scan and the final check both keep nested checkouts. Like other `regenerable` items they're deleted for good, unless you keep everything in Trash.
 - `build-caches` still takes stale compiler and bundler caches inside the build folders of checkouts in use.
 
 **Tool caches.** A cache in home that one tool owns is cleared with that tool's own command when it has one that works outside a project, and moved to Trash otherwise. Each command is on the executor's allowlist, runs from `/` with a fixed environment, and names the cache folder explicitly, so a location in the tool's own configuration can't send it somewhere MUTX didn't check. A Corepack shim never counts as the tool, because it may download a package manager first. Each cache waits while a program that writes it runs.
@@ -105,7 +105,7 @@ A command's removal can't be undone from Trash. The journal records it as remove
 
 **New rules:** a rule an update adds that is `regenerable` joins automatic tidying when the master switch is on, and the app names it. Any other new rule suggests until the person chooses.
 
-**Trash and recovery.** Automatic moves stay in Trash for at least `policy.graceHours` (72 hours by default). Zero leaves them there until you empty Trash. MUTX only purges an automatic move if its identity still matches and the folder and its contents have stayed unchanged since the move. Missing timestamps, including older receipts, keep the item in Trash. Manual moves stay until you empty it. The optional helper holds system items separately. Those expire after the configured period even with automatic cleanup off, subject to the helper’s minimum hold. Vendor commands bypass Trash. Deleting any simulator requires individual review because its apps and data cannot be recovered.
+**Trash and recovery.** Automatic moves stay in Trash for at least `policy.graceHours` (72 hours by default). Zero leaves them there until you empty Trash. MUTX only purges an automatic move if its identity still matches and the folder and its contents have stayed unchanged since the move. Missing timestamps, including older receipts, keep the item in Trash. Manual moves stay until you empty it. The optional helper holds system items separately. Those expire after the configured period even with automatic cleanup off, subject to the helper’s minimum hold. Vendor commands and items that rebuild themselves ([deleted for good](#deleted-for-good)) bypass Trash. Deleting any simulator requires individual review because its apps and data cannot be recovered.
 
 **Corrections:** MUTX learns from the person without a model. Putting back an item a rule removed (Undo, `mutx --undo`), or protecting a path a rule found in the last survey, records a correction for that rule in `policy.json` under `corrections`, with the item, its scope and the date. The scope is the item's folder, or for worktree removals the repository (its common Git directory). Corrections only ever make a rule ask first:
 
@@ -122,6 +122,16 @@ A command's removal can't be undone from Trash. The journal records it as remove
 **Snapshot.** A full survey of enabled rules is saved to `survey.json`. The command `mutx --plan --cached` can reuse it. Saved command-line plans expire one hour after the survey. The app requires a fresh cleanup preview after four hours.
 
 **Session data.** The `claude-orphan-transcripts` rule looks for `cwd` and `relocatedCwd` in the first 64 KiB of each of the three newest transcripts available per Claude Code project. This can run with Usage off. The rule only proposes review if it finds recorded folders and all of them are missing. It never saves transcript text. Separately, [Usage](guide.md#local-by-design) reads local Codex and Claude Code logs for counts and estimates only after opt-in.
+
+### Deleted for good
+
+A plain move (`trash`) for a `regenerable` rule skips Trash, so the space comes back without emptying it. Worktree rules, the one-time reviews' rules (developer outputs and caches, browser caches, verified checkouts, personal files and apps), `recoverable` and `irreplaceable` rules, commands and system items are unchanged: they still go to Trash or the helper's holding folder, with Undo.
+
+Every check up to the move is the same: the identity fingerprint, the settled walk, liveness and the parent folder's identity. MUTX writes the intent first, with where the item is going. It then renames the item into `Purge/<run>/<entry>` beside the journal, relative to the folder descriptor the checks used and never replacing anything (`RENAME_EXCL`). That is one rename per item, like a move to Trash, so the run is no slower. If something else took the item's place, MUTX puts it back, or else moves it to Trash, and refuses. If both fail, it stays where it is and the refusal says where; it never gets a journal entry, so nothing deletes it. The journal records the item as `deleted`, with what it promised to free. It has no Put Back; History, the cleanup result, `--tidy` and `--recovery` say it was deleted for good.
+
+After the run, MUTX deletes the run's items in the background, up to four at once, at user-initiated priority when a person started the run and utility priority otherwise. Every step is relative to an open folder (`openat`, `unlinkat`): a symbolic link is removed, never followed, and a folder on another device, such as a mount point, is never entered or removed. Read-only folders the person owns are made writable first. The purge deletes only entries named for one of the run's journal entries in state `deleted`; anything else in a run folder, such as an item MUTX refused or one a crash left unrecorded, stays, and so does the run folder around it. An item MUTX can't delete completely, for example because a locked file or a mounted volume is inside, is recorded as `retained`: its space isn't counted as freed in the run, History, the cleanup result or `--tidy`, and the next launch tries again. Once the purge ends, the run's free space after is recorded again. The command line waits for this before it reports and exits, and the cleanup result corrects itself then. A quit or crash leaves the folder: the next launch or tidy, under the tidy lock, first records an interrupted item as deleted if it is in the purge folder with the identity MUTX moved, then deletes what the journal approves.
+
+The purge folder must belong to the person, be private to them (no group or other permissions), open without symbolic links and sit on the item's volume. Otherwise, as for an item on another volume, the item goes to Trash. **Keep everything in Trash** in Rules & Automation (`keepInTrash` in `policy.json`) sends these items to Trash too, under the grace period in [Trash and recovery](#safety-model).
 
 ## Rules
 
@@ -194,6 +204,8 @@ These are the standard rules available to a full survey. **Idle** gives the defa
 | `system-areas` | irreplaceable | review | — | report | Sizes of system databases, logs, Spotlight, caches, simulator files, installers and other accounts’ temporary folders. |
 
 The `system-` rules find nothing until the system helper is on, and always ask first, whatever their class.
+
+A `regenerable` rule that acts by `trash` deletes its items for good (worktree rules excepted); see [Deleted for good](#deleted-for-good).
 
 The standard `idle-dependencies` and `idle-build-outputs` rules check for a tracked manifest beside an ignored folder and a lockfile where the install needs one. The one-time `developer-outputs` rule also checks the files inside. A generic name such as `build` or `obj` alone never qualifies a folder.
 
@@ -287,7 +299,7 @@ Once a minute it appends one record per user to `/Library/Application Support/MU
 
 ### Recovery for people and agents
 
-`mutx --recovery --json` lists runs with items still recorded in Trash or purged by MUTX. Pass a run ID to inspect a particular run, including items already put back. The read-only MCP tool `recovery` accepts the same optional `run_id`. Neither interface opens a project, runs a project command or contacts GitHub.
+`mutx --recovery --json` lists runs with items still recorded in Trash, purged by MUTX or deleted for good. Pass a run ID to inspect a particular run, including items already put back. The read-only MCP tool `recovery` accepts the same optional `run_id`. Neither interface opens a project, runs a project command or contacts GitHub.
 
 Each entry includes its ID, original path, cleanup rule, state and recovery guidance. For ordinary Trash, `undoable` checks the identity of the item, its Trash folder and its original parent, that the destination is free, and the same checks for a worktree’s trashed Git record. A missing or replaced copy fails the check. For a held system item the value is `null` because the system helper must verify it. Command actions have no Trash copy and omit their arguments.
 
@@ -341,7 +353,7 @@ Some folders macOS denies to every app, such as `$TMPDIR/TemporaryItems`. Granti
 
 A folder's size isn't what deleting it returns. APFS clones share blocks, hard links keep a file alive elsewhere, and local snapshots keep deleted blocks. At plan time, for findings that move a path to Trash or remove a worktree, MUTX measures what each frees with `ATTR_CMNEXT_PRIVATESIZE`, the clone reference count and hard-link counts. A clone group or hard-linked file counts only when every copy is inside the finding. Each finding gets 3 seconds and a plan 30 seconds in all; when time runs out, the finding falls back to its full size with a note. Plans, the review sheet and finding rows show both when they differ by more than 1 % and 1 MiB, for example "8.2 GB, frees 1.1 GB: the rest is shared with clones". The plan id doesn't depend on it.
 
-Runs record free and purgeable space before and after cleanup. **History → Show chart** separates the **Cleanup estimate** from **Free space**. Restored items drop out of the estimate. Items in Trash still occupy space until deletion. The volume’s free space reflects every app on the Mac. The last run in `status.json` includes `promised`, `inTrash` and, when available, `freed`.
+Runs record free and purgeable space before and after cleanup. **History → Show chart** separates the **Cleanup estimate** from **Free space**. Restored items, and items MUTX couldn’t finish deleting (`retained`), drop out of the estimate. Items in Trash still occupy space until deletion. The volume’s free space reflects every app on the Mac. Items deleted for good free their space as soon as the purge folder is emptied, moments after the run. The last run in `status.json` includes `promised`, `inTrash` and, when available, `freed`.
 
 Report-only findings never count toward pending cleanup bytes. These include local models, virtual disks, installed toolchains, agent profiles and Docker volumes. Separate [cache and log rules](#rules) can act on verified tool output.
 

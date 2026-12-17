@@ -15,7 +15,7 @@ final class ReviewCache {
     ) -> ReviewSelection {
         if source?.request != request.id || source?.measured != measured
             || source?.policy.home != policy.home || source?.policy.modes != policy.modes
-            || source?.policy.protected != policy.protected
+            || source?.policy.protected != policy.protected || source?.policy.keepInTrash != policy.keepInTrash
         {
             source = (request.id, measured, policy)
             findings = (measured ?? request.findings).filter { item in
@@ -38,7 +38,7 @@ final class ReviewCache {
         // Keep the plan's order, even when the user selected items in a different order.
         let indices = chosen.compactMap { positions[$0] }
         let selected = indices.count == findings.count ? findings : indices.sorted().map { findings[$0] }
-        let result = ReviewSelection(current, selected: selected)
+        let result = ReviewSelection(current, selected: selected, policy: policy)
         last = (chosen, result)
         return result
     }
@@ -86,8 +86,10 @@ struct ReviewSelection {
     let repos: [TidyFinding]
     let commands: [TidyFinding]
     let held: Int
+    /// Items that rebuild themselves, deleted for good instead of moved to Trash.
+    let deleting: Int
 
-    init(_ rows: ReviewRows, selected: [TidyFinding]) {
+    init(_ rows: ReviewRows, selected: [TidyFinding], policy: TidyPolicy) {
         self.rows = rows
         self.selected = selected
         hiddenCount = rows.visibleIDs.map { ids in selected.count { !ids.contains($0.id) } } ?? 0
@@ -97,11 +99,17 @@ struct ReviewSelection {
         repos = selected.filter { $0.rule == VerifiedCheckout.ruleID }
         commands = selected.filter { $0.action.kind == .pruneWorktrees || $0.action.kind == .command }
         held = selected.count { $0.action.kind == .system }
+        deleting = selected.count { TidyEngine.removesForGood($0, policy: policy) }
     }
 
     var confirmation: String {
         var lines = [String]()
-        let trash = selected.count - commands.count - held
+        let trash = selected.count - commands.count - held - deleting
+        if deleting > 0 {
+            lines.append(
+                "\(deleting) \(deleting == 1 ? "item rebuilds itself and is" : "items rebuild themselves and are") deleted for good, so the space comes back at once."
+            )
+        }
         if trash > 0 {
             lines.append(
                 "\(trash) \(trash == 1 ? "item goes" : "items go") to Trash. Undo works until Trash is emptied."
@@ -212,7 +220,9 @@ struct TidyReview: View {
     private func review(_ list: ReviewSelection) -> some View {
         let count = list.selected.count
         let irreversible = !list.commands.isEmpty
-        let verb = request.nuke != nil ? "Nuke" : irreversible || list.held > 0 ? "Apply" : "Move to Trash"
+        let verb =
+            request.nuke != nil
+            ? "Nuke" : irreversible || list.held > 0 || list.deleting > 0 ? "Apply" : "Move to Trash"
         return VStack(alignment: .leading, spacing: 13) {
             HStack(alignment: .center, spacing: 11) {
                 if let level = request.nuke?.level {
@@ -228,7 +238,7 @@ struct TidyReview: View {
             Text(
                 list.hasProjects
                     ? "Choose whole projects individually. Each project must still match GitHub at cleanup."
-                    : "Choose what goes to Trash. Files that change or come into use will stay in place."
+                    : "Choose what to clean up. Files that change or come into use will stay in place."
             )
             .foregroundStyle(Ink.muted).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 10) {

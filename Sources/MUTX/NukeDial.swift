@@ -20,7 +20,8 @@ extension NukeLevel {
 
     var explanation: String {
         switch self {
-        case .sweep: "Caches, logs, build output and agent worktrees. Everything goes to the Trash."
+        case .sweep:
+            "Caches, logs, build output and agent worktrees. Anything that can’t rebuild itself goes to the Trash."
         case .deep: "Also simulators, Docker, old Xcode, archives, old sessions and screenshots."
         case .moab: "Also music, movies, downloads, apps, models, VMs, agent context and backups."
         }
