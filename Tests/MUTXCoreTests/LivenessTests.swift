@@ -120,6 +120,30 @@ struct LivenessTests {
         #expect(Liveness.plain("launchd_sim") == "launchd_sim")
     }
 
+    @Test func plainPathsFoldExactlyLikeFoundation() async {
+        let samples = [
+            "/", "/tmp", "/tmp/", "/tmp/x", "/tmpx", "/var", "/var/folders/AB/T/x", "/private/var/x",
+            "/Users/Me/App",
+            "/A/B.TXT", "/a/.hidden", "/a/...", "/a/..b", "/a b/c%20d", "/a/?#;:~$&@=+,!'()*[]{}|<>^`", "/a\\b",
+            "/a/b/", "/a//b", "/a/./b", "/a/../b", "/a/.", "/a/..", "/./a", "/../a", "//a", "relative/path", "",
+            "/Ünïcode/x", "/cafe\u{301}", "/tab\tname", "/new\nline", "/del\u{7f}",
+        ]
+        for path in samples {
+            if let plain = Liveness.plainKey(path) { #expect(plain == Liveness.foldedKey(path), "\(path)") }
+        }
+        for path in [
+            "/a/b/", "/a//b", "/a/./b", "/a/../b", "/a/..", "//a", "relative", "/Ünïcode", "/tab\tname",
+        ] {
+            #expect(Liveness.plainKey(path) == nil, "\(path)")
+        }
+        #expect(Liveness.plainKey("/tmp/Build") == Array("/private/tmp/build".utf8))
+        // What processes really hold: most paths take the plain route and every one folds the same.
+        let paths = Set(await Liveness.capture(bollard: false).holders.map(\.path)).prefix(4000)
+        let plain = paths.filter { Liveness.plainKey($0) != nil }
+        #expect(plain.count > paths.count / 2)
+        #expect(plain.filter { Liveness.plainKey($0) != Liveness.foldedKey($0) }.isEmpty)
+    }
+
     @Test func manyHoldersStayExact() {
         let holders = (0..<20_000).map { Liveness.Holder(pid: Int32($0), name: "p", path: "/w/\($0)/src") }
         let census = Liveness(holders: holders, programs: [], complete: true)

@@ -1,6 +1,34 @@
 import Darwin
 import Foundation
 
+/// How urgently MUTX works. Only what a person started and is waiting for runs at user-initiated: a cleanup scan they
+/// asked for or are watching, its review, the run itself, Put Back and Empty Trash. Scheduled, unattended and resident
+/// work, and re-checks of figures already on screen, stay at utility or background, so MUTX stays out of the way.
+/// The Git, lsof and Bollard processes a task starts run at its class too: on a busy Mac each took 30 to 60 times as
+/// long at utility.
+extension TaskPriority {
+    package static let attended = TaskPriority.userInitiated
+    package static let unattended = TaskPriority.utility
+
+    /// The current task's priority under that rule: attended stays attended, background stays background, and
+    /// anything between runs unattended.
+    package static var caller: TaskPriority {
+        let priority = Task.currentPriority
+        return priority >= .attended ? .attended : priority <= .background ? .background : .unattended
+    }
+}
+
+extension DispatchQoS.QoSClass {
+    /// The class of `TaskPriority.caller`, for blocking work moved off the cooperative pool.
+    package static var caller: Self {
+        switch TaskPriority.caller {
+        case .attended: .userInitiated
+        case .background: .background
+        default: .utility
+        }
+    }
+}
+
 struct CommandResult: Sendable {
     let status: Int32
     let out: Data
@@ -18,13 +46,7 @@ enum Command {
         let fd = kqueue()
         guard fd >= 0 else { throw POSIXError(.init(rawValue: errno) ?? .EIO) }
         let queue = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        // A survey's Git calls run at the survey's priority, so they stay off the performance cores; a person's
-        // request keeps its urgency.
-        let priority = Task.currentPriority
-        let (qos, child): (DispatchQoS.QoSClass, qos_class_t?) =
-            priority >= .userInitiated
-            ? (.userInitiated, nil)
-            : priority <= .background ? (.background, QOS_CLASS_BACKGROUND) : (.utility, QOS_CLASS_UTILITY)
+        let qos = DispatchQoS.QoSClass.caller
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
             let result: CommandResult = try await withCheckedThrowingContinuation { continuation in
@@ -33,7 +55,8 @@ enum Command {
                         with: Result {
                             try execute(
                                 executable, arguments, directory, environment, input ?? Data(),
-                                timeout, max(0, limit), onOutput, queue.fileDescriptor, child)
+                                timeout, max(0, limit), onOutput, queue.fileDescriptor,
+                                qos == .userInitiated ? nil : qos.rawValue)
                         })
                 }
             }
@@ -87,7 +110,8 @@ enum Command {
             | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF
         try check(posix_spawnattr_setflags(&attributes, Int16(flags)))
         try check(posix_spawnattr_setpgroup(&attributes, 0))
-        // Without a class the child would run at the default, above the survey that started it.
+        // Without a class the child would run at the default, above the survey that started it. Only utility and
+        // background can be set: at user-initiated the child inherits this thread's class.
         if let qos { try check(posix_spawnattr_set_qos_class_np(&attributes, qos)) }
         var signals: sigset_t = 0
         try check(posix_spawnattr_setsigmask(&attributes, &signals))

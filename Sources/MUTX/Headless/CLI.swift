@@ -43,8 +43,18 @@ enum Headless {
         let arguments = Array(arguments.dropFirst())
         guard requestsCommand(arguments) else { return }
         reexecuteThroughSymlink()
-        Task.detached { exit(await run(arguments) ?? 0) }
+        Task.detached(priority: priority(arguments)) { exit(await run(arguments) ?? 0) }
         dispatchMain()
+    }
+
+    /// A person at a terminal waits for the answer. Agents, scripts, hooks, the hourly LaunchAgent and the resident
+    /// indexer don't, so their work stays unattended.
+    static func priority(_ arguments: [String], attended: Bool = Attendance.attended()) -> TaskPriority {
+        guard attended, let command = try? parse(arguments) else { return .unattended }
+        switch command {
+        case .tidy(.scheduled, _, _), .tidy(.hook, _, _), .resident(_, nil, _): return .unattended
+        default: return .attended
+        }
     }
 
     /// Long options are CLI requests. LaunchServices may add single-dash defaults to a GUI launch.

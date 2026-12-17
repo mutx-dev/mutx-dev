@@ -50,7 +50,7 @@ package enum TidyEngine {
         if let folder = context.caches {
             // Reading the FSEvents history blocks, so it stays off the cooperative pool.
             cache = await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .utility).async {
+                DispatchQueue.global(qos: .caller).async {
                     continuation.resume(returning: SurveyCache.begin(in: folder, home: context.home))
                 }
             }

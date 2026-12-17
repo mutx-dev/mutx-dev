@@ -10,7 +10,7 @@ extension SpaceReview {
     static func apps(_ context: TidyContext, minimumResidueBytes: Int64) async -> Self {
         let disk = DiskIndex.current
         let resident = SharedIndex.current
-        let task = Task.detached(priority: .utility) {
+        let task = Task.detached(priority: .caller) {
             let shared =
                 resident ?? context.caches.flatMap { SharedIndex.open(in: DiskIndex.directory(default: $0)) }
             return MacAppScan(context, disk: disk, shared: shared, minimumResidueBytes: minimumResidueBytes)

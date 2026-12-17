@@ -233,7 +233,7 @@ struct TidyModelTests {
         let actions = TidyActions(
             context: { _, _ in fixture.context() },
             survey: { context, _, _ in
-                await surveys.add()
+                await surveys.add(Task.currentPriority)
                 return TidySurvey(date: context.now, outcomes: [], liveness: context.liveness.summary)
             },
             apply: { _, _ in fatalError("Nothing is applied.") }, restore: { _ in [:] },
@@ -271,6 +271,11 @@ struct TidyModelTests {
         model.surveyIfDue(now: later)
         try await settle()
         #expect(await surveys.count == 3)
+        // Only the first survey has nobody's figures on screen; checking shown figures again stays out of the way.
+        #expect(await surveys.priorities == [.attended, .unattended, .unattended])
+        model.refresh()
+        try await settle()
+        #expect(await surveys.priorities.last == .attended)
     }
 
     @Test func levelsNestAndSweepCoversAgentWorktrees() {
@@ -815,8 +820,9 @@ struct TidyOverviewTests {
 }
 
 private actor SurveyCount {
-    private(set) var count = 0
-    func add() { count += 1 }
+    private(set) var priorities: [TaskPriority] = []
+    var count: Int { priorities.count }
+    func add(_ priority: TaskPriority) { priorities.append(priority) }
 }
 
 @MainActor

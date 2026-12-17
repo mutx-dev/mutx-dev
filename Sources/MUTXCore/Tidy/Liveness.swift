@@ -150,10 +150,48 @@ package struct Liveness: Sendable {
     }
 
     /// APFS is normalization- and usually case-insensitive, so equal names must compare equal here.
-    private static func key(_ path: String) -> [UInt8] {
+    static func key(_ path: String) -> [UInt8] {
+        if let key = plainKey(path) { return key }
+        return foldedKey(path)
+    }
+
+    /// The general form, through Foundation.
+    static func foldedKey(_ path: String) -> [UInt8] {
         var path = StorageLocation.physical(URL(filePath: path)).path
         while path.count > 1, path.hasSuffix("/") { path.removeLast() }
         return Array(path.precomposedStringWithCanonicalMapping.lowercased().utf8)
+    }
+
+    /// `foldedKey` without Foundation, for an absolute path of printable ASCII whose components are all names: no
+    /// empty, `.` or `..` component and no trailing slash. Nil for any other path. Nearly every path a process holds
+    /// is one, and a census of tens of thousands of them spent several seconds in Foundation's folding.
+    static func plainKey(_ path: String) -> [UInt8]? {
+        let slash = UInt8(ascii: "/")
+        let utf8 = path.utf8
+        guard utf8.first == slash else { return nil }
+        guard utf8.count > 1 else { return [slash] }
+        var key = [UInt8]()
+        key.reserveCapacity(utf8.count + 8)
+        if utf8.starts(with: "/var/".utf8) || utf8.starts(with: "/tmp/".utf8) || path == "/tmp" {
+            key += "/private".utf8
+        }
+        key.append(slash)
+        // The length of the component read so far, and how many of its bytes are dots.
+        var length = 0
+        var dots = 0
+        for byte in utf8.dropFirst() {
+            guard byte >= 0x20, byte < 0x7f else { return nil }
+            if byte == slash {
+                if length == 0 || (length <= 2 && dots == length) { return nil }
+                length = 0
+                dots = 0
+            } else {
+                length += 1
+                if byte == UInt8(ascii: ".") { dots += 1 }
+            }
+            key.append(byte >= UInt8(ascii: "A") && byte <= UInt8(ascii: "Z") ? byte | 0x20 : byte)
+        }
+        return length == 0 || (length <= 2 && dots == length) ? nil : key
     }
 }
 
