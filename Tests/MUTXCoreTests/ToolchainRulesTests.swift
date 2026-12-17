@@ -550,6 +550,38 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
         #expect(DependencyScan.walk([f.projects], budget: 3).stopped != nil)
     }
 
+    @Test func threadedDiscoveryFindsWhatTheOrderedWalkFindsInItsOrder() throws {
+        let f = try ToolchainFixture()
+        for index in 0..<40 {
+            let project = "projects/group\(index % 5)/app\(index)"
+            try f.write(project + "/package.json", "{}")
+            try f.write(project + "/node_modules/left-pad/index.js")
+            try f.write(project + "/src/one/two/three/four/five/file")
+            if index % 3 == 0 { try f.environment(project + "/.venv") }
+            if index % 4 == 0 {
+                try f.write(project + "/vendor/keep")
+                try f.link(project + "/vendor/node_modules", to: "projects/group0/app0/node_modules")
+            }
+        }
+        // A linked worktree outside the roots, found through its checkout's Git directory.
+        try f.write("elsewhere/feature/node_modules/pkg/index.js")
+        try f.write("projects/group1/app1/.git/worktrees/feature/gitdir", f.url("elsewhere/feature/.git").path)
+        let roots = [f.projects, f.url("projects/group2")]
+        let threaded = DependencyScan.walk(roots)
+        let ordered = DependencyScan.ordered(roots)
+        #expect(threaded.stopped == nil)
+        #expect(threaded.folders.count == 55)
+        #expect(threaded.folders == ordered.folders)
+        #expect(threaded.links == ordered.links)
+        for budget in [1, 20, 120, 400] {
+            let short = DependencyScan.walk(roots, budget: budget)
+            let expected = DependencyScan.ordered(roots, budget: budget)
+            #expect(short.stopped == expected.stopped)
+            #expect(short.folders == expected.folders)
+            #expect(short.links == expected.links)
+        }
+    }
+
     @Test func buildCachesWrapBuildReview() async throws {
         let f = try ToolchainFixture()
         try await f.checkout(ignore: ".next/\n")

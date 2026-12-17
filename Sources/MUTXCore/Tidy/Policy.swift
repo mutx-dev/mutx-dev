@@ -521,6 +521,8 @@ private final class Markers: @unchecked Sendable {
     func kept(_ path: String) -> Bool {
         var folder = path
         while true {
+            // A bridged path hashes and compares through Objective-C, character by character, under the lock.
+            folder.makeContiguousUTF8()
             if marked(folder) { return true }
             guard folder != "/" else { return false }
             folder = (folder as NSString).deletingLastPathComponent

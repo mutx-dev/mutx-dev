@@ -53,7 +53,8 @@ final class SurveyMemo<Value: Sendable>: Sendable {
                 task = current.task
             } else {
                 let cache = SurveyCache.current
-                task = Task.detached {
+                // Detached tasks don't inherit priority; without it a walk the person waits on runs at the default.
+                task = Task.detached(priority: Task.currentPriority) {
                     try Task.checkCancellation()
                     let value = try await SurveyCache.$current.withValue(cache) { try await make() }
                     try Task.checkCancellation()

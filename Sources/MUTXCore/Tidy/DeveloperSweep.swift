@@ -19,7 +19,9 @@ package struct DeveloperSweep: Sendable {
     }
 
     private static func collect(_ context: TidyContext, limitedTo survey: TidySurvey?) async -> Self {
-        let task = Task.detached(priority: .utility) {
+        // Detached to keep the blocking walk off the caller's actor, at the caller's priority: a Sweep the person
+        // is waiting on shouldn't queue behind background work.
+        let task = Task.detached(priority: Task.currentPriority) {
             let discovery = DeveloperDiscovery()
             if let survey { return discovery.review(survey, in: context) }
             return discovery.walk(context)
@@ -360,12 +362,10 @@ private struct DeveloperDiscovery {
             }
         }
 
-        var pending = [(path: String, device: dev_t, repo: URL?)]()
-        var seen = Set<DiskKey>()
+        var roots = [DiscoveryWalk.Job]()
         let protected = Set(context.policy.protected.map { $0.lowercased() })
         var builtIns = context.policy.fresh()
         builtIns.protected = []
-        let incomplete = "Some developer folders couldn’t be read completely. They were kept."
         for chosen in rule.territory(in: context) {
             let root = StorageLocation.physical(chosen.standardizedFileURL)
             guard chosen.isFileURL, !root.path.utf8.contains(0), !builtIns.protects(root),
@@ -376,21 +376,81 @@ private struct DeveloperDiscovery {
             else { continue }
             do {
                 let enclosing = try Self.repository(above: root.deletingLastPathComponent())
-                pending.append((root.path, info.st_dev, enclosing))
-            } catch { found.problems.insert(incomplete) }
+                roots.append((root.path, info.st_dev, enclosing))
+            } catch { found.problems.insert(DiscoveryWalk.incomplete) }
         }
+        let walk = DiscoveryWalk(context: context, enabled: enabled, protected: protected, found: found)
+        // One root at a time, the last first, so a chosen folder inside another is claimed by its own choice, as
+        // a single depth-first stack would.
+        for root in roots.reversed() {
+            guard !Task.isCancelled else { break }
+            walk.run(root)
+        }
+        return walk.found
+    }
 
-        // Iterative, no depth cap. Read names and metadata in bulk, never open source or session files.
+    fileprivate static func isManifest(_ name: String) -> Bool { manifests.contains(name) }
+    fileprivate static func isBulky(_ name: String) -> Bool { bulky.contains(name.lowercased()) }
+}
+
+/// Discovery's walk, on a few threads. Folders are independent, so each thread walks a subtree depth-first and hands
+/// folders it hasn't reached yet to idle threads. What it finds doesn't depend on the order, and each folder is listed
+/// once.
+private final class DiscoveryWalk: @unchecked Sendable {
+    typealias Job = (path: String, device: dev_t, repo: URL?)
+    static let incomplete = "Some developer folders couldn’t be read completely. They were kept."
+
+    let context: TidyContext
+    let enabled: Bool
+    let protected: Set<String>
+    private let pool = WorkPool<Job>(workers: Inventory.workers)
+    private let lock = NSLock()
+    private var seen = Set<DiskKey>()
+    private var result: DeveloperScanResult
+
+    init(context: TidyContext, enabled: Bool, protected: Set<String>, found: DeveloperScanResult) {
+        self.context = context
+        self.enabled = enabled
+        self.protected = protected
+        result = found
+    }
+
+    var found: DeveloperScanResult { lock.withLock { result } }
+
+    /// Walks `root` and everything below it, stopping early when the calling task is cancelled.
+    func run(_ root: Job) {
+        _ = descriptorsReady
+        pool.add(root)
+        try? pool.run({ self.walk($0) }, tick: { if Task.isCancelled { throw CancellationError() } })
+        _ = pool.drain()
+    }
+
+    /// Iterative, no depth cap. Read names and metadata in bulk, never open source or session files.
+    private func walk(_ first: Job) {
+        let reader = DirectoryReader()
+        let outputReader = DirectoryReader()
+        var found = DeveloperScanResult()
+        defer {
+            lock.withLock {
+                result.repositories.formUnion(found.repositories)
+                result.local += found.local
+                result.inGit.merge(found.inGit, uniquingKeysWith: +)
+                result.problems.formUnion(found.problems)
+            }
+        }
+        var pending = [first]
         while let job = pending.popLast() {
-            if Task.isCancelled { break }
+            if pool.isStopped { break }
+            // The shallowest folders waiting here are the biggest pieces of work, so those go to idle threads.
+            while !pending.isEmpty, pool.wantsWork { pool.add(pending.removeFirst()) }
             guard protected.isEmpty || !protected.contains(job.path.lowercased()), !AppData.closed(job.path)
             else { continue }
             let fd = open(job.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
-            guard fd >= 0 else { found.problems.insert(incomplete); continue }
+            guard fd >= 0 else { found.problems.insert(Self.incomplete); continue }
             defer { close(fd) }
             var info = stat()
             guard fstat(fd, &info) == 0, info.st_dev == job.device, info.st_uid == geteuid(),
-                info.st_flags & UInt32(SF_DATALESS) == 0, seen.insert(DiskKey(info)).inserted
+                info.st_flags & UInt32(SF_DATALESS) == 0, lock.withLock({ seen.insert(DiskKey(info)).inserted })
             else { continue }
             var children = [String]()
             var git = false, skip = false, head = false, failed = false
@@ -398,7 +458,7 @@ private struct DeveloperDiscovery {
             var count = 0
             let status = try? reader.read(fd) { entry in
                 count += 1
-                if count & 1023 == 0 { try Task.checkCancellation() }
+                if count & 1023 == 0, pool.isStopped { throw CancellationError() }
                 guard !skip, let name = entry.name, entry.error == 0 else { failed = true; return }
                 if name == ".git" {
                     git =
@@ -409,7 +469,7 @@ private struct DeveloperDiscovery {
                     skip = true
                 } else if name == "HEAD" {
                     head = true
-                } else if !hasManifest && entry.type == S_IFREG && Self.manifests.contains(name) {
+                } else if !hasManifest && entry.type == S_IFREG && DeveloperDiscovery.isManifest(name) {
                     hasManifest = true
                 } else if entry.type == S_IFDIR, !entry.isDataless, !entry.isMountPoint,
                     entry.info.st_dev == job.device, entry.info.st_uid == geteuid()
@@ -428,20 +488,21 @@ private struct DeveloperDiscovery {
                     admin.st_mode & S_IFMT == S_IFDIR
                 else { continue }
             }
-            guard status == 0, !failed else { found.problems.insert(incomplete); continue }
+            guard status == 0, !failed else { found.problems.insert(Self.incomplete); continue }
             if head && children.contains("objects") && children.contains("refs") { continue }
             let project = URL(filePath: job.path, directoryHint: .isDirectory)
             let repo = git ? project : job.repo
             if git && !context.policy.protects(project) { found.repositories.insert(project) }
             for name in children {
-                if Task.isCancelled { break }
+                if pool.isStopped { break }
                 var generated = false
                 if enabled, let recipes = DeveloperRecipe.byFolder[name],
                     repo.map({ context.liveness.holder(of: $0) == nil }) ?? true
                 {
                     for recipe in recipes {
                         if let item = try? recipe.inspect(
-                            project, repo: repo, context: context, reader: outputReader)
+                            project, repo: repo, context: context, reader: outputReader,
+                            stopped: { self.pool.isStopped })
                         {
                             if recipe.path == name { generated = true }
                             if let repo {
@@ -452,15 +513,14 @@ private struct DeveloperDiscovery {
                         }
                     }
                 }
-                guard !generated, !Self.excluded(name) else { continue }
-                if (git || hasManifest) && Self.bulky.contains(name.lowercased()) {
+                guard !generated, !DeveloperDiscovery.excluded(name) else { continue }
+                if (git || hasManifest) && DeveloperDiscovery.isBulky(name) {
                     var marker = stat()
                     if fstatat(fd, name + "/.git", &marker, AT_SYMLINK_NOFOLLOW) != 0 { continue }
                 }
                 pending.append((job.path + "/" + name, job.device, repo))
             }
         }
-        return found
     }
 }
 
@@ -684,17 +744,19 @@ private struct DeveloperRecipe: Sendable {
         return roots
     }
 
-    func inspect(_ project: URL, repo: URL?, context: TidyContext, reader: DirectoryReader, deep: Bool = false)
-        throws
-        -> TidyFinding
-    {
+    /// `stopped` replaces task cancellation on threads that aren't running a task.
+    func inspect(
+        _ project: URL, repo: URL?, context: TidyContext, reader: DirectoryReader, deep: Bool = false,
+        stopped: () -> Bool = { Task.isCancelled }
+    ) throws -> TidyFinding {
         let target = project.appending(path: path, directoryHint: .isDirectory)
         let rule = DeveloperOutputRule()
         let source = origin
         guard context.policy.mode(for: source) != .off, context.liveness.holder(of: project) == nil,
             context.blocker(for: target) == nil
         else { throw Failure("The project is protected or active.") }
-        let (fingerprint, proof) = try prove(project, reader: reader, cutoff: cutoff(context, deep: deep))
+        let (fingerprint, proof) = try prove(
+            project, reader: reader, cutoff: cutoff(context, deep: deep), stopped: stopped)
         var evidence = proof
         let scope = deep ? source.id : rule.id
         return TidyFinding(
@@ -706,9 +768,10 @@ private struct DeveloperRecipe: Sendable {
             fingerprint: fingerprint)
     }
 
-    func prove(_ project: URL, reader: DirectoryReader, cutoff: Date, deadline: Date? = nil) throws
-        -> (String, OutputEvidence)
-    {
+    func prove(
+        _ project: URL, reader: DirectoryReader, cutoff: Date, deadline: Date? = nil,
+        stopped: () -> Bool = { Task.isCancelled }
+    ) throws -> (String, OutputEvidence) {
         let target = project.appending(path: path, directoryHint: .isDirectory)
         let failure = Failure("The folder changed, contains local data or lacks its original build inputs.")
         guard let info = Toolchain.info(target), info.st_mode & S_IFMT == S_IFDIR,
@@ -753,7 +816,7 @@ private struct DeveloperRecipe: Sendable {
         var pending = [""]
         var hasOutput = false
         while let folder = pending.popLast() {
-            try Task.checkCancellation()
+            if stopped() { throw CancellationError() }
             if let deadline, Date() > deadline { throw failure }
             let folderPath = folder.isEmpty ? target.path : target.path + "/" + folder
             let fd = open(folderPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
@@ -802,7 +865,7 @@ private struct DeveloperRecipe: Sendable {
                 }
                 evidence.record(entry.info)
                 if evidence.count & 1023 == 0 {
-                    try Task.checkCancellation()
+                    if stopped() { throw CancellationError() }
                     if let deadline, Date() > deadline { throw failure }
                     guard evidence.latest <= cutoff else { throw failure }
                 }

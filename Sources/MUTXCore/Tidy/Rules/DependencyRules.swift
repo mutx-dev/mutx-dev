@@ -168,7 +168,36 @@ enum DependencyScan {
     }
 
     /// Never enters `.git` or a dependency folder, so a nested `node_modules` is never reported on its own.
+    /// Each root is read on a few threads and comes out as `ordered` would give it.
     static func walk(_ roots: [URL], budget: Int = budget) -> DependencyDiscovery {
+        let walk = DependencyWalk(budget: budget)
+        var worktrees = [URL]()
+        var complete = true
+        func start(_ root: URL) {
+            guard let real = Toolchain.physical(root),
+                !real.pathComponents.contains(where: isBoundary),
+                let info = Toolchain.info(real), info.st_mode & S_IFMT == S_IFDIR,
+                walk.claim(info)
+            else { return }
+            if let found = walk.run(real) { worktrees += found } else { complete = false }
+        }
+        for root in roots {
+            guard complete, !Task.isCancelled else { break }
+            start(root)
+        }
+        var next = 0
+        while complete, next < worktrees.count, !Task.isCancelled {
+            start(worktrees[next])
+            next += 1
+        }
+        // Synchronous territory checks must never see a partially enumerated set of linked checkouts.
+        if Task.isCancelled { return DependencyDiscovery(stopped: roots.first) }
+        // Where the budget runs out depends on the order folders are read in, so that walk is repeated in order.
+        return complete ? walk.discovery : ordered(roots, budget: budget)
+    }
+
+    /// `walk`, one folder at a time in name order, stopping where the budget runs out.
+    static func ordered(_ roots: [URL], budget: Int = budget) -> DependencyDiscovery {
         var discovery = DependencyDiscovery()
         var seen = Set<DiskKey>()
         var remaining = budget
@@ -237,6 +266,101 @@ enum DependencyScan {
             let path = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             guard path.hasPrefix("/"), path.hasSuffix("/.git"), !path.utf8.contains(0) else { return nil }
             return URL(filePath: String(path.dropLast(5)), directoryHint: .isDirectory)
+        }
+    }
+}
+
+/// One root of `DependencyScan.walk` on a few threads. Every folder, link and checkout it finds keeps its place in a
+/// name-ordered walk, so the result reads as if one thread had listed it all.
+private final class DependencyWalk: @unchecked Sendable {
+    typealias Job = (url: URL, level: Int, place: [String])
+    private enum Found {
+        case folder(URL)
+        case link(String, URL)
+        case worktrees([URL])
+    }
+
+    private(set) var discovery = DependencyDiscovery()
+    private let pool = WorkPool<Job>(workers: Inventory.workers)
+    private let lock = NSLock()
+    private var seen = Set<DiskKey>()
+    private var remaining: Int
+    private var exhausted = false
+    private var found: [(place: [String], item: Found)] = []
+
+    init(budget: Int) { remaining = budget }
+
+    func claim(_ info: stat) -> Bool { lock.withLock { seen.insert(DiskKey(info)).inserted } }
+
+    /// Walks below `root` and records what it found. Returns the linked worktrees found there, in walk order, or nil
+    /// when the budget ran out.
+    func run(_ root: URL) -> [URL]? {
+        pool.add((root, 1, []))
+        try? pool.run({ self.visit($0) }, tick: { if Task.isCancelled { throw CancellationError() } })
+        _ = pool.drain()
+        let items = lock.withLock {
+            defer { found.removeAll() }
+            return exhausted ? nil : found
+        }
+        guard let items else { return nil }
+        var worktrees = [URL]()
+        for (_, item) in items.sorted(by: { $0.place.lexicographicallyPrecedes($1.place) }) {
+            switch item {
+            case .folder(let url): discovery.folders.append(url)
+            case .link(let target, let url): discovery.links[target, default: []].append(url)
+            case .worktrees(let urls): worktrees += urls
+            }
+        }
+        return worktrees
+    }
+
+    private func visit(_ first: Job) {
+        var items = [(place: [String], item: Found)]()
+        defer { lock.withLock { found += items } }
+        var pending = [first]
+        while let job = pending.popLast(), !pool.isStopped {
+            // The shallowest folders waiting here are the biggest pieces of work, so those go to idle threads.
+            while !pending.isEmpty, pool.wantsWork { pool.add(pending.removeFirst()) }
+            let entries = Toolchain.list(job.url) { name, type in
+                type == DT_DIR || (type == DT_LNK && DependencyScan.isBoundary(name))
+            }
+            var next = [Job]()
+            for entry in entries {
+                let name = entry.name
+                let place = job.place + [name]
+                if name == ".git" {
+                    if entry.isDirectory {
+                        items.append((place, .worktrees(DependencyScan.linkedWorktrees(of: entry.url))))
+                    }
+                    continue
+                }
+                if entry.isLink {
+                    if let target = Toolchain.physical(entry.url) {
+                        items.append((place, .link(target.path, entry.url)))
+                    }
+                    continue
+                }
+                guard entry.isDirectory else { continue }
+                let (claimed, spent) = lock.withLock { () -> (Bool, Bool) in
+                    guard seen.insert(DiskKey(entry.info)).inserted else { return (false, exhausted) }
+                    remaining -= 1
+                    // At the last folder of the budget the ordered walk may or may not stop, so it decides.
+                    if remaining <= 0 { exhausted = true }
+                    return (true, exhausted)
+                }
+                if spent {
+                    pool.stop()
+                    return
+                }
+                guard claimed else { continue }
+                if DependencyKind.named(name) != nil {
+                    items.append((place, .folder(entry.url)))
+                } else if job.level < DependencyScan.depth, !PythonEnvironment.isNamed(name) {
+                    next.append((entry.url, job.level + 1, place))
+                }
+            }
+            // Popped from the end, so the first name is read first.
+            pending += next.reversed()
         }
     }
 }

@@ -61,6 +61,22 @@ struct DeveloperSweepTests {
         #expect(DeveloperOutputRule().defaultMode == .review)
     }
 
+    @Test func manyProjectsAreEachFoundOnceWhicheverThreadListsThem() async throws {
+        let f = try SweepFixture()
+        let git = try await f.git("Group0/checkout")
+        var caches = [try f.cache("Group0/checkout/packages/app").path]
+        for index in 0..<48 {
+            caches.append(try f.cache("Group\(index % 4)/project\(index)/one/two").path)
+        }
+        let first = await DeveloperSweep.scan(f.context())
+        let second = await DeveloperSweep.scan(f.context())
+        #expect(first.problems.isEmpty)
+        #expect(first.repositories.map(\.path) == [git.directory.path])
+        #expect(first.findings.compactMap(\.path).sorted() == caches.sorted())
+        #expect(second.findings.map(\.id) == first.findings.map(\.id))
+        #expect(second.repositories == first.repositories)
+    }
+
     @Test func knownToolSignaturesCarrySpecificRecoverySteps() async throws {
         let f = try SweepFixture()
         let projects: [(String, [String])] = [
