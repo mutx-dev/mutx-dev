@@ -192,6 +192,81 @@ struct WorktreeRulesTests {
         #expect(abandoned.first?.detail.contains("3 unpushed commits stay on agent/squash") == true)
     }
 
+    @Test func aHeldWorktreeIsReportedWithoutAWalkWhileAnIdleCleanOneGetsItsNewestFile() async throws {
+        let fixture = try await Fixture()
+        try fixture.write("node_modules/\n", to: ".gitignore", in: fixture.main)
+        try await fixture.commit(fixture.main, "Ignore dependencies")
+        let held = try await fixture.landedWorktree("home/.codex/worktrees/held/app", branch: "codex/held")
+        let clean = try await fixture.landedWorktree("home/.codex/worktrees/clean/app", branch: "codex/clean")
+        try fixture.write("draft\n", to: "draft", in: held)
+        // Written well after every Git file, so only a walk of the tree can report it.
+        try await Task.sleep(for: .milliseconds(1100))
+        try fixture.write("later\n", to: "node_modules/pkg/later.js", in: clean)
+        var info = stat()
+        try #require(lstat(clean.appending(path: "node_modules/pkg/later.js").path, &info) == 0)
+        let written = Date(timeIntervalSince1970: TimeInterval(info.st_ctimespec.tv_sec))
+
+        let context = fixture.context()
+        let records = try await WorktreeCensus.survey(context, shared: fixture.shared).records
+        let kept = try #require(records.first { $0.path == held })
+        #expect(kept.dirty && !kept.sized && !kept.measured && kept.bytes == 0 && kept.lastActivity != nil)
+        let idle = try #require(records.first { $0.path == clean })
+        #expect(idle.sized && idle.measured && idle.bytes > 0 && idle.rebuildable == ["node_modules/"])
+        #expect(try #require(idle.lastActivity) >= written)
+
+        let landed = try await fixture.findings(fixture.landed, context)
+        #expect(landed.map(\.path) == [clean.path] && landed.first?.lastActivity == idle.lastActivity)
+        // The report still says why it stays, and doesn't claim a measurement failed.
+        let report = try await fixture.findings(fixture.report, context)
+        let finding = try #require(report.first { $0.path == held.path })
+        #expect(finding.action.arguments == ["dirty"])
+        #expect(finding.detail == "Kept: 1 uncommitted file. Created by Codex. Size not measured.")
+        // Revalidation walks the disk whatever holds it.
+        let fresh = try await WorktreeCensus.record(at: held, context, shared: fixture.shared)
+        #expect(fresh.sized && fresh.measured && fresh.bytes > 0)
+    }
+
+    @Test func oneHistoryWalkCountsEveryWorktreesUnpushedCommits() async throws {
+        let fixture = try await Fixture()
+        let pushed = try await fixture.landedWorktree(
+            "home/.codex/worktrees/pushed/app", branch: "codex/pushed")
+        let ahead = try await fixture.worktree("home/.codex/worktrees/ahead/app", branch: "codex/ahead")
+        for n in 1...2 {
+            try fixture.write("\(n)\n", to: "ahead", in: ahead)
+            try await fixture.commit(ahead, "Ahead \(n)")
+        }
+        let side = try await fixture.worktree("home/.codex/worktrees/side/app", branch: "codex/side")
+        try fixture.write("side\n", to: "side", in: side)
+        try await fixture.commit(side, "Side")
+        // Shares both commits of codex/ahead, then merges codex/side.
+        let stacked = fixture.root.appending(
+            path: "home/.codex/worktrees/stacked/app", directoryHint: .isDirectory)
+        let detached = fixture.root.appending(
+            path: "home/.codex/worktrees/detached/app", directoryHint: .isDirectory)
+        for tree in [stacked, detached] {
+            try FileManager.default.createDirectory(
+                at: tree.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
+        try await fixture.repo.text("worktree", "add", "-q", "-b", "codex/stacked", stacked.path, "codex/ahead")
+        try fixture.write("stacked\n", to: "stacked", in: stacked)
+        try await fixture.commit(stacked, "Stacked")
+        try await fixture.git(stacked).text("merge", "-q", "--no-ff", "-m", "Merge side", "codex/side")
+        try await fixture.repo.text("worktree", "add", "-q", "--detach", detached.path, "codex/ahead~1")
+
+        var heads = [URL: String]()
+        for tree in [pushed, ahead, side, stacked, detached] {
+            heads[tree] = try await fixture.git(tree).text("rev-parse", "HEAD")
+        }
+        let counts = try #require(try await WorktreeCensus.Unpushed.counts(Array(heads.values), fixture.repo))
+        for head in heads.values {
+            let alone = try await fixture.repo.text("rev-list", "--count", head, "--not", "--remotes")
+            #expect(counts[head] == Int(alone))
+        }
+        let records = try await WorktreeCensus.survey(fixture.context(), shared: fixture.shared).records
+        let unpushed = Dictionary(uniqueKeysWithValues: records.map { ($0.path, $0.unpushed) })
+        #expect(unpushed == [pushed: 0, ahead: 2, side: 1, stacked: 5, detached: 1])
+    }
+
     @Test func uniqueDirtyAndLockedWorktreesAreKeptAndReported() async throws {
         let fixture = try await Fixture()
         let unique = try await fixture.worktree("home/.cursor/worktrees/app/one", branch: "cursor/one")
