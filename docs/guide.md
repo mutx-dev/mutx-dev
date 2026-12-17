@@ -26,23 +26,27 @@ Pick a level and press **Nuke**. One scan serves all three levels, so switching 
 
 Everything found is included. Turn off a category with its switch, or click the category to leave out single items. Music and movies are grouped by folder. Sweep and Deep skip anything used in the last hour; MOAB doesn’t wait.
 
-Sweep moves its items right away. Deep and MOAB ask once. The confirmation names how much of the total is your music, movies, downloads and apps, and how many items Undo can’t bring back. Simulators and Docker data are deleted by their own tools. Caches, logs and scratch that rebuild themselves are deleted for good, so their space comes back at once. Everything else goes to the Trash.
+Sweep moves its items right away. Deep and MOAB ask once. The confirmation names how much of the total is your music, movies, downloads and apps, and how many items Undo can’t bring back. Simulator and Docker commands can delete items directly. Eligible regenerable items can also skip Trash; see [Upgrading to 3.1](#upgrading-to-31).
 
 MUTX rechecks each item just before it acts and skips anything protected, changed, in use or holding uncommitted Git work, along with secrets and local databases. If the process scan is incomplete, nothing moves. To keep a folder out of every cleanup, add it in **Settings → General → Protect a folder…** or put a `.mutx-keep` file inside it. Use **More → Worktrees** to see why MUTX kept a worktree, and **More → Storage** and **More → Coverage** to see where the rest of your space goes.
 
 Possible duplicate files aren’t part of any level: matching names and sizes don’t prove two files are the same.
 
+## Upgrading to 3.1
+
+Eligible regenerable items now skip Trash by default, including in automatic cleanup you already enabled. The upgrade does not turn on automatic cleanup. To send those eligible items to Trash instead, turn on **Keep everything in Trash** in **More → Rules & Automation**. Automatic cleanup can still empty items after the configured grace period. Direct Simulator and Docker cleanup commands cannot be undone.
+
 ## Recover an item
 
-When a cleanup finishes, MUTX shows what it cleared. Anything that rebuilds itself is already gone. Click **Empty Trash** to get the rest of the space back now: it permanently deletes only what that cleanup moved, and only items that haven’t changed since, including the files inside each folder. Nothing else in your Trash is touched. Anything it leaves stays covered by Undo.
+When a cleanup finishes, MUTX shows what it cleared. Eligible regenerable items may already have been deleted. Click **Empty Trash** to get the rest of the space back now: it permanently deletes only what that cleanup moved, and only items that haven’t changed since, including the files inside each folder. Nothing else in your Trash is touched.
 
-Until then, use **Undo** (⌘Z) to put everything back, or open **History → Report…** later. Choose **Put Back** for one item or **Put Back All** for the run while the items are still in Trash. **Copy recovery command** gives you a read-only command that lists recovery options.
+Until then, use **Undo** (⌘Z) to put back eligible items that are still in Trash, or open **History → Report…** later. Choose **Put Back** for one item or **Put Back All** for the run while the items are still in Trash. **Copy recovery command** gives you a read-only command that lists recovery options.
 
 **Storage** has a separate **Undo move** button. If you dismiss the notice, choose **Undo last move**. Both cover only the last Storage move in the current app session. For an earlier move or after quitting MUTX, look in Finder’s Trash.
 
 **System items** approved for cleanup go to the optional helper’s holding folder. You can put them back until their grace period expires.
 
-**Simulator and Docker cleanup is permanent.** Deleting a simulator also erases its apps and data without using Trash.
+**Direct Simulator and Docker cleanup commands are permanent.** Deleting a simulator through its command erases its apps and data without using Trash.
 
 Files in Trash still occupy space. Shared disk blocks can reduce what you recover after deletion. In **History → Show chart**, compare **Cleanup estimate** with **Free space**, which reflects changes from every app on the volume.
 

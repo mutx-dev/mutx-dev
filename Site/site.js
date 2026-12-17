@@ -235,7 +235,7 @@ function cleanupDemo(app) {
     primary.querySelector('span').textContent = list.length ? 'Nuke ' + size(sum(list)) : 'Nothing selected'
     primary.disabled = !list.length
     secondary.hidden = true
-    find('.hint').textContent = 'Everything goes to the Trash. Put it back from History.'
+    find('.hint').textContent = 'Sample cleanup only. In MUTX, use History to restore items still in Trash.'
     status.textContent = level.name + '. ' + size(sum(list)) + ' selected.'
     showRows()
   }
