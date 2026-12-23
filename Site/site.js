@@ -173,6 +173,7 @@ function tick(now) {
       }
       if (t < demo.length) busy = true
       else if (demo.loading) demo = null
+      else if (demo.next) demo.next()
       else if (demo.over) release(now)
     }
   }
@@ -210,8 +211,8 @@ function tick(now) {
   }
   speak()
   follow()
-  if (busy) frame = requestAnimationFrame(tick)
-  else last = 0
+  if (!busy) last = 0
+  else if (!frame) frame = requestAnimationFrame(tick)
 }
 
 // The words of each act, tied to the scroll.
@@ -262,6 +263,11 @@ function play(make, level, to) {
   back = null
   wake()
 }
+// Undo and Empty Trash wait for a Nuke that is still running, so no cube is left halfway.
+function follows(make, level, to) {
+  demo.next = () => play(make(level, shown), level, to)
+  wake()
+}
 function release(now) {
   back = { from: shown, start: now }
   if (!demo.loading) {
@@ -283,10 +289,10 @@ result.addEventListener('click', event => {
   if (!demo || event.target.localName !== 'button') return
   const { level } = demo, { gone, trash } = levels[level - 1]
   if (event.target.className === 'empty') {
-    play(empty(level, shown), level, FREE + gone + trash)
+    follows(empty, level, FREE + gone + trash)
     say(gb(gone + trash) + ' freed.', 'again')
   } else if (event.target.className === 'undo') {
-    play(undo(level, shown), level, FREE + gone)
+    follows(undo, level, FREE + gone)
     say(gb(trash) + ' put back.', 'again')
   } else {
     play({ ...reset(shown), over: true }, level, FREE)
