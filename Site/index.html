@@ -47,18 +47,13 @@
   </script>
   <link rel="modulepreload" href="cube.js">
   <link rel="modulepreload" href="disk.js">
+  <link rel="modulepreload" href="nuke.js">
+  <link rel="modulepreload" href="tags.js">
   <script type="module" src="./site.js"></script>
 </head>
 <body>
   <main>
     <section class="story" aria-label="What is on your disk">
-      <div class="rail stage-rail"><div class="stage">
-        <img class="still" src="disk-900.webp" srcset="disk-900.webp 900w, disk-1500.webp 1500w" sizes="(max-width: 899px) 124vw, 74vw" width="1500" height="1500" alt="A sample 994 GB disk built from cubes, one for each gigabyte. Worktrees, caches, simulators, media and models stand out in colour." fetchpriority="high">
-        <div class="spot"></div>
-      </div></div>
-      <div class="rail mask-rail" aria-hidden="true"><div class="mask"></div></div>
-      <div class="rail view-rail" aria-hidden="true"><div class="view"><canvas></canvas></div></div>
-
       <div class="hero">
         <header>
           <a class="brand" href="./" aria-label="MUTX home"><img src="wordmark-dark.svg" width="121" height="29" alt="MUTX"></a>
@@ -72,38 +67,45 @@
         </div>
       </div>
 
-      <div class="step"><div class="text">
-        <h2>Sweep <b>47.1 GB</b></h2>
-        <p>The everyday mess. Agent worktrees, build output, caches and logs.</p>
-        <ul class="key">
-          <li class="agent">Agent worktrees <b>32.1</b></li>
-          <li class="xcode">DerivedData <b>9.6</b></li>
-          <li class="cache">Caches and logs <b>5.4</b></li>
+      <div class="rail still-rail"><div class="stage">
+        <img class="still" src="disk-900.webp" srcset="disk-900.webp 900w, disk-1500.webp 1500w" sizes="(max-width: 899px) 124vw, 74vw" width="1500" height="1500" alt="A sample 994 GB disk built from cubes, one for each gigabyte. Worktrees, caches, simulators, media and models stand out in colour." fetchpriority="high">
+        <div class="spot"></div>
+      </div></div>
+      <div class="rail view-rail" aria-hidden="true"><div class="view"><canvas></canvas></div></div>
+
+      <div class="rail text-rail"><div class="stage">
+        <div class="text">
+          <h2>Sweep <b>47.1 GB</b></h2>
+          <p>The everyday mess your agents and builds leave behind.</p>
+        </div>
+        <div class="text">
+          <h2>Deep <b>78.6 GB</b></h2>
+          <p>Sweep, plus heavy developer tools and old sessions.</p>
+        </div>
+        <div class="text">
+          <h2>MOAB <b>237.7 GB</b></h2>
+          <p>All of that, plus the big stuff.</p>
+        </div>
+      </div></div>
+      <div class="rail tag-rail"><div class="stage">
+        <ul class="tags" aria-label="What each level takes">
+          <li data-step="1" data-lumps="0" class="agent">Agent worktrees <b>32.1 GB</b></li>
+          <li data-step="1" data-lumps="2" class="xcode">DerivedData <b>9.6 GB</b></li>
+          <li data-step="1" data-lumps="3" class="cache">Caches and logs <b>5.4 GB</b></li>
+          <li data-step="2" data-lumps="4" class="xcode">Toolchains <b>15.1 GB</b></li>
+          <li data-step="2" data-lumps="6" class="virtual">Simulators, Docker <b>10.6 GB</b></li>
+          <li data-step="2" data-lumps="7" class="media">Old screenshots <b>3.5 GB</b></li>
+          <li data-step="2" data-lumps="5" class="xcode">Archives <b>2.3 GB</b></li>
+          <li data-step="3" data-lumps="8" class="media">Music, movies, downloads <b>69.2 GB</b></li>
+          <li data-step="3" data-lumps="9" class="virtual">VM disks <b>27.0 GB</b></li>
+          <li data-step="3" data-lumps="10" class="agent">Agent context <b>22.4 GB</b></li>
+          <li data-step="3" data-lumps="12 13" class="app">Backups, large apps <b>21.9 GB</b></li>
+          <li data-step="3" data-lumps="11" class="model">Local AI models <b>18.6 GB</b></li>
         </ul>
       </div></div>
-      <div class="step"><div class="text">
-        <h2>Deep <b>78.6 GB</b></h2>
-        <p>Sweep, plus heavy developer tools and old sessions.</p>
-        <ul class="key">
-          <li class="xcode">Toolchains, archives <b>17.4</b></li>
-          <li class="virtual">Simulators, Docker <b>10.6</b></li>
-          <li class="media">Old screenshots <b>3.5</b></li>
-        </ul>
-      </div></div>
-      <div class="step"><div class="text">
-        <h2>MOAB <b>237.7 GB</b></h2>
-        <p>All of that, plus the big stuff.</p>
-        <ul class="key">
-          <li class="media">Music, movies, downloads <b>69.2</b></li>
-          <li class="virtual">VM disks <b>27.0</b></li>
-          <li class="agent">Agent context <b>22.4</b></li>
-          <li class="model">Local AI models <b>18.6</b></li>
-          <li class="app">Backups, large apps <b>21.9</b></li>
-        </ul>
-      </div></div>
-      <div class="step last"><div class="room">
-        <h2><b>420 GB</b> of room to build.</h2>
-        <p>Up from 182.4 GB.<br>Same Mac,<br>Trash emptied.</p>
+      <div class="rail room-rail"><div class="stage">
+        <div class="room"><h2><b>420 GB</b> of room to build.</h2></div>
+        <p class="after">Up from 182.4 GB. <br>Same Mac.</p>
       </div></div>
 
       <div class="dock" hidden>

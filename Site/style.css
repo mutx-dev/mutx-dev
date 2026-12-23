@@ -31,20 +31,21 @@ button { cursor: pointer; border: 0; }
 h1, h2, h3 { font-stretch: 112%; font-weight: 700; letter-spacing: -.045em; line-height: .95; text-wrap: balance; }
 code { font: 500 .92em ui-monospace, 'SF Mono', Menlo, monospace; }
 
-/* Story: a sticky stage holds the picture, the text scrolls past it, the dock stays at the bottom. */
+/* Story: every rail holds one full screen that stays put while the page scrolls past. site.js reads the boxes laid out
+   here and draws into them. */
 .story {
-  /* The square the picture is framed in, for each act. site.js reads these boxes and draws into them. */
   --side: min(124vw, 66svh);
   --x: 50vw;
   --y: calc(100svh - var(--dock) - 8px - var(--side) * .365);
-  --spot: min(104vw, 58svh);
+  --words: calc(100svh - var(--dock) - 138px);
+  --spot: min(118vw, 62svh);
   --spot-x: 50vw;
-  --spot-y: 28svh;
-  --mask: 53svh;
-  --room: min(100vw - 2 * var(--gutter), 100svh - var(--dock) - 96px);
-  --room-top: calc((100svh - var(--dock) - var(--room)) / 2 + 8px);
+  --spot-y: calc(var(--words) * .5 + 6px);
+  --room: min(100vw - 2 * var(--gutter), 100svh - var(--dock) - 150px);
+  --room-top: calc((100svh - var(--dock) - var(--room)) / 2 - 24px);
   position: relative;
   isolation: isolate;
+  height: 530svh;
   touch-action: pan-y pinch-zoom;
   cursor: grab;
   -webkit-user-select: none;
@@ -54,10 +55,11 @@ code { font: 500 .92em ui-monospace, 'SF Mono', Menlo, monospace; }
 .rail { position: absolute; inset: 0; pointer-events: none; }
 .stage, .view { position: sticky; top: 0; height: 100svh; }
 .stage { overflow: hidden; }
-.stage-rail { z-index: 2; }
-.mask-rail { z-index: 1; }
-.view-rail { z-index: 4; }
-.mask { position: sticky; top: 0; height: var(--mask); background: linear-gradient(var(--ground) calc(100% - 20px), #c4c8ca00); }
+.still-rail { z-index: 1; }
+.room-rail { z-index: 2; }
+.view-rail { z-index: 3; }
+.text-rail { z-index: 4; }
+.tag-rail { z-index: 5; }
 .view canvas { position: absolute; inset: 0 auto auto 0; width: 100%; height: 100vh; height: 100lvh; visibility: hidden; }
 .live .view canvas { visibility: visible; }
 .live .still { visibility: hidden; }
@@ -74,8 +76,13 @@ code { font: 500 .92em ui-monospace, 'SF Mono', Menlo, monospace; }
   left: calc(var(--spot-x) - var(--spot) / 2);
   top: calc(var(--spot-y) - var(--spot) / 2);
 }
+/* The cubes fall into an empty case. If they are late, or cannot be drawn, the picture takes their place. */
+@media (scripting: enabled) and (prefers-reduced-motion: no-preference) {
+  .story:not(.flat) .still { animation: stand-in 1ms 1.8s backwards; }
+}
+@keyframes stand-in { from { opacity: 0; } }
 
-.hero { position: relative; z-index: 5; min-height: 130svh; padding: 0 var(--gutter); }
+.hero { position: relative; z-index: 6; height: 100svh; padding: 0 var(--gutter); }
 header { display: flex; align-items: center; justify-content: space-between; height: 60px; }
 .brand { display: flex; align-items: center; height: 44px; }
 .brand img { width: 100px; height: auto; }
@@ -104,34 +111,55 @@ h1 { font-size: min(14.2vw, 9.4svh); margin-top: 4px; }
   .pitch { display: block; max-width: 34ch; margin-top: 14px; line-height: 1.32; font-weight: 500; }
 }
 
-.step { position: relative; height: 160svh; padding: 0 var(--gutter); }
-.text { position: sticky; top: calc(var(--mask) + 8px); padding-bottom: 28px; }
-.step h2 { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 .4em; font-size: min(10.2vw, 7svh); }
-.step h2 b { font-weight: 700; }
-.step p { margin-top: 10px; max-width: 34ch; line-height: 1.32; font-weight: 500; }
-.key { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 12px; font-size: 16px; font-weight: 500; }
-.key li { display: flex; align-items: center; gap: 7px; }
-.key li::before { content: ''; width: 13px; height: 13px; border-radius: 3px; background: var(--c); }
-.key b { font-weight: 700; }
+.text { position: absolute; top: var(--words); left: var(--gutter); right: var(--gutter); }
+.text, .room, .after { opacity: 0; }
+.text h2 { display: flex; align-items: baseline; justify-content: space-between; font-size: min(10.2vw, 7svh); white-space: nowrap; }
+.text p { margin-top: 10px; max-width: 36ch; line-height: 1.32; font-weight: 500; }
+
+/* Labels. site.js moves each one with its cubes; the line and the plate keep their places around it. */
+.tags li { position: absolute; top: 0; left: 0; opacity: 0; font-size: 15px; line-height: 1.2; font-weight: 550; letter-spacing: -.01em; }
+.tags.away { opacity: 0; }
+.tags { transition: opacity .16s; }
+.tags i { position: absolute; top: -.75px; left: 0; width: 100px; height: 1.5px; background: var(--ink); transform-origin: 0 50%; }
+.tags u { position: absolute; top: -4.5px; left: -4.5px; width: 9px; height: 9px; border-radius: 50%; background: #fff; border: 2px solid var(--ink); }
+.tags span { position: absolute; top: 0; left: 0; display: block; padding: 5px 9px 6px 11px; border-radius: 3px 7px 7px 3px; border-left: 4px solid var(--c); background: #fff; white-space: nowrap; }
+.tags b { display: block; font-size: 17px; font-weight: 750; letter-spacing: -.03em; }
 .agent { --c: #ff4d00; } .xcode { --c: #1c4fe0; } .cache { --c: #ffb300; } .virtual { --c: #0b7a63; }
 .media { --c: #ff9db4; } .model { --c: #6c2bd0; } .app { --c: #8c1f2b; }
 
-/* The headline comes up behind the cubes and settles in the empty top of the frame. */
-.last { z-index: 3; height: 225svh; padding-top: 90px; padding-bottom: calc(100svh - var(--room-top) - var(--room)); }
-.room { position: sticky; top: var(--room-top); width: var(--room); height: var(--room); margin: 0 auto; }
-.step .room h2 { display: block; white-space: nowrap; padding-top: calc(var(--room) * .068); text-align: center; font-size: calc(var(--room) * .068); letter-spacing: -.035em; }
-.step .room h2 b { display: block; font-variant-numeric: normal; font-size: 2.85em; font-stretch: 125%; font-weight: 800; letter-spacing: -.055em; line-height: .88; }
+@media (max-height: 700px) {
+  .tags li { font-size: 14px; }
+  .tags b { font-size: 15px; }
+  .tags span { padding: 4px 8px 4px 8px; }
+}
 
-.step .room p { position: absolute; bottom: calc(100% + 10px); left: 0; margin: 0; font-size: 18px; }
+/* The headline stands in the empty top of the case, behind the glass. */
+.room { position: absolute; top: var(--room-top); left: calc(50% - var(--room) / 2); width: var(--room); height: var(--room); }
+.room h2 { white-space: nowrap; padding-top: calc(var(--room) * .068); text-align: center; font-size: calc(var(--room) * .068); letter-spacing: -.035em; }
+.room h2 b { display: block; font-size: 2.85em; font-stretch: 125%; font-weight: 800; letter-spacing: -.055em; line-height: .88; }
+.after { position: absolute; top: calc(var(--room-top) + var(--room) + 26px); left: 0; right: 0; text-align: center; font-size: 20px; line-height: 1.25; font-weight: 600; letter-spacing: -.02em; }
+.after br { display: none; }
+.flat { --words: 11svh; }
+.flat .room { inset: var(--words) var(--gutter) auto; width: auto; }
+.flat .room h2 { padding: 0; font-size: 22px; text-align: left; }
+.flat .after { display: none; }
+
+@media (scripting: none) {
+  .story { height: auto; }
+  .hero { height: 130svh; }
+  .text-rail, .text-rail .stage, .text { position: static; height: auto; opacity: 1; }
+  .text { padding: 24px var(--gutter); }
+  .tag-rail, .room-rail { display: none; }
+}
 
 .dock {
   position: sticky;
-  z-index: 6;
-  bottom: 10px;
-  bottom: max(10px, env(safe-area-inset-bottom));
+  z-index: 7;
+  top: calc(100svh - 106px);
+  top: calc(100svh - 96px - max(10px, env(safe-area-inset-bottom)));
   width: min(100% - 20px, 440px);
-  height: 96px;
   margin: -106px auto 10px;
+  height: 96px;
   padding: 8px;
   border-radius: 20px;
   background: var(--ink);
@@ -139,8 +167,8 @@ h1 { font-size: min(14.2vw, 9.4svh); margin-top: 4px; }
   cursor: auto;
 }
 .dock :focus-visible { outline-color: #fff; outline-offset: 2px; }
-.meter { display: flex; justify-content: space-between; padding: 0 6px; font-size: 15px; line-height: 24px; font-weight: 500; white-space: nowrap; }
-.meter b { font-weight: 700; }
+.meter { display: flex; align-items: baseline; justify-content: space-between; padding: 0 6px; font-size: 15px; line-height: 24px; font-weight: 500; white-space: nowrap; }
+.meter b { display: inline-block; font-size: 20px; font-weight: 750; letter-spacing: -.03em; }
 .pick, .result { display: flex; gap: 8px; height: 50px; margin-top: 6px; }
 .pick fieldset { display: flex; flex: 1; min-width: 0; padding: 3px; border-radius: 13px; background: #35373a; }
 .pick label { position: relative; flex: 1; cursor: pointer; }
@@ -232,13 +260,13 @@ footer a { display: flex; align-items: center; min-height: 44px; text-decoration
     --side: min(74vw, 124svh);
     --x: 70vw;
     --y: 50svh;
-    --spot: min(68vw, 116svh);
-    --spot-x: 69vw;
+    --words: 22svh;
+    --spot: min(66vw, 112svh);
+    --spot-x: 67vw;
     --spot-y: 50svh;
     --room: min(52vw, 100svh - 130px);
     --room-top: calc((100svh - var(--room)) / 2 + 10px);
   }
-  .mask { display: none; }
   header { height: 88px; }
   .brand img { width: 121px; }
   header nav a { font-size: 18px; }
@@ -247,20 +275,20 @@ footer a { display: flex; align-items: center; min-height: 44px; text-decoration
   .get { margin-top: 28px; gap: 20px; }
   .get p { font-size: 17px; }
   .download { min-height: 60px; padding: 0 30px; font-size: 20px; border-radius: 16px; }
-  .step { height: 170svh; }
-  .text { top: 22svh; width: 34vw; padding-bottom: 14svh; }
-  .step h2 { display: block; font-size: min(6.4vw, 13svh); }
-  .step h2 b { display: block; }
-  .step p { margin-top: 24px; max-width: 27ch; font-size: 22px; }
-  .key { display: grid; gap: 8px; max-width: 340px; margin-top: 24px; font-size: 19px; }
-  .key li { gap: 11px; }
-  .key li::before { width: 16px; height: 16px; border-radius: 4px; }
-  .key b { margin-left: auto; }
-  .hero { min-height: 115svh; }
-  .last { height: 235svh; padding-top: 24svh; }
-  .room { margin-right: 4vw; }
-  .step .room p { bottom: auto; top: 0; left: calc(2 * var(--gutter) + 4vw + var(--room) - 100vw); width: max-content; font-size: clamp(22px, 2.1vw, 36px); line-height: 1.2; font-weight: 600; letter-spacing: -.02em; }
-  .dock { width: 440px; margin: -124px 0 28px var(--gutter); bottom: 28px; }
+  .text { right: auto; width: 34vw; }
+  .text h2 { display: block; font-size: min(6.4vw, 13svh); }
+  .text h2 b { display: block; }
+  .text p { margin-top: 24px; max-width: 24ch; font-size: 22px; }
+  .tags li { font-size: 17px; }
+  .tags span { padding: 7px 13px 8px 13px; }
+  .tags b { display: inline; font-size: 17px; margin-left: .35em; }
+  .room { left: auto; right: calc(var(--gutter) + 4vw); }
+  .after { top: calc(var(--room-top) + 4px); left: var(--gutter); right: auto; text-align: left; font-size: clamp(30px, 3.4vw, 60px); line-height: 1.04; font-weight: 700; font-stretch: 112%; letter-spacing: -.04em; }
+  .after br { display: inline; }
+  .flat { --words: 22svh; }
+  .flat .room { inset: 22svh auto auto var(--gutter); width: 34vw; }
+  .flat .room h2 { font-size: 2.6vw; }
+  .dock { width: 440px; margin: -124px 0 28px var(--gutter); top: calc(100svh - 124px); }
   section:not(.story) { padding-inline: max(var(--gutter), 50vw - 864px); }
   .under { grid-template-columns: auto 1fr; align-items: center; gap: 40px; }
   .race { margin-top: 72px; gap: 40px; }
@@ -276,10 +304,9 @@ footer a { display: flex; align-items: center; min-height: 44px; text-decoration
 @media (min-width: 900px) and (max-width: 1199px) {
   .story { --room: min(45vw, 100svh - 130px); }
   .dock { width: 390px; }
-  .key { max-width: 300px; font-size: 17px; }
 }
 @media (min-width: 900px) and (max-height: 700px) {
   .pitch { font-size: 19px; margin-top: 16px; }
   h1 { margin-top: 3svh; }
-  .text { top: 12svh; }
+  .story { --words: 12svh; }
 }
