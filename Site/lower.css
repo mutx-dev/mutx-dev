@@ -22,8 +22,8 @@ section.fate { padding-bottom: 64px; }
 .poke { position: absolute; top: 0; left: 0; width: 0; height: 0; padding: 0; background: none; border-radius: 12%; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
 .shelves:not(.live) .poke { display: none; }
 .restore {
-  position: relative; min-height: 34px; margin: -4px 1px; padding: 0 13px; border-radius: 10px;
-  background: var(--ink); color: #fff; font-weight: 650; line-height: 34px; vertical-align: baseline;
+  position: relative; min-height: 30px; margin: 2px 1px 0; padding: 0 12px; border-radius: 9px;
+  background: var(--ink); color: #fff; font-weight: 650; line-height: 30px; vertical-align: baseline;
 }
 .restore::after { content: ''; position: absolute; inset: -6px; }
 .restore:active, .run:active { transform: scale(.96); }

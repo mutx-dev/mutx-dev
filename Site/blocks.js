@@ -169,20 +169,47 @@ void main() {
   vec3 c = finish(vPaint, light, seen, r, max(dot(n, v), 0.)) + vPaint.rgb * uBounce * (.55 - .45 * n.y);
   colour = vec4(develop(c) + (noise() - .5) / 255., 1);
 }`
-const GROUND_VS = `#version 300 es
+// The shadow on the ground is soft, so it is worked out once per frame on a small square instead of on every pixel.
+const POOL = 448
+const GROUND = `#version 300 es
 precision highp float;
-` + VIEW + `
 uniform vec4 uGround;   // centre, half size. A floor lies at y = 0, a wall stands at z = 0.
 uniform float uWall;
 in vec2 aCorner;
+vec3 ground() {
+  vec2 p = aCorner * uGround.w;
+  return uGround.xyz + mix(vec3(p.x, 0, p.y), vec3(p.x, -p.y, 0), uWall);
+}
+`
+const POOL_VS = GROUND + `
 out vec3 vPos;
 void main() {
-  vec2 p = aCorner * uGround.w;
-  vPos = uGround.xyz + mix(vec3(p.x, 0, p.y), vec3(p.x, -p.y, 0), uWall);
-  gl_Position = look(vPos);
+  vPos = ground();
+  gl_Position = vec4(aCorner, 0, 1);
 }`
-const GROUND_FS = LIGHT + `
+const GROUND_VS = GROUND + VIEW + `
+out vec2 vAt;
+void main() {
+  vAt = aCorner * .5 + .5;
+  gl_Position = look(ground());
+}`
+const GROUND_FS = `#version 300 es
+precision highp float;
+uniform sampler2D uPool;
 uniform vec3 uShade;
+in vec2 vAt;
+out vec4 colour;
+void main() {
+  // Sixteen texels in four reads, which smooths out the noise in the pool.
+  vec2 e = vec2(1. / float(textureSize(uPool, 0).x));
+  float shade = (texture(uPool, vAt + e.xx).r + texture(uPool, vAt - e.xx).r
+    + texture(uPool, vAt + vec2(e.x, -e.x)).r + texture(uPool, vAt - vec2(e.x, -e.x)).r) / 4.;
+  if (shade <= 0.) discard;
+  float noise = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))));
+  shade = clamp(shade + (noise - .5) / 255., 0., 1.);
+  colour = vec4(uShade * shade, shade);
+}`
+const POOL_FS = LIGHT + `
 uniform vec4 uGround;
 uniform float uWall, uSoft, uDepth;
 in vec3 vPos;
@@ -195,11 +222,9 @@ void main() {
     float d = dot(n, uDirs[i]) * uPower[i];
     if (d <= 0.) continue;
     full += d;
-    light += d * lit(i, vPos + n * .02, i < 4 ? uSoft : uSoft * 2.8, i < 4 ? 7 : 5, angle);
+    light += d * lit(i, vPos + n * .02, i < 4 ? uSoft : uSoft * 2.8, i < 4 ? 16 : 10, angle);
   }
-  float shade = (1. - light / full) * uDepth * edge;
-  shade = clamp(shade + (noise() - .5) / 255., 0., 1.);
-  colour = vec4(uShade * shade, shade);
+  colour = vec4((1. - light / full) * uDepth * edge);
 }`
 
 // A cube with turned edges. `arc` is the number of steps around each edge.
@@ -307,7 +332,7 @@ export async function createBlocks(canvas, count, look) {
   const names = ['aPos', 'aNor', 'iPlace', 'iTurn', 'iSize', 'iPaint', 'aCorner']
   const program = (vertex, fragment) => compile(gl, names, vertex, fragment.replace('HELD', HELD(mode)))
   const programs = { depth: program(DEPTH_VS, DEPTH_FS), cube: program(CUBE_VS, CUBE_FS) }
-  if (ground) programs.ground = program(GROUND_VS, GROUND_FS)
+  if (ground) Object.assign(programs, { pool: program(POOL_VS, POOL_FS), ground: program(GROUND_VS, GROUND_FS) })
   const parallel = gl.getExtension('KHR_parallel_shader_compile')
   if (parallel) while (!gl.isContextLost() && Object.values(programs).some(p => !gl.getProgramParameter(p, parallel.COMPLETION_STATUS_KHR))) {
     await new Promise(done => setTimeout(done, 16))
@@ -347,9 +372,10 @@ export async function createBlocks(canvas, count, look) {
   gl.enableVertexAttribArray(6)
   gl.vertexAttribPointer(6, 2, gl.FLOAT, false, 0, 0)
 
+  let pool
   const { target } = depthMap(gl, GRID[0] * tile, GRID[1] * tile, mode)
 
-  for (const name of Object.keys(programs).slice(1)) {
+  for (const name of ground ? ['cube', 'pool'] : ['cube']) {
     const u = uniforms[name]
     gl.useProgram(programs[name])
     gl.uniform1i(u.uShadow, 0)
@@ -365,11 +391,22 @@ export async function createBlocks(canvas, count, look) {
   gl.uniform1f(uniforms.cube.uNear, near)
   gl.uniform1f(uniforms.cube.uVary, vary)
   if (ground) {
+    gl.useProgram(programs.pool)
+    gl.uniform1f(uniforms.pool.uWall, ground.wall ? 1 : 0)
+    gl.uniform1f(uniforms.pool.uSoft, ground.soft)
+    gl.uniform1f(uniforms.pool.uDepth, ground.depth)
     gl.useProgram(programs.ground)
+    gl.uniform1i(uniforms.ground.uPool, 1)
     gl.uniform3fv(uniforms.ground.uShade, ground.shade)
     gl.uniform1f(uniforms.ground.uWall, ground.wall ? 1 : 0)
-    gl.uniform1f(uniforms.ground.uSoft, ground.soft)
-    gl.uniform1f(uniforms.ground.uDepth, ground.depth)
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture())
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.R8, POOL, POOL)
+    for (const [key, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, key, value)
+    pool = gl.createFramebuffer()
+    gl.bindFramebuffer(gl.FRAMEBUFFER, pool)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0)
+    gl.activeTexture(gl.TEXTURE0)
   }
   gl.enable(gl.CULL_FACE)
   gl.enable(gl.DEPTH_TEST)
@@ -420,6 +457,20 @@ export async function createBlocks(canvas, count, look) {
           gl.uniform3fv(uniforms.depth.uDir, dir)
           gl.drawElementsInstanced(gl.TRIANGLES, index.length, gl.UNSIGNED_SHORT, 0, many)
         })
+        if (ground) {
+          gl.bindFramebuffer(gl.FRAMEBUFFER, pool)
+          gl.viewport(0, 0, POOL, POOL)
+          gl.clearColor(0, 0, 0, 0)
+          gl.clear(gl.COLOR_BUFFER_BIT)
+          gl.useProgram(programs.pool)
+          gl.bindVertexArray(plane)
+          gl.uniform3fv(uniforms.pool.uCentre, middle)
+          gl.uniform1f(uniforms.pool.uReach, reach)
+          gl.uniform4f(uniforms.pool.uGround, 0, 0, -back, ground.size)
+          gl.disable(gl.CULL_FACE)
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+          gl.enable(gl.CULL_FACE)
+        }
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null)
       gl.viewport(0, 0, w, h)
@@ -443,8 +494,6 @@ export async function createBlocks(canvas, count, look) {
       if (!ground) return
       gl.useProgram(programs.ground)
       gl.bindVertexArray(plane)
-      gl.uniform3fv(uniforms.ground.uCentre, middle)
-      gl.uniform1f(uniforms.ground.uReach, reach)
       gl.uniform4f(uniforms.ground.uGround, 0, 0, -back, ground.size)
       look(uniforms.ground)
       gl.depthMask(false)
