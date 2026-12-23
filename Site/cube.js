@@ -16,6 +16,8 @@ export const rest = {
   squeeze: 0, dim: 0, glow: 0,            // MOAB: the block tightens, the lights go down, the seams burn
   front: 0, jolt: 0, heart: 4.5,          // a shock front: its radius, its strength, the height it starts from
   drop1: 0, drop2: 0, drop3: 0, undone: 0, // what stays falls into the holes, after each level or after Undo
+  fill1: 1, fill2: 1, fill3: 1, fill4: 1, // cubes growing in: Sweep's, Deep's, Deep's trash, MOAB's trash
+  air: 0,                                 // cubes may be outside the case even if no field above says so
   glass: 1, aim: 0
 }
 
@@ -49,7 +51,7 @@ uniform vec2 uOut;
 uniform vec3 uGone, uTrash;
 uniform vec4 uAct;    // sweep, core, lift, squeeze
 uniform vec3 uFront;  // radius, strength, height of the heart
-uniform vec4 uDrop;
+uniform vec4 uDrop, uFill;
 in vec3 iHome, iTarget, iSize, iHang;
 in vec4 iSeed;
 in vec4 iKind;   // level, trash, slide axis, reach
@@ -143,6 +145,14 @@ vec3 place(vec3 corner, out mat3 turn, out float free, out vec2 wave) {
       size *= mix(1., .62, ease(t)) * (1. - .75 * fall) * step(uAct.y, .97);
       free = max(free, ease(t * 6.));
     }
+    // Refilling: a cube grows wherever it is and settles the last bit down.
+    float f = lv == 1 ? uFill.x : !trash ? uFill.y : lv == 2 ? uFill.z : uFill.w;
+    if (f < 1.) {
+      float t = clamp(f * 1.7 - iHome.y * .04 - iSeed.x * .25, 0., 1.), left = 1. - t;
+      size *= 1. - left * left;
+      p.y += left * left * .8;
+      free = max(free, left);
+    }
   } else if (lv == 0) {
     float t = clamp(uSettle * 1.47 - iHome.y * .037 - iSeed.x * .1, 0., 1.);
     float slide = ease(t * 1.5);
@@ -186,7 +196,9 @@ uniform float uReach;
 in vec3 aPos;
 void main() {
   mat3 turn; float free; vec2 wave;
-  vec3 p = place(aPos * .97, turn, free, wave) - vec3(0, 4, 0);
+  // MOAB's trash hangs right over the pile, where its shadows would only smudge the white cubes. It casts none.
+  float over = step(2.5, iKind.x) * smoothstep(.05, .4, uTrash.z);
+  vec3 p = place(aPos * .97 * (1. - over), turn, free, wave) - vec3(0, 4, 0);
   gl_Position = vec4(dot(p, uRight) / uReach, dot(p, uUp) / uReach, -dot(p, uDir) / 60., 1);
 }`
 const DEPTH_FS = `#version 300 es
@@ -242,8 +254,28 @@ void main() {
   }
   gl_Position = look(vPos);
 }`
-const LIGHT = `
+// Three ways to ask whether a point is lit: the hardware's comparison, the same thing by hand from a plain depth
+// texture, and, if a driver manages neither, no shadows at all. The first two look alike.
+const lookups = {
+  hardware: `
 uniform highp sampler2DShadow uShadow;
+float clear_(vec3 p) { return texture(uShadow, p); }
+`,
+  manual: `
+uniform highp sampler2D uShadow;
+float clear_(vec3 p) {
+  vec2 at = p.xy * vec2(${TILES[0] * TILE}, ${TILES[1] * TILE}) - .5, f = fract(at);
+  ivec2 i = ivec2(floor(at));
+  const ivec2 e = ivec2(1, 0);
+  vec4 s = step(p.z, vec4(texelFetch(uShadow, i, 0).r, texelFetch(uShadow, i + e, 0).r, texelFetch(uShadow, i + e.yx, 0).r, texelFetch(uShadow, i + e.xx, 0).r));
+  return mix(mix(s.x, s.y, f.x), mix(s.z, s.w, f.x), f.y);
+}
+`,
+  none: `
+float clear_(vec3 p) { return 1.; }
+`
+}
+const LIGHT = `
 uniform vec3 uRights[12], uUps[12], uDirs[12];
 uniform float uPower[12];
 uniform float uReach;
@@ -266,7 +298,7 @@ float studio(vec3 r, float rough) {
     + .5 * box(r, vec3(.1, .42, -.9), vec3(1, 0, .11), vec3(0, .9, .42), vec2(1.1, .3), .2 + rough);
 }
 `
-const CUBE_FS = `#version 300 es
+const cubeShade = lookup => `#version 300 es
 precision highp float;
 precision highp int;
 uniform vec4 uCamera;
@@ -279,7 +311,7 @@ flat in vec4 vMin;
 flat in vec3 vMax;
 in float vFree;
 out vec4 colour;
-` + LIGHT + STUDIO + `
+` + lookup + LIGHT + STUDIO + `
 float lit(int i, vec3 p) {
   p.y -= 4.;
   vec2 q = vec2(dot(p, uRights[i]), dot(p, uUps[i])) / uReach * .5 + .5;
@@ -290,10 +322,10 @@ float lit(int i, vec3 p) {
   // than packed ones, and get two more taps from the softbox.
   float a = float(i) * 2.4, size = .5 / uReach;
   vec2 e = vec2(cos(a), sin(a)) * (.06 + .022 * (uReach - 11.5) + (i < 4 ? 0. : .05)) * size / GRID;
-  float sum = .5 * (texture(uShadow, vec3(t + e, z)) + texture(uShadow, vec3(t - e, z)));
+  float sum = .5 * (clear_(vec3(t + e, z)) + clear_(vec3(t - e, z)));
   if (i > 3 || uReach < 12.) return sum;
   e = vec2(-e.y * GRID.y / GRID.x, e.x * GRID.x / GRID.y) * 1.7;
-  return .5 * sum + .25 * (texture(uShadow, vec3(t + e, z)) + texture(uShadow, vec3(t - e, z)));
+  return .5 * sum + .25 * (clear_(vec3(t + e, z)) + clear_(vec3(t - e, z)));
 }
 void main() {
   vec3 n = normalize(vNor);
@@ -355,11 +387,11 @@ const HALF = 15
 const POOL_VS = `#version 300 es
 in vec2 aFloor;
 void main() { gl_Position = vec4(aFloor / ${HALF}., 0, 1); }`
-const POOL_FS = `#version 300 es
+const poolShade = lookup => `#version 300 es
 precision highp float;
 precision highp int;
 out vec4 shade;
-` + LIGHT + `
+` + lookup + LIGHT + `
 float soft(int i, vec3 p, float radius) {
   p.y -= 4.;
   vec2 q = vec2(dot(p, uRights[i]), dot(p, uUps[i])) / uReach * .5 + .5;
@@ -370,7 +402,7 @@ float soft(int i, vec3 p, float radius) {
   float sum = 0.;
   for (int k = 0; k < 9; k++) {
     float a = float(k) * 2.39996 + float(i);
-    sum += texture(uShadow, vec3(t + sqrt((float(k) + .5) / 9.) * radius * vec2(cos(a), sin(a)) / GRID, z));
+    sum += clear_(vec3(t + sqrt((float(k) + .5) / 9.) * radius * vec2(cos(a), sin(a)) / GRID, z));
   }
   return sum / 9.;
 }
@@ -498,6 +530,63 @@ function geometry(half, bevel) {
   return { position: new Float32Array(position), normal: new Float32Array(normal), index: new Uint16Array(index) }
 }
 
+// Draws a depth of .5 over half the map and asks the shader about it. Some drivers (the iOS Simulator is one) answer
+// every comparison with "in shadow", which would paint the whole disk black.
+function shadowLookup(gl, program, target) {
+  const spot = gl.createRenderbuffer(), pixel = gl.createFramebuffer(), corners = gl.createBuffer(), vao = gl.createVertexArray()
+  gl.bindRenderbuffer(gl.RENDERBUFFER, spot)
+  gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, 1, 1)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, pixel)
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, spot)
+  gl.bindVertexArray(vao)
+  gl.bindBuffer(gl.ARRAY_BUFFER, corners)
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 0, -1, -1, 1, 0, 1]), gl.STATIC_DRAW)
+  gl.enableVertexAttribArray(8)
+  gl.vertexAttribPointer(8, 2, gl.FLOAT, false, 0, 0)
+
+  const vertex = at => `#version 300 es
+in vec2 aFloor;
+void main() { gl_Position = vec4(${at}, 0, 1); }`
+  const half = program(vertex('aFloor'), DEPTH_FS)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target)
+  gl.viewport(0, 0, TILES[0] * TILE, TILES[1] * TILE)
+  gl.enable(gl.DEPTH_TEST)
+  gl.clear(gl.DEPTH_BUFFER_BIT)
+  gl.useProgram(half)
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+  gl.disable(gl.DEPTH_TEST)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, pixel)
+  gl.viewport(0, 0, 1, 1)
+
+  const found = ['hardware', 'manual'].find(name => {
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, name === 'hardware' ? gl.COMPARE_REF_TO_TEXTURE : gl.NONE)
+    const filter = name === 'hardware' ? gl.LINEAR : gl.NEAREST
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter)
+    const ask = program(vertex('vec2(aFloor.x * 2. + 1., aFloor.y)'), `#version 300 es
+precision highp float;
+out vec4 colour;
+` + lookups[name] + `
+void main() { colour = vec4(clear_(vec3(.25, .3, .4)), clear_(vec3(.25, .3, .6)), clear_(vec3(.75, .3, .6)), clear_(vec3(.5, .3, .6))); }`)
+    gl.useProgram(ask)
+    gl.uniform1i(gl.getUniformLocation(ask, 'uShadow'), 0)
+    gl.clearColor(0, 0, 0, 0)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4)
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, answer)
+    const [front, behind, open, edge] = answer
+    gl.deleteProgram(ask)
+    return front > 200 && behind < 55 && open > 200 && edge > 55 && edge < 200
+  }) || 'none'
+  gl.deleteProgram(half)
+  gl.deleteBuffer(corners)
+  gl.deleteVertexArray(vao)
+  gl.deleteFramebuffer(pixel)
+  gl.deleteRenderbuffer(spot)
+  return found
+}
+const answer = new Uint8Array(4)
+
 // Resolves to a renderer, or null when WebGL2 is missing.
 export async function createRenderer(canvas, instances, solidShape = geometry) {
   const gl = canvas.getContext('webgl2', { alpha: true, antialias: true, premultipliedAlpha: true, powerPreference: 'high-performance' })
@@ -516,8 +605,21 @@ export async function createRenderer(canvas, instances, solidShape = geometry) {
     gl.linkProgram(p)
     return p
   }
+  const shadow = gl.createTexture()
+  gl.bindTexture(gl.TEXTURE_2D, shadow)
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, TILES[0] * TILE, TILES[1] * TILE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL)
+  const target = gl.createFramebuffer()
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target)
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadow, 0)
+  gl.drawBuffers([gl.NONE])
+  gl.readBuffer(gl.NONE)
+  const lookup = shadowLookup(gl, program, target)
+
   const programs = {
-    depth: program(DEPTH_VS, DEPTH_FS), cube: program(CUBE_VS, CUBE_FS), pool: program(POOL_VS, POOL_FS),
+    depth: program(DEPTH_VS, DEPTH_FS), cube: program(CUBE_VS, cubeShade(lookups[lookup])), pool: program(POOL_VS, poolShade(lookups[lookup])),
     floor: program(FLOOR_VS, FLOOR_FS), glass: program(GLASS_VS, GLASS_FS)
   }
 
@@ -572,21 +674,6 @@ export async function createRenderer(canvas, instances, solidShape = geometry) {
   gl.bindVertexArray(floor)
   attribute(8, 2, new Float32Array([-HALF, HALF, HALF, HALF, -HALF, -HALF, HALF, -HALF]))
 
-  const shadow = gl.createTexture()
-  gl.bindTexture(gl.TEXTURE_2D, shadow)
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, TILES[0] * TILE, TILES[1] * TILE)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE)
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL)
-  const target = gl.createFramebuffer()
-  gl.bindFramebuffer(gl.FRAMEBUFFER, target)
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadow, 0)
-  gl.drawBuffers([gl.NONE])
-  gl.readBuffer(gl.NONE)
-
   const pool = gl.createTexture()
   gl.activeTexture(gl.TEXTURE1)
   gl.bindTexture(gl.TEXTURE_2D, pool)
@@ -627,6 +714,7 @@ export async function createRenderer(canvas, instances, solidShape = geometry) {
     gl.uniform4f(u.uAct, pose.sweep, pose.core, pose.lift, pose.squeeze)
     gl.uniform3f(u.uFront, pose.front, pose.jolt, pose.heart)
     gl.uniform4f(u.uDrop, pose.drop1, pose.drop2, pose.drop3, pose.undone)
+    gl.uniform4f(u.uFill, pose.fill1, pose.fill2, pose.fill3, pose.fill4)
     gl.uniform1f(u.uReach, reach)
   }
   const aimed = (u, camera, frame, pose) => {
@@ -635,18 +723,9 @@ export async function createRenderer(canvas, instances, solidShape = geometry) {
     gl.uniform1f(u.uAim, AIM + pose.aim)
   }
 
-  // view: the canvas in CSS pixels, and the centre and side of the square the picture is framed in.
-  function draw(asked, view, scale) {
-    const pose = { ...rest, ...asked }
-    const width = Math.round(view.width * scale), height = Math.round(view.height * scale)
-    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height }
-    const wide = Math.max(pose.gone1, pose.gone2, pose.trash2, pose.trash3, pose.lift, Math.min(pose.sweep, 1 - pose.sweep), Math.min(1, 6 - pose.build * 6))
-    const reach = 11.5 + 5.5 * Math.min(1, wide * 5)
-
+  // The block as each light sees it.
+  function cast(pose, reach) {
     gl.bindFramebuffer(gl.FRAMEBUFFER, target)
-    gl.enable(gl.DEPTH_TEST)
-    gl.depthMask(true)
-    gl.disable(gl.BLEND)
     gl.viewport(0, 0, TILES[0] * TILE, TILES[1] * TILE)
     gl.clear(gl.DEPTH_BUFFER_BIT)
     gl.enable(gl.POLYGON_OFFSET_FILL)
@@ -661,8 +740,21 @@ export async function createRenderer(canvas, instances, solidShape = geometry) {
       gl.uniform3fv(uniforms.depth.uDir, dir)
       gl.drawElementsInstanced(gl.TRIANGLES, cube.count, gl.UNSIGNED_SHORT, 0, solid)
     })
-
     gl.disable(gl.POLYGON_OFFSET_FILL)
+  }
+
+  // view: the canvas in CSS pixels, and the centre and side of the square the picture is framed in.
+  function draw(asked, view, scale) {
+    const pose = { ...rest, ...asked }
+    const width = Math.round(view.width * scale), height = Math.round(view.height * scale)
+    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height }
+    const wide = Math.max(pose.air, pose.gone1, pose.gone2, pose.trash2, pose.trash3, pose.lift, Math.min(pose.sweep, 1 - pose.sweep), Math.min(1, 6 - pose.build * 6))
+    const reach = 11.5 + 5.5 * Math.min(1, wide * 5)
+
+    gl.enable(gl.DEPTH_TEST)
+    gl.depthMask(true)
+    gl.disable(gl.BLEND)
+    if (lookup !== 'none') cast(pose, reach)
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, above)
     gl.viewport(0, 0, POOL, POOL)

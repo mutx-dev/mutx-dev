@@ -111,7 +111,7 @@
       </div></div>
 
       <div class="dock" hidden>
-        <p class="meter"><span><b class="free">182.4 GB</b> free</span> <span>Sample disk, 1 cube = 1 GB</span></p>
+        <p class="meter"><span><b class="free">182.4 GB</b> free</span> <span class="note" role="status">Sample disk, <br>1 cube = 1 GB</span></p>
         <form class="pick">
           <fieldset>
             <legend class="sr">Cleanup level</legend>
@@ -121,11 +121,12 @@
           </fieldset>
           <button type="submit" class="nuke">Nuke <span>47.1 GB</span></button>
         </form>
+        <p class="going" aria-hidden="true" hidden><span></span><span class="filled"></span></p>
         <div class="result" hidden>
-          <p role="status"></p>
           <button type="button" class="undo">Undo</button>
           <button type="button" class="empty">Empty Trash</button>
           <button type="button" class="again">Start over</button>
+          <a class="fetch" href="/download/macos">Download<span> for Mac</span></a>
         </div>
       </div>
     </section>

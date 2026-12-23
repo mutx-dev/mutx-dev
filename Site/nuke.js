@@ -20,7 +20,7 @@ export function sample(track, t) {
 const calm = {
   out1: 0, out2: 0, gone1: 0, gone2: 0, trash2: 0, trash3: 0, settle: 0, shock: 0, sweep: 0, core: 0, lift: 0,
   squeeze: 0, dim: 0, glow: 0, front: 0, jolt: 0, drop1: 0, drop2: 0, drop3: 0, undone: 0,
-  lit1: 1, lit2: 1, lit3: 1, build: 1, glass: 1, aim: 0
+  lit1: 1, lit2: 1, lit3: 1, build: 1, glass: 1, aim: 0, fill1: 1, fill2: 1, fill3: 1, fill4: 1, air: 0
 }
 const hold = from => Object.fromEntries(Object.entries(from).map(([key, value]) => [key, [[0, value]]]))
 // From wherever the picture is to a closed, calm block in the given time.
@@ -29,9 +29,45 @@ const close = (from, time) => Object.fromEntries(Object.keys(from).map(key => [k
 const shake = (track, start, size, speed) => t => sample(track, t) + (t > start ? size * Math.exp((start - t) * 6) * Math.sin((t - start) * speed) : 0)
 
 const front = { yaw: -.66, pitch: .34 }
+// The whole disk, seen from where every Nuke starts.
+export const full = { ...calm, ...front, heart: 4.5, zoom: .95 }
+
+/* A change of scene. Cubes never fly back the way they went: those that are away, or in the air, vanish where they are
+   and grow again where they belong, while the rest of the pile makes room. Works between any two pictures. */
+const groups = [
+  { fill: 'fill1', away: ['gone1', 'sweep', 'core'], drawer: 'out1' },
+  { fill: 'fill2', away: ['gone2', 'core'], drawer: 'out2' },
+  { fill: 'fill3', away: ['trash2'], drawer: 'out2' },
+  { fill: 'fill4', away: ['trash3'] }
+]
+export function travel(from, to) {
+  const moved = groups.map(({ away, fill }) => from[fill] < 1 || away.some(key => Math.abs(from[key] - to[key]) > .02))
+  if (moved[1] || moved[2]) moved[1] = moved[2] = true
+  const regrown = groups.filter((_, i) => moved[i])
+  const swapped = new Set(regrown.flatMap(({ away, drawer }) => drawer ? [...away, drawer] : away))
+  // Nothing left to see: start growing at once.
+  const bare = regrown.every(({ away, fill }) => from[fill] <= 0 || away.some(key => from[key] >= .97))
+  const swap = bare ? 0 : .18
+  const length = swap + (regrown.length ? .62 : .5)
+  const pose = (a, b, t) => {
+    const mixed = ease(clamp(t / length)), pile = ease(clamp(t / (swap + .42)))
+    const seen = {}
+    for (const key in b) {
+      if (swapped.has(key)) seen[key] = t < swap ? a[key] : b[key]
+      else seen[key] = a[key] + (b[key] - a[key]) * (/^(drop|undone|settle|lift|front|jolt|glow)/.test(key) ? pile : mixed)
+    }
+    for (const { fill } of regrown) seen[fill] = t < swap ? a[fill] * (1 - t / swap) : clamp((t - swap) / (length - swap))
+    seen.air = Math.max(a.air, a.gone1, a.gone2, a.trash2, a.trash3, a.lift) * (1 - mixed)
+    return seen
+  }
+  return { pose, length }
+}
+// A Nuke needs a disk that is whole, or at most pulled apart for show.
+export const whole = from => from.fill1 * from.fill2 * from.fill3 * from.fill4 === 1 && from.settle + from.sweep + from.core < .01
+  && Math.max(from.gone1, from.gone2, from.trash2, from.trash3) < .55
 
 export function nuke(level, from) {
-  const blown = from.gone1 + from.trash3 + from.settle + from.sweep + from.core > .01 || from.build < 1
+  const blown = from.gone1 + from.trash3 > .01 || from.build < 1
   return [sweep, deep, moab][level - 1](from, blown ? .5 : 0)
 }
 
@@ -137,13 +173,9 @@ export function undo(level, from) {
       aim: [[0, from.aim], [home, 0]],
       glass: [[home, from.glass], [home + .6, 1]]
     },
-    length: home + .77, count: [0, .1]
+    length: home + .77, count: [0, home]
   }
 }
-
-export const reset = from => ({
-  tracks: { ...close(from, .95), heart: [[0, from.heart ?? 4.5]], zoom: [[0, from.zoom], [.95, 1]] }, length: .95, count: [0, .8]
-})
 
 // Loading: the case rises, the cubes fall in layer by layer, and the drawers slam shut.
 export const arrival = rest => ({

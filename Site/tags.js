@@ -58,7 +58,7 @@ export function createTags(list, cubes) {
         // The line ends where it meets the plate.
         const t = Math.max(0, 1 - Math.min(tag.width / 2 / Math.abs(cx || 1e-6), tag.height / 2 / Math.abs(cy || 1e-6)))
         if (Math.hypot(cx, cy) * t < 14) continue
-        const option = { ...box, endX: cx * t, endY: cy * t, cost: reach * .7 }
+        const option = { ...box, endX: cx * t, endY: cy * t, cost: reach * .7 + Math.max(0, reach - 80) * 1.5 }
         let fits = true
         tag.points.forEach((p, i) => {
           const left = p.x + box.x, top = p.y + box.y, right = left + tag.width, bottom = top + tag.height
