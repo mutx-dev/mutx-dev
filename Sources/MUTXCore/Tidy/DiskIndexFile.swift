@@ -277,7 +277,7 @@ extension DiskIndex {
     /// to its normal checks immediately if another process is building or replaying it.
     static func openBlocking(
         _ scope: DiskIndexScope, in directory: URL?, rebuild: Bool, now: Date = Date(),
-        timeout: TimeInterval = 20,
+        timeout: TimeInterval = 60,
         stopped: @escaping @Sendable () -> Bool = { false }
     ) throws -> (DiskIndex, DiskIndexStatus)? {
         var directory = directory.map { Self.directory(default: $0) }

@@ -174,6 +174,26 @@ struct SurveyCacheTests {
         #expect(pruned.walks.isEmpty && pruned.folders.isEmpty)
     }
 
+    @Test func eventsDroppedAfterTheReplayBeganLoseNothing() {
+        let dropped = FSEventStreamEventFlags(
+            kFSEventStreamEventFlagMustScanSubDirs | kFSEventStreamEventFlagUserDropped)
+        let done = FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone)
+        let live = DiskChanges.Reader(marker: "/marker", start: 100)
+        live.add("/a/b", 0, 90)
+        live.add("/", dropped, 101)
+        live.add("/", done, 0)
+        #expect(live.done.wait(timeout: .now()) == .success)
+        #expect(!live.found.everything && live.found.scans.isEmpty && live.found.folders == ["/a/b"])
+
+        // Dropped before the replay began, so the history itself has a hole.
+        let history = DiskChanges.Reader(marker: "/marker", start: 100)
+        history.add("/", dropped, 99)
+        history.add("/marker", 0, 101)
+        history.add("/", done, 0)
+        #expect(history.done.wait(timeout: .now()) == .success)
+        #expect(history.found.everything && history.found.scans == ["/"])
+    }
+
     @Test func linkedFilesChangedFromOutsideTheTreeAreNoticed() throws {
         let root = try TestScratch.folder()
         defer { TestScratch.remove(root) }

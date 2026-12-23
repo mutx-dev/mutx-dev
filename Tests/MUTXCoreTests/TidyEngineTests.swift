@@ -148,17 +148,22 @@ struct StubRule: TidyRule, TidyActionKinds {
             .deletingLastPathComponent()
         let inner = outer.appending(path: "inner")
         let neighbour = try fixture.folder("home/workshop")
+        // Sorts between a folder and its contents when paths are compared as plain text.
+        let hyphenated = try fixture.folder("home/work-old")
         func finding(_ url: URL, _ rule: String) throws -> TidyFinding { try fixture.finding(url, rule: rule) }
         let outcomes = [
             TidySurvey.Outcome(rule: "a", findings: [try finding(inner, "a")], problem: nil, seconds: 0),
             TidySurvey.Outcome(
-                rule: "b", findings: [try finding(outer, "b"), try finding(neighbour, "b")], problem: nil,
-                seconds: 0),
+                rule: "b",
+                findings: [
+                    try finding(outer, "b"), try finding(neighbour, "b"), try finding(hyphenated, "b"),
+                ], problem: nil, seconds: 0),
             TidySurvey.Outcome(rule: "c", findings: [try finding(outer, "c")], problem: nil, seconds: 0),
         ]
         let kept = TidyEngine.distinct(outcomes)
-        #expect(kept.map(\.findings.count) == [0, 2, 0])
-        #expect(Set(kept.flatMap(\.findings).map(\.path)) == [outer.path, neighbour.path])
+        #expect(kept.map(\.findings.count) == [0, 3, 0])
+        #expect(
+            Set(kept.flatMap(\.findings).map(\.path)) == [outer.path, neighbour.path, hyphenated.path])
     }
 
     @Test func applyTrashesAndRefusesAnythingThatChangedOrIsHeld() async throws {

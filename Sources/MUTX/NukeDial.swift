@@ -215,6 +215,8 @@ struct NukeDial: View {
     let bytes: Int64
     let busy: Bool
     let progress: SurveyProgress?
+    /// Bytes the running scan has found for this level so far.
+    let found: Int64
     let status: String
     let hint: String
     let button: String
@@ -242,13 +244,15 @@ struct NukeDial: View {
                         if busy && plan == nil {
                             if let progress, progress.total > 0 {
                                 let percent = progress.completed * 100 / progress.total
-                                Text("\(percent)%").font(.system(size: 38, weight: .bold, design: .default))
-                                    .tracking(-1.6).monospacedDigit()
+                                Text(found > 0 ? Readout.size(found) : "\(percent)%")
+                                    .font(.system(size: found > 0 ? 28 : 38, weight: .bold, design: .default))
+                                    .tracking(-1.6).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+                                    .animation(reduceMotion ? nil : .smooth(duration: 0.28), value: found)
                                     .contentTransition(reduceMotion ? .identity : .numericText())
                             } else {
                                 Brand(size: 34).padding(.bottom, 4)
                             }
-                            Text(level == .moab && progress == nil ? "Discovering" : "Scanning")
+                            Text(found > 0 ? "found so far" : "Scanning")
                                 .font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.75))
                         } else if let plan, plan.findings.isEmpty {
                             Image(systemName: partial ? "info.circle" : "checkmark")

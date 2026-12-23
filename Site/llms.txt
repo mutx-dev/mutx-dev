@@ -1,6 +1,6 @@
 # MUTX for Mac
 
-> MUTX 3.2.0 is a free, open-source storage and cleanup app for macOS 14 or later on Apple silicon and Intel. It runs locally without a MUTX account or analytics.
+> MUTX 3.3.0 is a free, open-source storage and cleanup app for macOS 14 or later on Apple silicon and Intel. It runs locally without a MUTX account or analytics.
 
 Pick a level and press Nuke. One scan serves all three levels, and everything found is included. Turn off a category or open it to leave out single items.
 

@@ -194,13 +194,18 @@ enum Toolchain {
         try check(url, context)
         guard isDirectory(url) else { throw Failure("It’s no longer a folder.") }
         let fingerprint = try Fingerprint.of(url)
-        let stats = try TreeStats.forRemoval(url)
-        guard let newest = stats.newest else {
-            throw Failure("MUTX couldn’t read everything inside it.")
-        }
-        guard newest <= cutoff(rule, context) else {
+        // A tree in use ends the walk at its first recent entry, so it costs little to rule out on every scan.
+        let cutoff = cutoff(rule, context)
+        let walk = TreeWalk.of(
+            url, deadline: Date().addingTimeInterval(20),
+            idle: .init(cutoff: cutoff.timeIntervalSince1970, refusesCheckouts: false))
+        let stats = walk.stats
+        guard !walk.kept else { throw Failure("Something inside it is protected.") }
+        guard let newest = stats.newest else { throw Failure("MUTX couldn’t read everything inside it.") }
+        guard newest <= cutoff else {
             throw Failure("Something inside it changed in the last \(context.hours(for: rule)) hours.")
         }
+        guard stats.complete else { throw Failure("MUTX couldn’t read everything inside it.") }
         return TidyFinding(
             rule: rule.id, path: url.path, title: title, detail: detail, bytes: stats.bytes,
             lastActivity: newest,

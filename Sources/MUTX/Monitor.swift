@@ -96,7 +96,8 @@ private actor StorageWorker {
 
     nonisolated var indexFolder: URL { DiskIndex.directory(default: summaryFile.deletingLastPathComponent()) }
 
-    /// Reuse existing indexes. A cold scan only walks selected locations.
+    /// Reuse existing indexes. A cold scan only walks selected locations, then makes the index in the background, so
+    /// the alert's next checks read only what changed instead of every location again.
     func measure(
         _ locations: [StorageLocation], over earlier: StorageSnapshot?, clear: Bool,
         events: @escaping @Sendable (StorageEvent) -> Void
@@ -123,6 +124,7 @@ private actor StorageWorker {
             ?? StorageSnapshot(
                 at: Date(), locations: locations, disk: home, detail: detail, completed: completed)
         try Task.checkCancellation()
+        if index == nil, !locations.isEmpty { buildIndex() }
         var history = StorageHistory()
         do {
             if !clear { history = try StorageHistory.load(from: historyFile) }
@@ -137,6 +139,21 @@ private actor StorageWorker {
         }
         return (scan, history, nil)
     }
+
+    private var building = false
+
+    private func buildIndex() {
+        guard !building else { return }
+        building = true
+        let (scope, folder) = (indexScope, indexFolder)
+        Task.detached(priority: .unattended) {
+            _ = try? await DiskIndex.open(scope, in: folder)
+            await relieveMemory()
+            await self.built()
+        }
+    }
+
+    private func built() { building = false }
 
     func clear() throws {
         for file in [historyFile, summaryFile] where FileManager.default.fileExists(atPath: file.path) {

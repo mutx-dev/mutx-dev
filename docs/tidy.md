@@ -117,11 +117,13 @@ A command's removal can't be undone from Trash. The journal records it as remove
 
 **Journal:** `~/Library/Application Support/dev.mutx.desktop/journal.jsonl`, append-only. Undo works across restarts. The journal never stores file contents, commands from repositories or transcripts.
 
-**Survey cache:** a survey keeps what it measured in `survey-cache.plist` beside the journal: tree sizes and dates, folder listings and per-worktree Git results, each with the folders it depends on. The next survey replays FSEvents from the saved event id and measures again only what changed below those folders. Lost or wrapped event history, another volume's history, an event id from the future or a cache over a day old starts over. It holds paths, sizes, dates, file identities and Git-derived names and counts, never file contents. Only finding reads it. Acting checks every item from scratch.
+**Survey cache:** a survey keeps what it measured in `survey-cache.plist` beside the journal: tree sizes and dates, folder listings and per-worktree Git results, each with the folders it depends on. The next survey replays FSEvents from the saved event id and measures again only what changed below those folders. Events macOS drops after the replay began don't matter, since the next replay starts there and reads them from the log. Lost or wrapped event history, another volume's history, an event id from the future or a cache over a day old starts over. It holds paths, sizes, dates, file identities and Git-derived names and counts, never file contents. Only finding reads it. Acting checks every item from scratch.
 
 **Time limit.** A rule has two minutes. One that runs out keeps what it found so far and the survey says it stopped early.
 
 **Snapshot.** A full survey of enabled rules is saved to `survey.json`. The command `mutx --plan --cached` can reuse it. Saved command-line plans expire one hour after the survey. The app requires a fresh cleanup preview after four hours.
+
+**Cleanup's last scan.** The Cleanup panel saves its MOAB-wide scan to `cleanup.json` (mode 0600) and shows it the moment it opens, without items that are gone, while a new scan runs behind it. It can be acted on for four hours after the scan, like any plan, and acting still checks every item from scratch. Results for other project folders or pins are ignored. While nobody has MUTX in front and the panel was used in the last week, the app scans again once the results are three hours old, at utility priority and not in Low Power Mode. A scan that was cut short never replaces a complete one.
 
 **Session data.** The `claude-orphan-transcripts` rule looks for `cwd` and `relocatedCwd` in the first 64 KiB of each of the three newest transcripts available per Claude Code project. This can run with Usage off. The rule only proposes review if it finds recorded folders and all of them are missing. It never saves transcript text. Separately, [Usage](guide.md#local-by-design) reads local Codex and Claude Code logs for counts and estimates only after opt-in.
 
@@ -383,7 +385,7 @@ Coverage, storage sizes and rule surveys read folder totals from a disk index in
 
 There are two scopes, each in its own file in the support folder, named `disk-index-<key>.bin` after a hash of the index format, Full Disk Access and the roots:
 
-- **Home and temporary folders** (home, `$TMPDIR`, `/private/tmp`): storage sizes and surveys. Rules look nowhere else, so this index doesn't replay the rest of the volume's churn.
+- **Home and temporary folders** (home, `$TMPDIR`, `/private/tmp`): storage sizes and surveys. Rules look nowhere else, so this index doesn't replay the rest of the volume's churn. The app makes it in the background after a storage check that had to walk its folders, so the storage alert's next checks read only what changed.
 - **The whole data volume** (the same roots plus every firmlinked place, as [Coverage](#coverage) lists them): coverage, `--index` and `--size`.
 
 Builds that index different roots, or the same roots with and without Full Disk Access, keep separate files and never rebuild over each other's. A file of another scope nobody read or wrote for a week is removed the next time an index is built.
