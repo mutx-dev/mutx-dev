@@ -3,41 +3,44 @@ import { Stage, Spring, paint, turnBy, times, axis, random, unit, calm } from '.
 import { paint as colours } from './disk.js'
 
 const host = document.querySelector('.end .mark')
-const bone = paint('#e9e8e2'), graphite = paint(colours.graphite)
+const bone = paint(colours.bone), graphite = paint(colours.graphite)
 
 // The mark is drawn on its own diagonal grid: a ring 21 cells wide and 6 thick, two arms, and a heart of 5 by 5.
 // On that grid mark.svg's edges fall exactly between cubes once they are stretched by STRETCH.
 const STRETCH = 310 / 252
 const cells = []
-const cell = (p, q, heart = false) => {
+const cell = (p, q, heart = false, cut = 0) => {
   // p runs down to the right, q up to the right, in cells from the centre.
-  cells.push({ x: (p + q) * Math.SQRT1_2, y: (q - p) * Math.SQRT1_2 * STRETCH, heart })
+  cells.push({ x: (p + q) * Math.SQRT1_2, y: (q - p) * Math.SQRT1_2 * STRETCH, heart, cut })
 }
 for (let p = -10; p <= 10; p++) for (let q = -10; q <= 10; q++) {
   const far = Math.max(Math.abs(p), Math.abs(q))
   if (far > 4) cell(p, q)
   else if (far < 3) cell(p, q, true)
 }
-for (let lane = 0; lane < 6; lane++) for (let k = 0; k < 9 - lane; k++) {
-  cell(5 + lane, 11 + k)
-  cell(-5 - lane, -11 - k)
+// The last cube of each lane is cut along its diagonal, which gives the arms their straight ends.
+for (let lane = 0; lane < 6; lane++) for (let k = 0; k <= 9 - lane; k++) {
+  const cut = k === 9 - lane
+  cell(5 + lane, 11 + k, false, cut ? 1 : 0)
+  cell(-5 - lane, -11 - k, false, cut ? -1 : 0)
 }
 const COUNT = cells.length
 
 const next = random(463)
-const quarter = turnBy([0, 0, 1], Math.PI / 4)
+// How each kind of cube lies in the mark: on its corner, or with its cut face out to the right or left.
+const lies = { 0: Math.PI / 4, 1: -Math.PI / 4, [-1]: Math.PI * 3 / 4 }
 const clamp = t => Math.min(1, Math.max(0, t))
 // Where they start: packed down on the disk, front on, the way the story leaves them.
 const WIDE = 17, DEEP = 3
 const order = cells.map((c, i) => i).sort((a, b) => cells[a].y - cells[b].y || cells[a].x - cells[b].x)
 const cubes = []
 order.forEach((n, slot) => {
-  const { x, y, heart } = cells[n]
+  const { x, y, heart, cut } = cells[n]
   const high = slot / (WIDE * DEEP) | 0, inLayer = slot % (WIDE * DEEP)
   const home = [inLayer % WIDE - (WIDE - 1) / 2, high - 17.5, (inLayer / WIDE | 0) - 1]
   const away = unit([x + home[0] * .4 + (next() - .5) * 9, y * .5 + (next() - .5) * 9, 6])
   cubes.push({
-    to: [x, y, heart ? .6 : 0], home, colour: heart ? graphite : bone,
+    to: [x, y, heart ? .6 : 0], home, cut, colour: heart ? graphite : bone,
     bend: [x * .5 + home[0] * .5 + away[0] * 9, (y + home[1]) * .5 + away[1] * 5 + 3, 6 + next() * 7],
     about: axis(next), turns: (next() < .5 ? -1 : 1) * (2 + next() * 3.4),
     late: clamp((y + 18) / 36) * .75 + next() * .28 + (heart ? .35 : 0),
@@ -90,8 +93,8 @@ const scene = {
         twist += cube.turns * .8 * go
         set *= 1 - clamp(go * 4)
       }
-      const lie = times(turnBy(cube.about, twist), k < 1 ? turnBy([0, 0, 1], k * Math.PI / 4) : quarter)
-      blocks.set(i, p[0], p[1], p[2] + thud.at * (.6 + .4 * Math.sin(i)), lie, 1, 1, 1 + (cube.deep - 1) * set, cube.colour, 1 + (STRETCH - 1) * set)
+      const lie = times(turnBy(cube.about, twist), turnBy([0, 0, 1], k * lies[cube.cut]))
+      blocks.set(i, p[0], p[1], p[2] + thud.at * (.6 + .4 * Math.sin(i)), lie, cube.cut ? -1 : 1, 1, 1 + (cube.deep - 1) * set, cube.colour, 1 + (STRETCH - 1) * set)
     })
     return busy
   },

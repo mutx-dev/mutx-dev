@@ -6,8 +6,7 @@ section.window {
   position: relative;
   overflow: hidden;
   padding: clamp(64px, 8svh, 104px) 0 clamp(88px, 13svh, 150px);
-  background: radial-gradient(120% 90% at 50% 8%, #2a5df0, #1c4fe0 45%, #143fc0);
-  color: #fff;
+  background: radial-gradient(120% 90% at 50% 8%, #b9d3ff, #a5c4ff 45%, #93b6fb);
 }
 .window .burst { position: absolute; left: 0; top: 0; pointer-events: none; }
 .window > h2 { position: relative; width: var(--w); margin: 0 auto; font-size: calc(var(--w) / 11.75); line-height: 1; white-space: nowrap; }
@@ -23,7 +22,7 @@ section.window {
   color: #1c1c1a;
   font: 400 calc(10 * var(--p))/1.3 -apple-system, BlinkMacSystemFont, Inter, Sans, system-ui, sans-serif;
   font-variant-numeric: tabular-nums;
-  box-shadow: 0 0 0 .5px #06186266, 0 2px 5px #06186230, 0 14px 30px -6px #06186259, 0 60px 90px -20px #061862a6, 0 120px 160px -50px #061862b3;
+  box-shadow: 0 0 0 .5px #0a2a7a4d, 0 2px 5px #0a2a7a26, 0 14px 30px -6px #0a2a7a40, 0 60px 90px -20px #0a2a7a80, 0 120px 160px -50px #0a2a7a8c;
   -webkit-tap-highlight-color: transparent;
 }
 .window .mac::after { content: ''; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px #ffffffb3; pointer-events: none; }

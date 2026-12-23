@@ -1,14 +1,19 @@
-// A small instanced WebGL2 renderer for the scenes below the story. Each cube is 14 numbers: where it is, how far it is
+// A small instanced WebGL2 renderer for the scenes below the story. Each cube is 15 numbers: where it is, how far it is
 // stretched, how it is turned, its size and its paint. A scene writes them into `cubes` and calls draw. The studio
-// lights match cube.js. The canvas is transparent, so the floor or wall is only the shadow that falls on it.
+// lights and the finish match cube.js. The canvas is transparent, so the floor or wall is only the shadow that falls on it.
 
-const STRIDE = 14
+import { paint as colours } from './disk.js'
+
+const STRIDE = 15
 const GRID = [4, 3]
 
-export const paint = hex => [1, 3, 5].map(i => {
+// Linear colour, and how much of it is bare metal under the coat. Bone is ceramic, the frame is steel.
+const metal = { [colours.bone]: 0, [colours.graphite]: .55 }
+export const paint = hex => [...[1, 3, 5].map(i => {
   const c = parseInt(hex.slice(i, i + 2), 16) / 255
   return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4
-})
+}), metal[hex] ?? .38]
+export const steel = [.46, .47, .49, 1]
 const unit = v => { const l = Math.hypot(...v); return v.map(c => c / l) }
 const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 
@@ -21,15 +26,46 @@ const lights = [
 const rights = lights.map(({ dir }) => unit(cross([0, 1, .001], dir)))
 const ups = lights.map(({ dir }, i) => cross(dir, rights[i]))
 
+// Two layers, as in cube.js: the coloured body, some of it metal, under a thin clear coat, in a room with a softbox
+// high on the left, a strip on the right, a bright back wall and a dark floor.
+export const FINISH = `
+float box(vec3 r, vec3 dir, vec3 side, vec3 up, vec2 size, float soft) {
+  float d = dot(r, dir);
+  if (d <= 0.) return 0.;
+  vec2 q = abs(vec2(dot(r, side), dot(r, up)) / d);
+  return smoothstep(size.x + soft, size.x - soft, q.x) * smoothstep(size.y + soft, size.y - soft, q.y);
+}
+float studio(vec3 r, float rough) {
+  return .1 + .34 * smoothstep(-.35 - rough, .7 + rough, r.y)
+    + 2.8 * box(r, vec3(-.5012, .6215, .6014), vec3(.7683, 0, .6402), vec3(.3979, .7829, -.4775), vec2(.42, .5), .06 + rough)
+    + 1.5 * box(r, vec3(.8987, .3196, .2996), vec3(-.3163, 0, .9487), vec3(-.3, .94, -.1), vec2(.13, .8), .05 + rough * .8)
+    + .5 * box(r, vec3(.1, .42, -.9), vec3(1, 0, .11), vec3(0, .9, .42), vec2(1.1, .3), .2 + rough);
+}
+// light is what falls on the face, seen how much of the room it sees, facing how squarely it meets the eye.
+vec3 finish(vec4 paint, float light, float seen, vec3 r, float facing) {
+  float m = paint.a, shade = .22 + .78 * seen;
+  return paint.rgb * light * (1.2 - .1 * m)
+    + mix(vec3(.02), paint.rgb * paint.rgb * .6 + paint.rgb * .5, m) * studio(r, mix(.55, .3, m)) * shade * (.26 + .6 * m)
+    + studio(r, .08) * (.04 + .3 * pow(1. - facing, 5.)) * shade;
+}
+vec3 develop(vec3 c) {
+  c = (1. - exp(-1.2 * c)) * 1.12;
+  return mix(12.92 * c, 1.055 * pow(max(c, 0.), vec3(1. / 2.4)) - .055, step(.0031308, c));
+}
+`
+
 const PLACE = `#version 300 es
 precision highp float;
 uniform mat3 uTable;
 in vec3 aPos, aNor;
 in vec4 iPlace, iTurn;
-in vec3 iSize, iPaint;
+in vec3 iSize;       // a negative width cuts the cube along its diagonal
+in vec4 iPaint;
 vec3 spin(vec3 v) { return v + 2. * cross(iTurn.xyz, cross(iTurn.xyz, v) + iTurn.w * v); }
 vec3 place(float grow) {
-  vec3 p = spin(aPos * iSize * grow);
+  vec3 p = aPos;
+  if (iSize.x < 0.) p.xy -= max(p.x + p.y, 0.) * .5;
+  p = spin(p * abs(iSize) * grow);
   p.y *= iPlace.w;
   return uTable * (p + iPlace.xyz);
 }
@@ -57,20 +93,35 @@ const DEPTH_FS = `#version 300 es
 precision mediump float;
 void main() {}`
 const CUBE_VS = PLACE + VIEW + `
-out vec3 vPos, vNor, vPaint, vLocal;
+uniform float uVary;
+out vec3 vPos, vNor;
+flat out vec4 vPaint;
 void main() {
   vPos = place(1.);
-  vec3 n = spin(aNor / iSize);
+  vec3 n = aNor;
+  if (iSize.x < 0. && aPos.x + aPos.y > .001 && abs(aNor.z) < .5) n = vec3(.7071, .7071, 0);
+  n = spin(n / abs(iSize));
   n.y /= iPlace.w;
   vNor = uTable * n;
-  vPaint = iPaint;
-  vLocal = aPos;
+  // No two machined parts are the same.
+  vec3 seed = fract(float(gl_InstanceID) * vec3(.6180, .7549, .5698)) - .5;
+  seed *= uVary;
+  vPaint = vec4(iPaint.rgb * (1. + seed.x * .1), iPaint.a);
+  vNor = normalize(vNor) + seed * .05;
   gl_Position = look(vPos);
 }`
+// The shadow test, in hardware where that works. mode is found by probe().
+const HELD = mode => mode === 'hardware' ? `
+uniform highp sampler2DShadow uShadow;
+float held(vec2 q, float z) { return texture(uShadow, vec3(q, z)); }
+` : `
+uniform highp sampler2D uShadow;
+float held(vec2 q, float z) { return ${mode === 'manual' ? 'step(z, texture(uShadow, q).r)' : '1.'}; }
+`
 const LIGHT = `#version 300 es
 precision highp float;
 precision highp int;
-uniform highp sampler2DShadow uShadow;
+HELD
 uniform vec3 uRights[12], uUps[12], uDirs[12], uCentre;
 uniform float uPower[12];
 uniform float uReach, uTile;
@@ -87,7 +138,7 @@ float lit(int i, vec3 p, float radius, int n, float angle) {
   for (int k = 0; k < n; k++) {
     float a = float(k) * 2.39996 + angle;
     vec2 e = sqrt((float(k) + .5) / float(n)) * radius * vec2(cos(a), sin(a));
-    sum += texture(uShadow, vec3((vec2(i % 4, i / 4) + q + e) / GRID, z));
+    sum += held((vec2(i % 4, i / 4) + q + e) / GRID, z);
   }
   return sum / float(n);
 }
@@ -96,36 +147,27 @@ out vec4 colour;
 `
 const CUBE_FS = LIGHT + `
 uniform vec3 uEye, uBounce;
-uniform float uOff;
-in vec3 vPos, vNor, vPaint, vLocal;
-float box(vec3 r, vec3 dir, vec3 side, vec3 up, vec2 size, float soft) {
-  float d = dot(r, dir);
-  if (d <= 0.) return 0.;
-  vec2 q = abs(vec2(dot(r, side), dot(r, up)) / d);
-  return smoothstep(size.x + soft, size.x - soft, q.x) * smoothstep(size.y + soft, size.y - soft, q.y);
-}
+uniform float uOff, uNear;
+in vec3 vPos, vNor;
+flat in vec4 vPaint;
+` + FINISH + `
 void main() {
   vec3 n = normalize(vNor), v = normalize(uEye - vPos);
   vec3 from = vPos + n * uOff;
-  float angle = noise() * 6.2832, light = 0., key = 0.;
+  float angle = noise() * 6.2832, light = 0., open = 0.;
   for (int i = 0; i < 12; i++) {
     float d = dot(n, uDirs[i]);
     if (d <= 0.) continue;
-    float seen = lit(i, from, i < 4 ? uOff : uOff * 2., i < 4 ? 4 : 3, angle);
-    light += d * uPower[i] * seen;
-    if (i < 4) key += seen * .25;
+    float p = d * uPower[i];
+    open += p;
+    light += p * lit(i, from, i < 4 ? uOff : uOff * 2., i < 4 ? 4 : 3, angle);
   }
-  light += .05 + .1 * max(-n.y, 0.) + .05 * (1. - abs(n.y));
-  vec3 r = reflect(-v, normalize(n + vec3(vLocal.xy, 0) * .035));
-  float fresnel = .045 + .5 * pow(1. - max(dot(n, v), 0.), 5.);
-  float shine = box(r, normalize(vec3(-.5, .62, .6)), normalize(vec3(.77, 0, .64)), normalize(vec3(.4, .78, -.48)), vec2(.42, .5), .3) * 3.4 * (.25 + .75 * key)
-    + box(r, normalize(vec3(.9, .32, .3)), normalize(vec3(-.32, 0, .95)), vec3(0, 1, 0), vec2(.16, .9), .16) * 1.6
-    + .35 * smoothstep(-.1, .8, r.y);
-  // The coloured ground throws a little of itself back.
-  vec3 c = vPaint * (light + uBounce * (.55 - .45 * n.y)) + shine * fresnel;
-  c = c * (1. + c * .1) / (1. + c * .18);
-  c = mix(12.92 * c, 1.055 * pow(max(c, 0.), vec3(1. / 2.4)) - .055, step(.0031308, c));
-  colour = vec4(c + (noise() - .5) / 255., 1);
+  float seen = open > 0. ? light / open : 0.;
+  light += .02 + .1 * max(-n.y, 0.) + .055 * (1. - abs(n.y));
+  // The studio is close, so what a face reflects drifts across the scene. The coloured ground throws a little back.
+  vec3 r = normalize(reflect(-v, n) * uNear + vPos);
+  vec3 c = finish(vPaint, light, seen, r, max(dot(n, v), 0.)) + vPaint.rgb * uBounce * (.55 - .45 * n.y);
+  colour = vec4(develop(c) + (noise() - .5) / 255., 1);
 }`
 const GROUND_VS = `#version 300 es
 precision highp float;
@@ -161,7 +203,7 @@ void main() {
 }`
 
 // A cube with turned edges. `arc` is the number of steps around each edge.
-function geometry(arc, bevel = .075, half = .494) {
+function geometry(arc, bevel = .06, half = .494) {
   const inner = half - bevel
   const line = []
   for (let i = arc; i > 0; i--) line.push(-inner - bevel * Math.tan(i / arc * Math.PI / 4))
@@ -186,25 +228,84 @@ function geometry(arc, bevel = .075, half = .494) {
   return { position: new Float32Array(position), normal: new Float32Array(normal), index: new Uint16Array(index) }
 }
 
-// look: { arc, tile, ground: null | { wall, size, shade, soft, depth }, bounce, off }
+function depthMap(gl, width, height, mode) {
+  const map = gl.createTexture()
+  gl.bindTexture(gl.TEXTURE_2D, map)
+  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, width, height)
+  const smooth = mode === 'hardware' ? 'LINEAR' : 'NEAREST'
+  for (const [key, value] of [['MIN_FILTER', smooth], ['MAG_FILTER', smooth], ['WRAP_S', 'CLAMP_TO_EDGE'], ['WRAP_T', 'CLAMP_TO_EDGE'],
+    ['COMPARE_MODE', mode === 'hardware' ? 'COMPARE_REF_TO_TEXTURE' : 'NONE'], ['COMPARE_FUNC', 'LEQUAL']]) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + key], gl[value])
+  const target = gl.createFramebuffer()
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target)
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, map, 0)
+  gl.drawBuffers([gl.NONE])
+  gl.readBuffer(gl.NONE)
+  return { map, target }
+}
+function compile(gl, names, vertex, fragment) {
+  const p = gl.createProgram()
+  for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+    const shader = gl.createShader(type)
+    gl.shaderSource(shader, source)
+    gl.compileShader(shader)
+    gl.attachShader(p, shader)
+  }
+  names.forEach((name, i) => gl.bindAttribLocation(p, i, name))
+  gl.linkProgram(p)
+  return p
+}
+
+// Some iOS environments answer every hardware shadow lookup with "in shade", which turns the scene black. Draw a plane
+// halfway into a small depth map and ask for one point in front of it and one behind. The answer holds for the page.
+let shadows = null
+function probe(gl) {
+  if (shadows) return shadows
+  const vertex = '#version 300 es\nvoid main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4. - 1., 0, 1); }'
+  const works = mode => {
+    const { map, target } = depthMap(gl, 4, 4, mode)
+    const plane = compile(gl, [], vertex, DEPTH_FS)
+    const ask = compile(gl, [], vertex, `#version 300 es
+precision highp float;
+${HELD(mode)}
+out vec4 answer;
+void main() { answer = vec4(held(vec2(.5), .4), held(vec2(.5), .6), 0, 1); }`)
+    const out = gl.createTexture(), picture = gl.createFramebuffer()
+    gl.viewport(0, 0, 4, 4)
+    gl.enable(gl.DEPTH_TEST)
+    gl.clear(gl.DEPTH_BUFFER_BIT)
+    gl.useProgram(plane)
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+    gl.disable(gl.DEPTH_TEST)
+    gl.activeTexture(gl.TEXTURE1)
+    gl.bindTexture(gl.TEXTURE_2D, out)
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 1, 1)
+    gl.activeTexture(gl.TEXTURE0)
+    gl.bindFramebuffer(gl.FRAMEBUFFER, picture)
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, out, 0)
+    gl.viewport(0, 0, 1, 1)
+    gl.useProgram(ask)
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+    const answer = new Uint8Array(4)
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, answer)
+    for (const p of [plane, ask]) gl.deleteProgram(p)
+    for (const t of [map, out]) gl.deleteTexture(t)
+    for (const f of [target, picture]) gl.deleteFramebuffer(f)
+    return answer[0] > 200 && answer[1] < 50
+  }
+  const found = ['hardware', 'manual'].find(works) || 'none'
+  if (!gl.isContextLost()) shadows = found
+  return found
+}
+
+// look: { arc, tile, ground: null | { wall, size, shade, soft, depth }, bounce, off, near, vary }
 export async function createBlocks(canvas, count, look) {
   const gl = canvas.getContext('webgl2', { alpha: true, antialias: true, premultipliedAlpha: true })
   if (!gl) return null
-  const { arc = 2, tile = 512, ground = null, bounce = [0, 0, 0], off = .05 } = look
+  const { arc = 2, tile = 512, ground = null, bounce = [0, 0, 0], off = .05, near = 26, vary = 1 } = look
+  const mode = probe(gl)
 
   const names = ['aPos', 'aNor', 'iPlace', 'iTurn', 'iSize', 'iPaint', 'aCorner']
-  const program = (vertex, fragment) => {
-    const p = gl.createProgram()
-    for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
-      const shader = gl.createShader(type)
-      gl.shaderSource(shader, source)
-      gl.compileShader(shader)
-      gl.attachShader(p, shader)
-    }
-    names.forEach((name, i) => gl.bindAttribLocation(p, i, name))
-    gl.linkProgram(p)
-    return p
-  }
+  const program = (vertex, fragment) => compile(gl, names, vertex, fragment.replace('HELD', HELD(mode)))
   const programs = { depth: program(DEPTH_VS, DEPTH_FS), cube: program(CUBE_VS, CUBE_FS) }
   if (ground) programs.ground = program(GROUND_VS, GROUND_FS)
   const parallel = gl.getExtension('KHR_parallel_shader_compile')
@@ -236,7 +337,7 @@ export async function createBlocks(canvas, count, look) {
   }
   const cubes = new Float32Array(count * STRIDE)
   const live = buffer(cubes, gl.ARRAY_BUFFER, gl.DYNAMIC_DRAW)
-  const parts = [[2, 4, 0], [3, 4, 4], [4, 3, 8], [5, 3, 11]]
+  const parts = [[2, 4, 0], [3, 4, 4], [4, 3, 8], [5, 4, 11]]
   for (const [slot] of parts) { gl.enableVertexAttribArray(slot); gl.vertexAttribDivisor(slot, 1) }
   const from = first => { for (const [slot, size, at] of parts) gl.vertexAttribPointer(slot, size, gl.FLOAT, false, STRIDE * 4, (first * STRIDE + at) * 4) }
   buffer(index, gl.ELEMENT_ARRAY_BUFFER)
@@ -246,16 +347,7 @@ export async function createBlocks(canvas, count, look) {
   gl.enableVertexAttribArray(6)
   gl.vertexAttribPointer(6, 2, gl.FLOAT, false, 0, 0)
 
-  const shadow = gl.createTexture()
-  gl.bindTexture(gl.TEXTURE_2D, shadow)
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, GRID[0] * tile, GRID[1] * tile)
-  for (const [key, value] of [['MIN_FILTER', 'LINEAR'], ['MAG_FILTER', 'LINEAR'], ['WRAP_S', 'CLAMP_TO_EDGE'], ['WRAP_T', 'CLAMP_TO_EDGE'],
-    ['COMPARE_MODE', 'COMPARE_REF_TO_TEXTURE'], ['COMPARE_FUNC', 'LEQUAL']]) gl.texParameteri(gl.TEXTURE_2D, gl['TEXTURE_' + key], gl[value])
-  const target = gl.createFramebuffer()
-  gl.bindFramebuffer(gl.FRAMEBUFFER, target)
-  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadow, 0)
-  gl.drawBuffers([gl.NONE])
-  gl.readBuffer(gl.NONE)
+  const { target } = depthMap(gl, GRID[0] * tile, GRID[1] * tile, mode)
 
   for (const name of Object.keys(programs).slice(1)) {
     const u = uniforms[name]
@@ -270,6 +362,8 @@ export async function createBlocks(canvas, count, look) {
   gl.useProgram(programs.cube)
   gl.uniform3fv(uniforms.cube.uBounce, bounce)
   gl.uniform1f(uniforms.cube.uOff, off)
+  gl.uniform1f(uniforms.cube.uNear, near)
+  gl.uniform1f(uniforms.cube.uVary, vary)
   if (ground) {
     gl.useProgram(programs.ground)
     gl.uniform3fv(uniforms.ground.uShade, ground.shade)
@@ -280,13 +374,13 @@ export async function createBlocks(canvas, count, look) {
   gl.enable(gl.CULL_FACE)
   gl.enable(gl.DEPTH_TEST)
 
-  // Write cube i. turn is a quaternion, colour is linear.
+  // Write cube i. turn is a quaternion, colour comes from paint(). A negative sx makes a wedge.
   function set(i, x, y, z, turn, sx, sy, sz, colour, stretch = 1) {
     const o = i * STRIDE
     cubes[o] = x; cubes[o + 1] = y; cubes[o + 2] = z; cubes[o + 3] = stretch
     cubes[o + 4] = turn[0]; cubes[o + 5] = turn[1]; cubes[o + 6] = turn[2]; cubes[o + 7] = turn[3]
-    cubes[o + 8] = Math.max(sx, 1e-4); cubes[o + 9] = Math.max(sy, 1e-4); cubes[o + 10] = Math.max(sz, 1e-4)
-    cubes[o + 11] = colour[0]; cubes[o + 12] = colour[1]; cubes[o + 13] = colour[2]
+    cubes[o + 8] = sx < 0 ? sx : Math.max(sx, 1e-4); cubes[o + 9] = Math.max(sy, 1e-4); cubes[o + 10] = Math.max(sz, 1e-4)
+    cubes[o + 11] = colour[0]; cubes[o + 12] = colour[1]; cubes[o + 13] = colour[2]; cubes[o + 14] = colour[3]
   }
 
   // frame: { width, height, sharp, yaw, tilt, centre, reach, distance, views }. A view: { x, y, scale, target, pitch }
@@ -397,45 +491,70 @@ export class Spring {
   jump(to) { this.at = this.to = to; this.v = 0 }
 }
 
-/* ---- A stage: one canvas, one loop. It draws while something moves, and stops offscreen and at rest. ---- */
+/* ---- A stage: one canvas, one loop. It draws while something moves, and stops offscreen and at rest. More than a
+   screen away it gives its WebGL context back, so a phone never holds one for every scene on the page. ---- */
 
 const still = matchMedia('(prefers-reduced-motion: reduce)')
 export const calm = () => still.matches
-export const stages = []
 
-// scene: { host, count, look, layout(width, height), step(dt, blocks) -> true while moving, frame, arrive(), arriveAt }
+// scene: { host, count, look, layout(width, height), step(dt, blocks) -> true while moving, frame, arrive(), arriveOn, arriveAt }
 export class Stage {
   constructor(scene) {
     this.scene = scene
     this.host = scene.host
-    this.canvas = this.host.querySelector('canvas')
     this.blocks = null
     this.sharp = Math.min(devicePixelRatio || 1, 2)
-    this.raf = this.last = this.slow = 0
+    this.raf = this.last = this.slow = this.turn = 0
     this.visible = this.arrived = false
     this.tick = this.tick.bind(this)
     scene.wake = () => this.wake()
-    stages.push(this)
-    this.start()
-    this.canvas.addEventListener('webglcontextlost', event => { event.preventDefault(); this.blocks = null; this.host.classList.remove('live') })
-    this.canvas.addEventListener('webglcontextrestored', () => this.start())
     document.addEventListener('visibilitychange', () => this.wake())
-    new ResizeObserver(() => this.measure()).observe(this.canvas)
-    new IntersectionObserver(([entry]) => { this.visible = entry.isIntersecting; this.wake() }).observe(this.canvas)
-    // The scene plays once, when its middle is properly on screen.
+    new ResizeObserver(() => this.measure()).observe(this.host)
+    const section = this.host.closest('section')
+    new IntersectionObserver(([entry]) => { this.visible = entry.isIntersecting; this.wake() }).observe(section)
+    new IntersectionObserver(([entry]) => { entry.isIntersecting ? this.start() : this.release() }, { rootMargin: '100% 0px' }).observe(section)
+    // The scene plays once, when it is properly on screen.
+    if (!scene.arrive) return
     const seen = new IntersectionObserver(entries => {
       if (!entries.some(e => e.isIntersecting)) return
       seen.disconnect()
       this.arrived = true
       this.greet()
     }, { rootMargin: scene.arriveAt || '-30% 0px -30% 0px' })
-    seen.observe(scene.arriveOn || this.canvas)
+    seen.observe(scene.arriveOn || this.host)
   }
   async start() {
-    try { this.blocks = await createBlocks(this.canvas, this.scene.count, this.scene.look) } catch { this.blocks = null }
-    if (!this.blocks) return
+    if (this.blocks || this.starting) return
+    const turn = this.starting = ++this.turn
+    const canvas = this.canvas = this.host.querySelector('canvas')
+    canvas.addEventListener('webglcontextlost', event => {
+      if (canvas !== this.canvas) return
+      event.preventDefault()
+      this.blocks = null
+      this.host.classList.remove('live')
+    })
+    canvas.addEventListener('webglcontextrestored', () => { if (canvas === this.canvas) this.start() })
+    let blocks = null
+    try { blocks = await createBlocks(canvas, this.scene.count, this.scene.look) } catch (error) { console.error(error) }
+    if (turn !== this.turn) return
+    this.starting = 0
+    if (!(this.blocks = blocks)) return
     this.measure()
     this.greet()
+  }
+  // The picture stands in for the canvas. A fresh canvas is ready for when the reader comes back.
+  release() {
+    if (!this.canvas) return
+    this.turn++
+    this.starting = 0
+    this.blocks = null
+    cancelAnimationFrame(this.raf)
+    this.raf = 0
+    this.host.classList.remove('live')
+    const old = this.canvas
+    this.canvas = null
+    old.replaceWith(old.cloneNode())
+    old.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext()
   }
   greet() {
     if (!this.arrived || this.greeted || !this.blocks) return
@@ -444,9 +563,10 @@ export class Stage {
     this.wake()
   }
   measure() {
+    if (!this.blocks) return
     this.width = this.canvas.offsetWidth
     this.height = this.canvas.offsetHeight
-    if (!this.width || !this.blocks) return
+    if (!this.width) return
     this.scene.layout(this.width, this.height)
     this.render(0)
     this.host.classList.add('live')
@@ -461,12 +581,12 @@ export class Stage {
     if (!this.raf && this.visible && !document.hidden && this.blocks && this.width) { this.last = 0; this.raf = requestAnimationFrame(this.tick) }
   }
   tick(now) {
-    this.raf = 0
-    if (!this.visible || !this.blocks) return
+    if (!this.visible || !this.blocks) return this.raf = 0
     const gap = this.last ? now - this.last : 8
     if (gap > 24) this.slow++; else this.slow = Math.max(0, this.slow - .5)
     if (this.slow > 24 && this.sharp > 1) { this.sharp = Math.max(1, this.sharp - .5); this.slow = 0 }
     this.last = now
-    if (this.render(Math.min(gap / 1000, .1))) this.raf = requestAnimationFrame(this.tick)
+    // A scene may call wake() from its own step. raf is still set then, so there is only ever one loop.
+    this.raf = this.render(Math.min(gap / 1000, .1)) ? requestAnimationFrame(this.tick) : 0
   }
 }
