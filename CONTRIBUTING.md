@@ -29,7 +29,7 @@ shellcheck Tools/*.sh
 ruff check Tools/dmg-settings.py
 ruff format --check Tools/dmg-settings.py
 plutil -lint Resources/Info.plist
-node --check Site/site.js
+for script in Site/*.js; do node --input-type=module --check < "$script"; done
 ```
 
 - Test worktree cleanup against temporary repositories. Check that scans leave files and Git state unchanged, that local edits block removal and that Undo restores the checkout and its Git record.
