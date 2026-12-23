@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct WorktreeRulesTests {
+@Suite(.attended) struct WorktreeRulesTests {
     /// A home, a shared temporary root, a project folder with one repository and a bare origin, all disposable.
     private final class Fixture: Sendable {
         let root = StorageLocation.physical(URL.temporaryDirectory).appending(
@@ -112,6 +112,152 @@ struct WorktreeRulesTests {
         var prune: PrunableWorktreesRule { PrunableWorktreesRule(shared: shared) }
         var orphans: OrphanWorktreeFoldersRule { OrphanWorktreeFoldersRule(shared: shared) }
         var projectOrphans: ProjectOrphanWorktreesRule { ProjectOrphanWorktreesRule(shared: shared) }
+    }
+
+    private func executor(_ fixture: Fixture, purge: Bool = true) throws -> TidyExecutor {
+        let support = fixture.root.appending(path: "support", directoryHint: .isDirectory)
+        let trash = fixture.root.appending(path: "Trash", directoryHint: .isDirectory)
+        for folder in [support, trash] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        var executor = TidyExecutor(rules: [fixture.developer], directory: support)
+        if !purge { executor.purge = nil }
+        executor.census = { _ in Liveness(holders: [], programs: [], complete: true) }
+        executor.clock = { Date().addingTimeInterval(30 * 86_400) }
+        executor.trash = { url in
+            let target = trash.appending(path: UUID().uuidString + "-" + url.lastPathComponent)
+            try FileManager.default.moveItem(at: url, to: target)
+            return target
+        }
+        executor.trashFolder = { _ in trash }
+        return executor
+    }
+
+    private func planned(_ fixture: Fixture, _ context: TidyContext) async throws -> TidyPlan {
+        var findings = [TidyFinding]()
+        for finding in try await fixture.findings(fixture.developer, context) {
+            findings.append(await WorktreeState.attached(finding))
+        }
+        return TidyPlan(findings: findings, created: context.now)
+    }
+
+    @Test func aPersonsCleanupDeletesWorktreesGitCanBringBackAndTrashesTheRest() async throws {
+        let fixture = try await Fixture()
+        try fixture.write("node_modules/\n.context\n*.export\n", to: ".gitignore", in: fixture.main)
+        try await fixture.commit(fixture.main, "Ignore")
+        var clean = [URL]()
+        for index in 0..<12 {
+            let tree = try await fixture.worktree("projects/trees/clean-\(index)", branch: "topic/\(index)")
+            try fixture.write("work \(index)\n", to: "work", in: tree)
+            try await fixture.commit(tree, "Work \(index)")
+            try fixture.write("{}", to: "node_modules/a/package.json", in: tree)
+            clean.append(tree)
+        }
+        // A link holds nothing itself, so it doesn't send its worktree to Trash.
+        let notes = fixture.root.appending(path: "notes/note")
+        try fixture.write("notes", to: "notes/note", in: fixture.root)
+        try FileManager.default.createSymbolicLink(
+            at: clean[1].appending(path: ".context"), withDestinationURL: notes.deletingLastPathComponent())
+        try await fixture.git(clean[0]).text("checkout", "-q", "--detach")
+        try fixture.write("detached\n", to: "work", in: clean[0])
+        try await fixture.commit(clean[0], "Detached")
+        let detached = try await fixture.git(clean[0]).text("rev-parse", "HEAD")
+        let export = try await fixture.worktree("projects/trees/export", branch: "topic/export")
+        try fixture.write("only copy", to: "manual.export", in: export)
+        let dirty = try await fixture.worktree("projects/trees/dirty", branch: "topic/dirty")
+        try fixture.write("draft", to: "draft", in: dirty)
+
+        let context = fixture.context()
+        let plan = try await planned(fixture, context)
+        #expect(Set(plan.findings.compactMap(\.path)) == Set((clean + [export]).map(\.path)))
+        #expect(plan.findings.filter { $0.rebuilds != true }.map(\.path) == [export.path])
+        let run = await (try executor(fixture)).apply(plan, trigger: .manual, context: context)
+        await Purger.shared.drained()
+
+        #expect(run.skipped.isEmpty)
+        let entries = Dictionary(uniqueKeysWithValues: run.entries.map { ($0.original, $0) })
+        for tree in clean {
+            #expect(entries[tree.path]?.state == .deleted && entries[tree.path]?.restore != nil)
+            #expect(!FileManager.default.fileExists(atPath: tree.path))
+        }
+        #expect(FileManager.default.fileExists(atPath: notes.path))
+        let trashed = try #require(entries[export.path]?.trashed)
+        #expect(FileManager.default.fileExists(atPath: trashed + "/manual.export"))
+        #expect(FileManager.default.fileExists(atPath: dirty.appending(path: "draft").path))
+        // Git keeps every commit and lists no missing worktree.
+        for index in 1..<12 {
+            #expect(try await fixture.repo.text("show", "topic/\(index):work") == "work \(index)")
+        }
+        #expect(
+            try await fixture.repo.text("for-each-ref", "--contains", detached, "refs/mutx").contains(detached))
+        #expect(try await fixture.repo.text("worktree", "prune", "--dry-run", "--verbose").isEmpty)
+        let purge = fixture.root.appending(path: "support/Purge/" + run.id)
+        #expect(!FileManager.default.fileExists(atPath: purge.path))
+    }
+
+    @Test func unattendedRunsAndKeepInTrashMoveWorktreesToTrash() async throws {
+        let fixture = try await Fixture()
+        let tree = try await fixture.worktree("projects/trees/kept", branch: "topic/kept")
+        var policy = TidyPolicy()
+        policy.keepInTrash = true
+        let context = fixture.context(policy: policy)
+        let plan = try await planned(fixture, context)
+        let finding = try #require(plan.findings.first)
+        #expect(
+            !TidyExecutor.removesForGood(
+                finding, rule: fixture.developer, policy: TidyPolicy(), attended: false))
+        let run = await (try executor(fixture)).apply(plan, trigger: .manual, context: context)
+        #expect(run.entries.map(\.original) == [tree.path] && run.entries.map(\.state) == [.trashed])
+    }
+
+    @Test func aCensusThatRunsOutOfTimeKeepsWhatItFound() async throws {
+        let started = Date()
+        let result = try await WorktreeCensus.bounded(
+            Array(0..<40), until: Date().addingTimeInterval(1)
+        ) { item -> (@Sendable () async throws -> Int?)? in
+            {
+                if item >= 5 { try await Task.sleep(for: .seconds(60)) }; return item
+            }
+        }
+        #expect(result.results.sorted() == [0, 1, 2, 3, 4] && result.skipped == 35)
+        #expect(Date().timeIntervalSince(started) < 30)
+    }
+
+    /// Off unless `MUTX_WORKTREE_BENCH` is `before` or `after`: one at a time through Trash and Empty Trash, or
+    /// several at once and deleted for good. 48 worktrees of one repository with 1,500 installed files each.
+    @Test(
+        .enabled(if: ProcessInfo.processInfo.environment["MUTX_WORKTREE_BENCH"] != nil),
+        .timeLimit(.minutes(10)))
+    func removalBenchmark() async throws {
+        let after = ProcessInfo.processInfo.environment["MUTX_WORKTREE_BENCH"] == "after"
+        let fixture = try await Fixture()
+        try fixture.write("node_modules/\n", to: ".gitignore", in: fixture.main)
+        try await fixture.commit(fixture.main, "Ignore")
+        for index in 0..<48 {
+            let tree = try await fixture.worktree("projects/trees/t-\(index)", branch: "topic/\(index)")
+            for folder in 0..<30 {
+                let package = tree.appending(path: "node_modules/p\(folder)")
+                try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+                for file in 0..<50 { try Data(count: 4096).write(to: package.appending(path: "f\(file)")) }
+            }
+        }
+        let context = fixture.context()
+        let plan = try await planned(fixture, context)
+        var executor = try executor(fixture, purge: after)
+        if !after { executor.workers = 1 }
+        let started = Date()
+        let run = await executor.apply(plan, trigger: .manual, context: context)
+        let acted = Date().timeIntervalSince(started)
+        if after {
+            await Purger.shared.drained()
+        } else {
+            _ = await TidyJournal(directory: executor.directory).empty(run: run.id, now: Date())
+        }
+        #expect(run.entries.count == 48 && run.skipped.isEmpty)
+        print(
+            String(
+                format: "WORKTREE-BENCH after=%d act=%.1fs freed=%.1fs", after ? 1 : 0, acted,
+                Date().timeIntervalSince(started)))
     }
 
     @Test func aCancelledScanCannotSupplyAnotherCallerWithAPartialCensus() async throws {

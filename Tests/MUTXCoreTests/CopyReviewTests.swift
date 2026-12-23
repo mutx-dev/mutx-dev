@@ -5,7 +5,7 @@ import os
 
 @testable import MUTXCore
 
-struct CopyReviewTests {
+@Suite(.attended) struct CopyReviewTests {
     private let rule = CopyReviewRule()
 
     private func home() throws -> TidyFixture {

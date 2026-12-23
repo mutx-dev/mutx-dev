@@ -84,10 +84,10 @@ struct CleanupRunView: View {
                 .font(.system(size: 14, weight: .medium))
                 Text(
                     run.trashed == 0
-                        ? "Gone for good. Caches and scratch like these rebuild themselves when needed."
+                        ? "Gone for good. You can rebuild, download or check these out again."
                         : run.freed == nil
                             ? run.deleted > 0
-                                ? "What rebuilds itself is gone for good. Empty Trash to get the rest back now, or Undo to put it back."
+                                ? "\(Readout.size(run.bytes)) more is in Trash. Empty it to get that back now, or Undo to put it back."
                                 : "Empty it to get the space back now, or Undo to put everything back."
                             : run.left > 0
                                 ? "\(run.left.formatted()) changed or protected \(run.left == 1 ? "item stays" : "items stay"). Undo puts \(run.left == 1 ? "it" : "them") back."

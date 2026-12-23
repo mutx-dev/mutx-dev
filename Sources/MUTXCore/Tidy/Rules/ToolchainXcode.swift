@@ -21,12 +21,9 @@ struct XcodeDerivedDataRule: TidyRule {
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
         guard !context.liveness.running(Self.builders) else { return [] }
-        var findings = [TidyFinding]()
-        for entry in Toolchain.list(root(context)) where entry.isDirectory {
-            try Task.checkCancellation()
-            if let finding = try? evaluate(entry.url, context: context) { findings.append(finding) }
+        return try await search(Toolchain.list(root(context)).filter(\.isDirectory).map(\.url)) {
+            try evaluate($0, context: context)
         }
-        return findings
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
@@ -67,14 +64,7 @@ struct XcodeDeviceSupportRule: TidyRule {
     func territory(in context: TidyContext) -> [URL] { platforms(context) }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        var findings = [TidyFinding]()
-        for platform in platforms(context) {
-            for url in older(in: platform) {
-                try Task.checkCancellation()
-                if let finding = try? evaluate(url, context: context) { findings.append(finding) }
-            }
-        }
-        return findings
+        try await search(platforms(context).flatMap(older)) { try evaluate($0, context: context) }
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {

@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct LocalAIStorageTests {
+@Suite(.attended) struct LocalAIStorageTests {
     @discardableResult
     private func payload(_ fixture: TidyFixture, _ path: String) throws -> URL {
         let url = try fixture.file("home/" + path)

@@ -118,7 +118,7 @@ struct StubRule: TidyRule, TidyActionKinds {
     }
 }
 
-struct TidyEngineTests {
+@Suite(.attended) struct TidyEngineTests {
     @Test func surveyRunsEnabledRulesAndReportsFailures() async throws {
         let fixture = try TidyFixture()
         let item = try fixture.file("home/scratch/a.txt")

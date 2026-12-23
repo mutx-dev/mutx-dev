@@ -4,7 +4,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct AreaRulesTests {
+@Suite(.attended) struct AreaRulesTests {
     /// A disposable home and temporary folder under `$TMPDIR/mutx-tests`, removed even when a test fails.
     private final class Fixture {
         let base: URL

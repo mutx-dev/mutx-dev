@@ -479,7 +479,8 @@ package actor TidyJournal {
                                 entry: TidyEntry(
                                     id: intent.id, run: run, rule: intent.rule ?? "", original: target.path,
                                     trashed: nil, bytes: intent.bytes ?? 0, date: Date(), state: .deleted,
-                                    restore: nil, freeable: intent.freeable),
+                                    restore: intent.restore, freeable: intent.freeable,
+                                    worktree: intent.worktree),
                                 unattended: intent.unattended)
                             : Line(
                                 outcome: Outcome(

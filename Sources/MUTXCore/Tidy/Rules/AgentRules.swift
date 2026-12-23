@@ -75,25 +75,14 @@ struct AgentRule: TidyRule {
         let candidates = scan(context)
         let cutoff = context.now.timeIntervalSince1970 - Double(context.hours(for: self)) * 3600
         let idle = TreeWalk.IdleSurvey(cutoff: cutoff, refusesCheckouts: refusesCheckouts)
-        var findings = [TidyFinding]()
-        for (index, url) in candidates.enumerated() {
-            try Task.checkCancellation()
-            guard Date() < deadline else {
-                throw Failure(
-                    "Stopped after \(Int(Self.budget / 60)) minutes with \(index) of \(candidates.count) checked."
-                )
-            }
+        return try await search(candidates) { url in
             // The root is part of the full walk. A recent ctime or mtime alone can already rule it
             // out, without opening the directory, checking every ancestor or visiting its contents.
             guard let stamp = Self.info(url),
-                Double(max(stamp.st_ctimespec.tv_sec, stamp.st_mtimespec.tv_sec)) <= cutoff,
-                let finding = try? check(url, in: context, running: running, deadline: deadline, idle: idle)
-            else {
-                continue
-            }
-            findings.append(finding)
+                Double(max(stamp.st_ctimespec.tv_sec, stamp.st_mtimespec.tv_sec)) <= cutoff
+            else { return nil }
+            return try check(url, in: context, running: running, deadline: deadline, idle: idle)
         }
-        return findings
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {

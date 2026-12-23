@@ -16,30 +16,24 @@ struct ProjectContextRule: TidyRule {
     }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        var findings = [TidyFinding]()
         var seen = Set<String>()
-        for root in territory(in: context) where seen.insert(root.path).inserted {
-            try Task.checkCancellation()
-            let project = root.deletingLastPathComponent().lastPathComponent
-            for entry in Toolchain.list(root, untilCancelled: true, where: { name, _ in !name.hasPrefix(".") })
-            {
-                try Task.checkCancellation()
-                guard entry.info.st_uid == geteuid(), entry.isDirectory || entry.isFile,
-                    !context.policy.protects(entry.url)
-                else { continue }
-                let stats = TreeStats.measure(entry.url, deadline: Date().addingTimeInterval(20))
-                guard stats.bytes >= AreaReportRule.minimum, let fingerprint = try? Fingerprint.of(entry.url)
-                else { continue }
-                findings.append(
-                    TidyFinding(
-                        rule: id, path: entry.url.path, title: "\(project): \(entry.name)",
-                        detail: "Saved by agents in \(project)/.context. Not in Git."
-                            + (stats.complete ? "" : " MUTX couldn’t measure all of it."),
-                        bytes: stats.bytes, lastActivity: stats.newest, owner: project, action: .trash,
-                        fingerprint: fingerprint))
-            }
+        let entries = territory(in: context).filter { seen.insert($0.path).inserted }.flatMap {
+            Toolchain.list($0, untilCancelled: true, where: { name, _ in !name.hasPrefix(".") })
         }
-        return findings
+        return try await search(entries) { entry in
+            guard entry.info.st_uid == geteuid(), entry.isDirectory || entry.isFile,
+                !context.policy.protects(entry.url)
+            else { return nil }
+            let project = entry.url.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
+            let stats = TreeStats.measure(entry.url, deadline: Date().addingTimeInterval(20))
+            guard stats.bytes >= AreaReportRule.minimum else { return nil }
+            return TidyFinding(
+                rule: id, path: entry.url.path, title: "\(project): \(entry.name)",
+                detail: "Saved by agents in \(project)/.context. Not in Git."
+                    + (stats.complete ? "" : " MUTX couldn’t measure all of it."),
+                bytes: stats.bytes, lastActivity: stats.newest, owner: project, action: .trash,
+                fingerprint: try Fingerprint.of(entry.url))
+        }
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {

@@ -63,7 +63,7 @@ private struct DeveloperProject {
     }
 }
 
-struct DeveloperScopeTests {
+@Suite(.attended) struct DeveloperScopeTests {
     @Test func deepNarrowsOnlyTheSurveyedParentAndRevalidatesItsProof() async throws {
         let project = try DeveloperProject()
         try await project.checkout()

@@ -52,7 +52,7 @@ struct AuditFixture {
     }
 }
 
-@Suite(.serialized) struct RepositoryAuditTests {
+@Suite(.serialized, .attended) struct RepositoryAuditTests {
     @Test func ordinaryCloneRequiresExactBranchAndUnpeeledTagTipsWithoutWriting() async throws {
         let f = try await AuditFixture()
         let head = try await f.git.text("rev-parse", "HEAD")

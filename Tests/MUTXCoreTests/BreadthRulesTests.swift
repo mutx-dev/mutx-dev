@@ -6,7 +6,7 @@ import Testing
 
 /// Rules for what other Mac and developer cleaners target: Homebrew, Docker, Xcode, simulators, Android, IDEs,
 /// Electron apps and device backups.
-struct BreadthRulesTests {
+@Suite(.attended) struct BreadthRulesTests {
     /// A disposable folder under `$TMPDIR/mutx-tests` with a home inside, removed even when a test fails.
     private final class Fixture {
         let base: URL

@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct SurveyCancellationTests {
+@Suite(.attended) struct SurveyCancellationTests {
     @Test func cancellingOneMemoCallerKeepsTheSharedWalkAlive() async throws {
         let memo = SurveyMemo<Int>()
         let (events, started) = AsyncStream<Void>.makeStream()

@@ -226,12 +226,7 @@ struct OldXcodeAppsRule: TidyRule {
     func territory(in context: TidyContext) -> [URL] { apps(context).map(\.url) }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        var findings = [TidyFinding]()
-        for app in try await older(context) {
-            try Task.checkCancellation()
-            if let finding = try? evaluate(app, context: context) { findings.append(finding) }
-        }
-        return findings
+        try await search(older(context)) { try evaluate($0, context: context) }
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {

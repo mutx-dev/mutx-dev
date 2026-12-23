@@ -156,6 +156,9 @@ package enum WorktreeCensus {
     private static let inspectBudget: TimeInterval = 120
     private static let walkBudget: TimeInterval = 30
     private static let mergeLimit = 50
+    /// A census that runs out of time returns what it has, before the survey gives up on its rules at
+    /// `TidyEngine.ruleSeconds`. Finished inspections stay in the survey's cache, so the next census gets further.
+    private static let censusBudget: TimeInterval = 90
 
     /// Linked worktrees for display, most bytes first. Use `survey` to also show how many couldn't be inspected.
     package static func scan(_ context: TidyContext) async throws -> [WorktreeRecord] {
@@ -480,6 +483,7 @@ package enum WorktreeCensus {
     }
 
     private static func measure(_ context: TidyContext, shared: URL) async throws -> WorktreeSurvey {
+        let end = Date().addingTimeInterval(censusBudget)
         let temporaries = temporaries(context, shared)
         let t3Roots = T3State.roots(home: context.home)
         let roots = roots(context, shared: shared)
@@ -515,7 +519,7 @@ package enum WorktreeCensus {
             }
             return { try await commonDir(of: url).map { (url, $0) } }
         }
-        var resolved = try await bounded(unresolved.sorted { $0.path < $1.path }, resolve)
+        var resolved = try await bounded(unresolved.sorted { $0.path < $1.path }, until: end, resolve)
         // Each main checkout may keep Claude worktrees in its own `.claude/worktrees`; orphans there are invisible to Git.
         let nested = resolved.results.flatMap { checkout, common in
             common.lastPathComponent == ".git" && common.deletingLastPathComponent().path == checkout.path
@@ -523,12 +527,13 @@ package enum WorktreeCensus {
                     under: checkout.appending(path: ".claude/worktrees", directoryHint: .isDirectory), depth: 1)
                 : []
         }
-        let extra = try await bounded(nested.filter { candidates[$0.path] == nil }, resolve)
+        let extra = try await bounded(
+            nested.filter { candidates[$0.path] == nil }, until: end, resolve)
         resolved.results += extra.results
 
         var commons = [String: URL]()
         for (_, common) in resolved.results { commons[common.path] = common }
-        let repos = try await bounded(commons.values.sorted { $0.path < $1.path }) { common in
+        let repos = try await bounded(commons.values.sorted { $0.path < $1.path }, until: end) { common in
             { try await load(common) }
         }
 
@@ -538,8 +543,6 @@ package enum WorktreeCensus {
                 jobs.append((entry, repo))
             }
         }
-        // Each worktree gets its own budget from when its inspection starts, so a large repository can't starve
-        // the same tail of worktrees on every run.
         let paths = jobs.map(\.0.path)
         let t3 = await offload { T3State.read(home: context.home, now: context.now, worktrees: paths) }
         var heads = [URL: [String]]()
@@ -548,12 +551,13 @@ package enum WorktreeCensus {
         }
         let unpushed = Dictionary(
             uniqueKeysWithValues: heads.map { ($0.key, Unpushed(repository($0.key), heads: $0.value)) })
-        let inspected = try await bounded(jobs) { job -> (@Sendable () async throws -> WorktreeRecord?)? in
+        let inspected = try await bounded(jobs, until: end) {
+            job -> (@Sendable () async throws -> WorktreeRecord?)? in
             let (entry, repo) = job
             return {
                 try await inspect(
                     entry, repo, context, temporaries: temporaries, t3: t3,
-                    deadline: Date().addingTimeInterval(inspectBudget), unpushed: unpushed[repo.common])
+                    deadline: end, unpushed: unpushed[repo.common])
             }
         }
 
@@ -563,13 +567,13 @@ package enum WorktreeCensus {
             harness(of: $0.key, home: context.home, temporaries: temporaries, t3: t3Roots) != .human
                 || inProjects($0.key, context)
         }
-        let measuredOrphans = try await bounded(measurable.sorted { $0.key.path < $1.key.path }) {
+        let measuredOrphans = try await bounded(measurable.sorted { $0.key.path < $1.key.path }, until: end) {
             item -> (@Sendable () async throws -> WorktreeOrphan?)? in
             let (url, gitdir) = (item.key, item.value)
             return {
                 let fingerprint = try? Fingerprint.of(url)
                 let stats = await offload {
-                    TreeStats.measure(url, deadline: Date().addingTimeInterval(walkBudget))
+                    TreeStats.measure(url, deadline: min(end, Date().addingTimeInterval(walkBudget)))
                 }
                 return WorktreeOrphan(
                     path: url, gitdir: gitdir,
@@ -1440,34 +1444,46 @@ package enum WorktreeCensus {
         return result
     }
 
-    /// Runs the jobs `prepare` returns with at most six at a time. `prepare` runs on the calling task in order,
-    /// so it may keep state; nil skips an item. Failed jobs count as skipped; cancellation propagates.
-    private static func bounded<Item, Value: Sendable>(
-        _ items: [Item], _ prepare: (Item) -> (@Sendable () async throws -> Value?)?
+    private enum Finished<Value: Sendable>: Sendable { case value(Value), failed, expired }
+
+    /// Runs the jobs `prepare` returns, `concurrency` at a time, until `end`. `prepare` runs on the calling task in
+    /// order, so it may keep state; nil skips an item. Failed jobs, and those `end` cut off, count as skipped;
+    /// cancellation propagates.
+    static func bounded<Item, Value: Sendable>(
+        _ items: [Item], until end: Date, _ prepare: (Item) -> (@Sendable () async throws -> Value?)?
     ) async throws -> (results: [Value], skipped: Int) {
         var results = [Value]()
         var skipped = 0
-        try await withThrowingTaskGroup(of: Value?.self) { group in
+        await withTaskGroup(of: Finished<Value>.self) { group in
             var active = 0
             var queue = items.makeIterator()
-            while true {
+            func start() {
                 while active < concurrency, let item = queue.next() {
                     guard let job = prepare(item) else { continue }
                     active += 1
-                    group.addTask {
-                        do {
-                            return try await job()
-                        } catch {
-                            try Task.checkCancellation()
-                            return nil
-                        }
-                    }
+                    group.addTask { (try? await job()).flatMap { $0 }.map { .value($0) } ?? .failed }
                 }
-                guard active > 0, let value = try await group.next() else { break }
-                active -= 1
-                if let value { results.append(value) } else { skipped += 1 }
             }
+            start()
+            group.addTask {
+                try? await Task.sleep(for: .seconds(max(0, end.timeIntervalSinceNow)))
+                return .expired
+            }
+            while active > 0, let result = await group.next() {
+                switch result {
+                case .value(let value): results.append(value)
+                case .failed: skipped += 1
+                case .expired:
+                    group.cancelAll()
+                    while let item = queue.next() { if prepare(item) != nil { skipped += 1 } }
+                    continue
+                }
+                active -= 1
+                if !Task.isCancelled { start() }
+            }
+            group.cancelAll()
         }
+        try Task.checkCancellation()
         return (results, skipped)
     }
 
@@ -1509,6 +1525,20 @@ package enum IgnoredFiles {
     static func outputDirectory(_ name: String) -> Bool {
         let lower = name.lowercased()
         return outputFolders.contains(lower) || lower.hasSuffix(".egg-info")
+    }
+
+    /// True when every ignored entry of `checkout` is build output, installed dependencies, a file Finder or a compiler
+    /// writes, or a symbolic link, which holds nothing itself. Anything else may be the only copy of something, such
+    /// as an export or a log.
+    static func onlyOutputs(_ entries: [String], in checkout: URL) -> Bool {
+        entries.allSatisfy { entry in
+            var info = stat()
+            if lstat(checkout.path + "/" + entry, &info) == 0, info.st_mode & S_IFMT == S_IFLNK { return true }
+            let parts = entry.split(separator: "/").map(String.init)
+            guard let name = parts.last?.lowercased() else { return false }
+            return parts.contains(where: outputDirectory) || name == ".ds_store" || name == "next-env.d.ts"
+                || name.hasSuffix(".pyc") || name.hasSuffix(".tsbuildinfo")
+        }
     }
 
     package static func classify(_ entries: [String]) -> (

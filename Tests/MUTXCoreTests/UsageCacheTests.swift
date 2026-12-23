@@ -4,7 +4,7 @@ import Testing
 @testable import MUTXCore
 
 /// Resume cursors, the persistent cache and the source and speed dimensions. Every log here is synthetic.
-struct UsageCacheTests {
+@Suite(.attended) struct UsageCacheTests {
     private let now = Date(timeIntervalSince1970: 1_797_087_600)  // 2026-12-12 15:00 UTC
     private var utc: Calendar {
         var calendar = Calendar(identifier: .gregorian)

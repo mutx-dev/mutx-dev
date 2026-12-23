@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct ReportsTests {
+@Suite(.attended) struct ReportsTests {
     private let now = Date(timeIntervalSince1970: 1_798_986_600)
     private var calendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)

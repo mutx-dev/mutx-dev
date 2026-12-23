@@ -74,10 +74,10 @@ extension Tidier {
         switch entry.state {
         case .restored: return "Already put back."
         case .removed: return "This action has no Trash copy."
-        case .deleted: return "MUTX deleted this for good because it rebuilds itself. It has no Trash copy."
+        case .deleted: return "MUTX deleted this for good because it can be recreated. It has no Trash copy."
         case .retained:
             return
-                "MUTX started deleting this for good because it rebuilds itself, but couldn’t finish. It has no Trash copy. MUTX tries again next launch."
+                "MUTX started deleting this for good because it can be recreated, but couldn’t finish. It has no Trash copy. MUTX tries again next launch."
         case .trashed where entry.held: return "The system helper checks availability when you request Undo."
         case .trashed, .purged: break
         }

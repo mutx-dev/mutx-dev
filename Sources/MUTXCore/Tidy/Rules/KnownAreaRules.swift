@@ -397,14 +397,10 @@ struct IdleCacheRule: TidyRule {
     }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        var findings = [TidyFinding]()
-        for area in areas {
-            try Task.checkCancellation()
+        try await search(areas) { area in
             let url = context.home.appending(path: area.path, directoryHint: .isDirectory)
-            guard Toolchain.isDirectory(url), let finding = try? evaluate(area, url, context) else { continue }
-            findings.append(finding)
+            return Toolchain.isDirectory(url) ? try evaluate(area, url, context) : nil
         }
-        return findings
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {

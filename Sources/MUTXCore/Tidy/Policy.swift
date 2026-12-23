@@ -155,9 +155,13 @@ package struct TidyPolicy: Codable, Sendable, Equatable {
     package func protects(_ url: URL, checkingMarkers: Bool) -> Bool {
         guard let path = Self.normalized(url.path) else { return true }
         let folded = path.lowercased()
-        let home = (Self.normalized(home) ?? "/").lowercased()
+        let (home, locations) = markers.locations(home: home, protected: protected) {
+            let home = (Self.normalized(home) ?? "/").lowercased()
+            return (
+                home, protected.map { $0.lowercased() } + Self.builtIn.map { home + "/" + $0 } + Self.system
+            )
+        }
         if folded == "/" || folded == home || home.hasPrefix(folded + "/") { return true }
-        let locations = protected.map { $0.lowercased() } + Self.builtIn.map { home + "/" + $0 } + Self.system
         if locations.contains(where: { Self.overlaps(folded, $0) }) { return true }
         if path.split(separator: "/").contains(where: { Self.keeps(String($0)) }) { return true }
         return checkingMarkers && markers.kept(path)
@@ -522,6 +526,17 @@ private struct Lenient: Decodable {
 private final class Markers: @unchecked Sendable {
     private let lock = NSLock()
     private var known: [String: Bool] = [:]
+    private var last: (home: String, protected: [String], locations: (String, [String]))?
+
+    /// The folded home and protected locations. Every check needs them and they rarely change, so the last are kept.
+    func locations(home: String, protected: [String], _ make: () -> (String, [String])) -> (String, [String]) {
+        if let last = lock.withLock({ last }), last.home == home, last.protected == protected {
+            return last.locations
+        }
+        let locations = make()
+        lock.withLock { last = (home, protected, locations) }
+        return locations
+    }
 
     /// True when `path` or any ancestor contains `.mutx-keep`. A marker of any type counts, even a symbolic link.
     func kept(_ path: String) -> Bool {

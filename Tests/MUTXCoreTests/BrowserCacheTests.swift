@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct BrowserCacheTests {
+@Suite(.attended) struct BrowserCacheTests {
     private let rule = BrowserCacheRule()
     private let base = "home/Library/Caches/"
     private let chrome = "Google/Chrome/Profile 2/"

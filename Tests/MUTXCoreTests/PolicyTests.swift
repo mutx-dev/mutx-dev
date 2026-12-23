@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct PolicyTests {
+@Suite(.attended) struct PolicyTests {
     @Test func builtInsProtectPersonalSyncedAndSecretPlaces() throws {
         let fixture = try TidyFixture()
         let policy = fixture.policy

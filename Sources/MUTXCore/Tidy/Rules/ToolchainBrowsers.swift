@@ -87,12 +87,7 @@ struct PlaywrightBrowsersRule: TidyRule {
     func territory(in context: TidyContext) -> [URL] { [cache(context)] }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        var findings = [TidyFinding]()
-        for url in try await unused(context) {
-            try Task.checkCancellation()
-            if let finding = try? evaluate(url, context: context) { findings.append(finding) }
-        }
-        return findings
+        try await search(unused(context)) { try evaluate($0, context: context) }
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
@@ -183,12 +178,7 @@ struct PuppeteerBrowsersRule: TidyRule {
     func territory(in context: TidyContext) -> [URL] { [cache(context)] }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        var findings = [TidyFinding]()
-        for url in try await unused(context) {
-            try Task.checkCancellation()
-            if let finding = try? evaluate(url, context: context) { findings.append(finding) }
-        }
-        return findings
+        try await search(unused(context)) { try evaluate($0, context: context) }
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {

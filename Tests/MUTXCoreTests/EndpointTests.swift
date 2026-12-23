@@ -5,7 +5,7 @@ import Testing
 @testable import MUTXSystem
 
 /// The Endpoint Security client's logic, fed synthetic events. No entitlement or root needed.
-struct EndpointTests {
+@Suite(.attended) struct EndpointTests {
     static let claude = EndpointResponsible(name: "Claude Code", executable: "/u/.local/bin/claude", pid: 90)
     static let codex = EndpointResponsible(name: "Codex", executable: "/opt/homebrew/bin/codex", pid: 70)
     static let start = Date(timeIntervalSince1970: 1_800_000_000)

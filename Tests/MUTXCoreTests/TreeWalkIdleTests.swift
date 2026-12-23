@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct TreeWalkIdleTests {
+@Suite(.attended) struct TreeWalkIdleTests {
     private let idle = TreeWalk.IdleSurvey(
         cutoff: Date.distantFuture.timeIntervalSince1970, refusesCheckouts: true)
 

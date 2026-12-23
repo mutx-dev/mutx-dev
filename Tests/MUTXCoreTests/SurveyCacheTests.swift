@@ -37,7 +37,7 @@ private struct SizeRule: TidyRule {
 }
 
 /// Only one survey per process may hold the cache, so these run one at a time.
-@Suite(.serialized)
+@Suite(.serialized, .attended)
 struct SurveyCacheTests {
     private func write(_ url: URL, bytes: Int) throws {
         try FileManager.default.createDirectory(

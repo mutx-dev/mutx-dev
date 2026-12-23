@@ -51,7 +51,7 @@ private final class CoverageFixture {
     }
 }
 
-struct CoverageTests {
+@Suite(.attended) struct CoverageTests {
     @Test func attributesAreasToTerritoriesAndCountsEachByteOnce() async throws {
         let f = try CoverageFixture()
         let trees = try f.file("home/.codex/worktrees/a/main.swift", size: 8_000)

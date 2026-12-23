@@ -5,7 +5,7 @@ import Testing
 @testable import MUTXCore
 
 /// Items that rebuild themselves skip Trash: one rename into MUTX's purge folder, deleted in the background.
-struct PurgeTests {
+@Suite(.attended) struct PurgeTests {
     private func exists(_ url: URL) -> Bool {
         var info = stat()
         return lstat(url.path, &info) == 0
@@ -65,12 +65,12 @@ struct PurgeTests {
         await Purger.shared.drained()
     }
 
-    @Test func otherSafetyClassesWorktreesAndKeepInTrashStillUseTrashWithPutBack() async throws {
+    @Test func irreplaceableItemsWorktreeFoldersAndKeepInTrashStillUseTrashWithPutBack() async throws {
         let fixture = try TidyFixture()
         var worktree = StubRule(id: "worktree-folders")
         worktree.group = .worktrees
         let rules: [any TidyRule] = [
-            StubRule(id: "downloads", safety: .recoverable), StubRule(id: "evidence", safety: .irreplaceable),
+            StubRule(id: "downloads", safety: .irreplaceable), StubRule(id: "evidence", safety: .irreplaceable),
             worktree, StubRule(id: "scratch"),
         ]
         let downloads = try fixture.file("home/scratch/download.zip")
@@ -101,6 +101,26 @@ struct PurgeTests {
         #expect(await journal.undoable(entries).count == 4)
         #expect(await executor.restore(entries).isEmpty)
         for url in [downloads, evidence, folder, scratch] { #expect(exists(url)) }
+    }
+
+    @Test func onlyAPersonDeletesWhatToolsDownloadAgain() throws {
+        let fixture = try TidyFixture()
+        let item = try fixture.file("home/scratch/download.zip")
+        func forGood(_ rule: any TidyRule, attended: Bool) throws -> Bool {
+            TidyExecutor.removesForGood(
+                try fixture.finding(item, rule: rule.id), rule: rule, policy: fixture.policy, attended: attended
+            )
+        }
+        for rule in [
+            StubRule(id: "downloads", safety: .recoverable), DeveloperOutputRule(), BrowserCacheRule(),
+        ]
+            as [any TidyRule]
+        {
+            #expect(try forGood(rule, attended: true))
+            #expect(try !forGood(rule, attended: false))
+        }
+        #expect(try forGood(StubRule(id: "scratch"), attended: false))
+        #expect(try !forGood(StubRule(id: "evidence", safety: .irreplaceable), attended: true))
     }
 
     @Test func aPurgeFolderMUTXCantUseFallsBackToTrash() async throws {

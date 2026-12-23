@@ -4,7 +4,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct PersonalFileProtectionTests {
+@Suite(.attended) struct PersonalFileProtectionTests {
     @Test func protectsPersonalNamesWithoutOpeningFilesOrMistakingTemplatesForSecrets() throws {
         let fixture = try TidyFixture()
         let root = fixture.home.appending(path: "scratch")
