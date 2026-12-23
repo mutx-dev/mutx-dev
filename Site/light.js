@@ -124,29 +124,43 @@ void main() {
 }`
 
 export function createLight(canvas) {
-  const gl = canvas.getContext('webgl2', { antialias: false, powerPreference: 'high-performance' })
-  if (!gl) return null
-  const program = gl.createProgram()
-  const vertex = '#version 300 es\nvoid main() { vec2 v = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(v * 2. - 1., 0, 1); }'
-  for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, shader]]) {
-    const part = gl.createShader(type)
-    gl.shaderSource(part, source)
-    gl.compileShader(part)
-    gl.attachShader(program, part)
-  }
-  gl.linkProgram(program)
-  const parallel = gl.getExtension('KHR_parallel_shader_compile')
-  let uniform
+  let gl, program, parallel, uniform
   let frame = 0
-  let lost = false
   let detail = 1
-  canvas.addEventListener('webglcontextlost', () => { lost = true; cancelAnimationFrame(frame) })
+  function warm() {
+    if (gl) return true
+    gl = canvas.getContext('webgl2', { antialias: false, powerPreference: 'high-performance' })
+    if (!gl) return false
+    const mine = canvas
+    canvas.addEventListener('webglcontextlost', () => { if (mine === canvas) rest() })
+    program = gl.createProgram()
+    const vertex = '#version 300 es\nvoid main() { vec2 v = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(v * 2. - 1., 0, 1); }'
+    for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, shader]]) {
+      const part = gl.createShader(type)
+      gl.shaderSource(part, source)
+      gl.compileShader(part)
+      gl.attachShader(program, part)
+    }
+    gl.linkProgram(program)
+    parallel = gl.getExtension('KHR_parallel_shader_compile')
+    return true
+  }
+  // Gives the context back until the window is on screen again.
+  function rest() {
+    if (!gl) return
+    cancelAnimationFrame(frame)
+    const old = canvas, held = gl
+    canvas = old.cloneNode()
+    gl = uniform = null
+    old.replaceWith(canvas)
+    held.getExtension('WEBGL_lose_context')?.loseContext()
+  }
 
   function ready() {
-    if (lost) return false
+    if (!warm()) return false
     if (uniform) return true
     if (parallel && !gl.getProgramParameter(program, parallel.COMPLETION_STATUS_KHR)) return false
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) { lost = true; return false }
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return false
     gl.useProgram(program)
     uniform = Object.fromEntries(['size', 'level', 'time', 'release', 'opacity'].map(n => [n, gl.getUniformLocation(program, n)]))
     draw(1, 0, 0, 0)
@@ -162,6 +176,7 @@ export function createLight(canvas) {
     gl.viewport(0, 0, w, h)
   }
   function draw(level, time, release, opacity) {
+    if (!uniform) return
     gl.uniform2f(uniform.size, canvas.width, canvas.height)
     gl.uniform1f(uniform.level, level)
     gl.uniform1f(uniform.time, time)
@@ -193,5 +208,5 @@ export function createLight(canvas) {
     frame = requestAnimationFrame(step)
     return { finish() { released = performance.now(); return length } }
   }
-  return { ready, play, draw: (...a) => { fit(); ready() && draw(...a) } }
+  return { ready, rest, play, draw: (...a) => { fit(); ready() && draw(...a) } }
 }

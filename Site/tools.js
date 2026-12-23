@@ -145,7 +145,7 @@ const scene = {
       if (cube.goal) { busy = true; if ((cube.late -= dt) <= 0) send(cube) }
       for (const key of ['x', 'y', 'z', 'size', 'spin']) if (cube[key].step(dt)) busy = true
       const blend = 1 - Math.exp(-dt * 9)
-      for (let k = 0; k < 3; k++) cube.colour[k] += (cube.want[k] - cube.colour[k]) * blend
+      for (let k = 0; k < 4; k++) cube.colour[k] += (cube.want[k] - cube.colour[k]) * blend
       const size = Math.max(0, cube.size.at)
       blocks.set(i, cube.x.at, cube.y.at, cube.z.at, turnBy(cube.about, cube.spin.at), size, size, size, cube.colour)
     })
@@ -161,7 +161,10 @@ function read() {
   if (performance.now() < picked) return
   const box = host.getBoundingClientRect()
   const stacked = box.width > section.offsetWidth * .7
-  const level = stacked ? box.bottom + (innerHeight - box.bottom) * .22 : innerHeight * .5
+  // Beside the picture, the reading height moves down the screen with the scroll, so the first and last lines get a turn.
+  const { top, height } = section.getBoundingClientRect()
+  const through = Math.min(1, Math.max(0, -top / Math.max(height - innerHeight, innerHeight * .4)))
+  const level = stacked ? box.bottom + (innerHeight - box.bottom) * .18 : innerHeight * (.28 + .5 * through)
   let best = 0, score = Infinity
   lines.forEach((line, i) => {
     const { top, height } = line.getBoundingClientRect()

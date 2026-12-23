@@ -1,7 +1,8 @@
 // One cube per gigabyte, thrown out from behind the app window. A cube's whole flight is a pure function of its
 // attributes and the clock, so a frame costs one uniform and one draw call, and nothing runs once they hang still.
 // Positions are CSS pixels in the section, y down, z toward the reader.
-import { paint } from './disk.js'
+import { paint as colours } from './disk.js'
+import { FINISH, paint } from './blocks.js'
 
 const DEPTH = 1100      // eye to window plane
 const NEVER = 1e6
@@ -12,9 +13,10 @@ precision highp float;
 uniform vec2 uSize, uEye, uMiddle;
 uniform float uTime, uUnit, uBlast;
 in vec3 aPos, aNor;
-in vec3 iFrom, iHang, iColour, iWhen;   // iWhen: launch, leave, return
-in vec4 iSeed;
-out vec3 vLocal, vFace, vPos, vColour;
+in vec3 iFrom, iHang, iWhen;   // iWhen: launch, leave, return
+in vec4 iSeed, iColour;
+out vec3 vLocal, vFace, vPos;
+flat out vec4 vColour;
 flat out mat3 vTurn;
 mat3 spin(vec3 a, float r) {
   float s = sin(r), c = cos(r), k = 1. - c;
@@ -49,35 +51,24 @@ void main() {
 }`
 const fragment = `#version 300 es
 precision highp float;
-in vec3 vLocal, vFace, vPos, vColour;
+in vec3 vLocal, vFace, vPos;
+flat in vec4 vColour;
 flat in mat3 vTurn;
 out vec4 colour;
-float box(vec3 r, vec3 dir, vec2 half_, float soft) {
-  vec3 side = normalize(cross(vec3(0, 1, 0), dir)), up = cross(dir, side);
-  float d = dot(r, dir);
-  if (d <= 0.) return 0.;
-  vec2 q = abs(vec2(dot(r, side), dot(r, up)) / d);
-  return smoothstep(half_.x + soft, half_.x - soft, q.x) * smoothstep(half_.y + soft, half_.y - soft, q.y);
-}
+` + FINISH + `
 void main() {
   // Turn the normal over near the edges, so they catch the light like the moulded cubes elsewhere on the page.
   vec3 f = normalize(vFace);
-  vec3 n = vTurn * normalize(f + sign(vLocal) * smoothstep(.41, .5, abs(vLocal)) * (1. - abs(f)) * .9);
+  vec3 n = vTurn * normalize(f + sign(vLocal) * smoothstep(.43, .5, abs(vLocal)) * (1. - abs(f)) * .9);
   vec3 v = normalize(vec3(0, 0, ${DEPTH}.) - vPos);
   float key = max(0., dot(n, normalize(vec3(-.5, .78, .55)))), fill = max(0., dot(n, normalize(vec3(.8, .1, .6))));
-  vec3 light = vec3(1.02) * key + .3 * fill + .2 + .1 * n.y + vec3(.02, .09, .42) * max(0., .35 - n.y) * .6;
-  vec3 r = reflect(-v, n);
-  float fresnel = .05 + .5 * pow(1. - max(dot(n, v), 0.), 5.);
-  float shine = 3.2 * box(r, normalize(vec3(-.5, .62, .6)), vec2(.45, .5), .3) + 1.4 * box(r, normalize(vec3(.9, .25, .35)), vec2(.18, .9), .16) + .3 * smoothstep(-.1, .8, r.y);
-  vec3 c = vColour * light + shine * fresnel;
-  c = c * (1. + c * .1) / (1. + c * .18);
-  colour = vec4(mix(12.92 * c, 1.055 * pow(max(c, 0.), vec3(1. / 2.4)) - .055, step(.0031308, c)), 1);
+  float light = 1.02 * key + .3 * fill + .24 + .1 * n.y;
+  vec3 r = normalize(reflect(-v, n) * 1600. + vPos);
+  // The pale blue wall throws a little of itself back.
+  vec3 c = finish(vColour, light, .7 + .3 * key, r, max(dot(n, v), 0.)) + vColour.rgb * vec3(.1, .16, .3) * max(0., .4 - n.y);
+  colour = vec4(develop(c), 1);
 }`
 
-const linear = hex => [1, 3, 5].map(i => {
-  const c = parseInt(hex.slice(i, i + 2), 16) / 255
-  return c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4
-})
 const clamp = (x, low, high) => Math.min(high, Math.max(low, x))
 
 function mesh() {
@@ -93,30 +84,49 @@ function mesh() {
   return [position, normal]
 }
 
-// boxes(): { width, height, title, window, middle } in section pixels. Returns null without WebGL2.
+// boxes(): { width, height, title, window, middle } in section pixels. The context is made by warm() or the first
+// launch, and given back by rest().
 export function createCubes(canvas, boxes) {
-  const gl = canvas.getContext('webgl2', { antialias: true, powerPreference: 'high-performance' })
-  if (!gl) return null
-  const program = gl.createProgram()
-  for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
-    const shader = gl.createShader(type)
-    gl.shaderSource(shader, source)
-    gl.compileShader(shader)
-    gl.attachShader(program, shader)
-  }
-  const instance = [['iFrom', 3], ['iHang', 3], ['iColour', 3], ['iSeed', 4], ['iWhen', 3]]
-  const slots = ['aPos', 'aNor', ...instance.map(([name]) => name)]
-  slots.forEach((name, i) => gl.bindAttribLocation(program, i, name))
-  gl.linkProgram(program)
-
-  let uniform, data, lost = false
+  let gl, program, uniform, data
   let cubes = [], layout, unit = 30, blast = -NEVER
   let frame = 0, until = 0, detail = 1, slow = 0, last = 0
   const clock = () => performance.now() / 1000
+  const instance = [['iFrom', 3], ['iHang', 3], ['iColour', 4], ['iSeed', 4], ['iWhen', 3]]
+
+  function warm() {
+    if (gl) return true
+    gl = canvas.getContext('webgl2', { antialias: true, powerPreference: 'high-performance' })
+    if (!gl) return false
+    const mine = canvas
+    canvas.addEventListener('webglcontextlost', () => { if (mine === canvas) rest() })
+    program = gl.createProgram()
+    for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+      const shader = gl.createShader(type)
+      gl.shaderSource(shader, source)
+      gl.compileShader(shader)
+      gl.attachShader(program, shader)
+    }
+    const slots = ['aPos', 'aNor', ...instance.map(([name]) => name)]
+    slots.forEach((name, i) => gl.bindAttribLocation(program, i, name))
+    gl.linkProgram(program)
+    return true
+  }
+  // Gives the context back. What still hangs in the air is drawn again by wake().
+  function rest() {
+    if (!gl) return
+    cancelAnimationFrame(frame)
+    frame = 0
+    const old = canvas, held = gl
+    canvas = old.cloneNode()
+    gl = uniform = null
+    old.replaceWith(canvas)
+    held.getExtension('WEBGL_lose_context')?.loseContext()
+  }
 
   function prepare() {
-    if (uniform || lost) return !lost
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) { console.error(gl.getProgramInfoLog(program)); lost = true; return false }
+    if (!warm()) return false
+    if (uniform) return true
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) { if (!gl.isContextLost()) console.error(gl.getProgramInfoLog(program)); return false }
     uniform = Object.fromEntries(['uSize', 'uEye', 'uMiddle', 'uTime', 'uUnit', 'uBlast'].map(n => [n, gl.getUniformLocation(program, n)]))
     gl.useProgram(program)
     gl.enable(gl.DEPTH_TEST)
@@ -132,7 +142,7 @@ export function createCubes(canvas, boxes) {
     let offset = 0
     instance.forEach(([, size], i) => {
       gl.enableVertexAttribArray(i + 2)
-      gl.vertexAttribPointer(i + 2, size, gl.FLOAT, false, 64, offset)
+      gl.vertexAttribPointer(i + 2, size, gl.FLOAT, false, 68, offset)
       gl.vertexAttribDivisor(i + 2, 1)
       offset += size * 4
     })
@@ -148,7 +158,7 @@ export function createCubes(canvas, boxes) {
       const dx = Math.max(w.left - x, x - w.right), dy = Math.max(w.top - y, y - w.bottom)
       const edge = dx > 0 && dy > 0 ? Math.hypot(dx, dy) : Math.max(dx, dy)
       if (edge < unit * .1 || x < unit * -.2 || x > width + unit * .2 || y > height - unit * .8) continue
-      if (x < title.right + unit * .8 && x > title.left - unit * .8 && y < title.bottom + unit * .75) continue
+      if (x < title.right + unit * 1.25 && x > title.left - unit * 1.25 && y < title.bottom + unit) continue
       found++
       const z = Math.random() * 230 - 90
       let room = 1e9
@@ -186,7 +196,7 @@ export function createCubes(canvas, boxes) {
   }
   function tick() {
     frame = 0
-    if (lost) return
+    if (!uniform) return
     const now = clock()
     // Fewer pixels, never fewer frames.
     slow = last && now - last > .024 ? slow + 1 : 0
@@ -196,7 +206,7 @@ export function createCubes(canvas, boxes) {
     last = 0
     cubes = cubes.filter(c => c.when[1] === NEVER && c.when[2] === NEVER)
     if (cubes.length) { upload(); return draw(now) }
-    canvas.width = canvas.height = 1
+    rest()
   }
   function wake(seconds) {
     if (!cubes.length) return
@@ -204,16 +214,17 @@ export function createCubes(canvas, boxes) {
     upload()
     if (!frame) frame = requestAnimationFrame(tick)
   }
-  canvas.addEventListener('webglcontextlost', () => { lost = true; cancelAnimationFrame(frame); canvas.remove() })
-
   const usable = action => (...args) => { if (prepare()) action(...args) }
   return {
+    warm, rest,
+    // Back on screen: draw what was left hanging.
+    show() { if (cubes.length && !uniform && prepare()) wake(0) },
     // Throw `count` cubes out over `spread` seconds. `run` ties them to the cleanup that Undo or Empty Trash settles.
     launch: usable((count, colour, trash, run, spread) => {
       if (!cubes.length) measure()
       const start = clock()
       for (let i = 0; i < count; i++) {
-        const cube = { run, trash, colour: linear(paint[colour]), seed: Array.from({ length: 4 }, Math.random), when: [start + spread * i / count, NEVER, NEVER] }
+        const cube = { run, trash, colour: paint(colours[colour]), seed: Array.from({ length: 4 }, Math.random), when: [start + spread * i / count, NEVER, NEVER] }
         place(cube, cubes)
         cubes.push(cube)
       }
@@ -236,11 +247,11 @@ export function createCubes(canvas, boxes) {
       wake(RETURN + .3)
     }),
     // The page was laid out again: find new places for what is hanging.
-    resize: usable(() => {
-      if (!cubes.length) return
+    resize() {
+      if (!cubes.length || !prepare()) return
       measure()
       cubes.forEach((cube, i) => place(cube, cubes.slice(0, i)))
       wake(0)
-    })
+    }
   }
 }

@@ -407,11 +407,7 @@ export function start(mac) {
   showPlan()
   mac.inert = false
 
-  // Compile the effects while the window is still off the screen.
-  const canvas = $('.burst', section)
-  light = createLight($('.light'))
-  light?.ready()
-  cubes = createCubes(canvas, () => {
+  cubes = createCubes($('.burst', section), () => {
     const box = section.getBoundingClientRect()
     const inside = el => { const r = el.getBoundingClientRect(); return { left: r.left - box.left, right: r.right - box.left, top: r.top - box.top, bottom: r.bottom - box.top } }
     const words = document.createRange()
@@ -421,6 +417,13 @@ export function start(mac) {
     // A phone shows the top of a long window, so the cubes stay there.
     return { width: section.clientWidth, height: Math.min(section.clientHeight, win.top + 1100), title: inside(words), window: win, middle: [section.clientWidth / 2, (art.top + art.bottom) / 2] }
   })
+  // The effects are compiled while the window is still off the screen, the cubes at the first touch. Both give their
+  // WebGL contexts back once the window is well out of view.
+  light = createLight($('.light'))
+  new IntersectionObserver(([entry]) => {
+    if (entry.isIntersecting) { light.ready(); cubes.show() } else if (!busy) { light.rest(); cubes.rest() }
+  }, { rootMargin: '30% 0px' }).observe(section)
+  for (const event of ['pointerenter', 'pointerdown', 'focusin']) mac.addEventListener(event, () => { if (!still.matches) cubes.warm() }, { passive: true })
   let width = innerWidth
   new ResizeObserver(() => { if (width !== innerWidth) { width = innerWidth; cubes?.resize() } }).observe(section)
 }
