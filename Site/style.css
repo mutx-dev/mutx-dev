@@ -151,79 +151,23 @@ h1 { font-size: min(14.2vw, 9.4svh); margin-top: 4px; }
 .nuke, .result button { border-radius: 13px; padding: 0 14px; font-weight: 700; font-size: 16px; letter-spacing: -.02em; white-space: nowrap; }
 .nuke, .empty, .again { background: var(--orange); color: var(--ink); }
 .nuke { min-width: 142px; }
-.nuke:active, .result button:active, .run:active, .download:active { transform: scale(.97); }
+.nuke:active, .result button:active, .download:active { transform: scale(.97); }
 .undo { background: #35373a; }
 .result p { flex: 1; align-self: center; padding-left: 6px; font-size: 16px; line-height: 1.2; font-weight: 600; }
 
-/* Fates */
+/* Below the story. The other sections are in lower.css. */
 section:not(.story) { padding: clamp(80px, 11vw, 168px) max(var(--gutter), 50vw - 640px); }
 section > h2 { font-size: clamp(48px, 8.4vw, 124px); }
-.fate { background: var(--ground); overflow: hidden; }
-.fates { display: grid; gap: 28px; margin-top: 28px; }
-.fates article { display: grid; grid-template-columns: 116px 1fr; column-gap: 12px; align-items: center; }
-.fates img { grid-row: 1 / 3; width: 150px; height: auto; margin: -8px -17px; }
-.fates h3 { align-self: end; font-size: 29px; }
-.fates p { align-self: start; margin-top: 8px; line-height: 1.35; }
 
 /* App: the window runs off the bottom of the section. */
 .window { background: #1c4fe0; color: #fff; overflow: hidden; }
 section.window { padding-bottom: 0; }
 .window img { width: 100%; height: auto; margin: clamp(36px, 5vw, 80px) 0 -6%; }
 
-/* Speed */
-.speed { background: var(--ink); color: #fff; }
-.speed :focus-visible { outline-color: #fff; }
-.race { display: grid; gap: 28px; margin-top: 48px; }
-.lane p { display: flex; justify-content: space-between; font-size: clamp(22px, 2.6vw, 34px); font-weight: 600; letter-spacing: -.03em; }
-.cubes { display: grid; grid-template-columns: repeat(16, 1fr); margin: 10px -2px 0; }
-.cubes i { aspect-ratio: 1; background: url(cube-small.webp) center / 100% no-repeat; }
-.under { display: grid; gap: 22px; margin-top: 40px; }
-.under p { max-width: 52ch; }
-.run { justify-self: start; min-height: 52px; padding: 0 24px; border-radius: 14px; background: var(--orange); color: var(--ink); font-weight: 700; }
-
-/* More */
-.more { background: #eceded; }
-.more dl { margin-top: 40px; border-top: 2px solid var(--ink); }
-.more dl div { display: grid; gap: 4px; padding: 18px 0 20px; border-bottom: 2px solid var(--ink); }
-.more dt { font-size: clamp(26px, 3vw, 40px); font-weight: 700; font-stretch: 112%; letter-spacing: -.04em; line-height: 1.05; }
-.more dd { font-size: clamp(18px, 1.7vw, 23px); line-height: 1.35; }
-
-/* End */
-.end { position: relative; overflow: hidden; background: var(--orange); }
-section.end { padding-bottom: 20px; }
-.end > h2 { font-size: min(15.4vw, 252px); font-weight: 800; letter-spacing: -.06em; line-height: .84; white-space: nowrap; }
-.end > img { width: min(116vw, 560px); height: auto; margin: -24px auto -20px 50%; transform: translateX(-50%); }
-.take { position: relative; display: grid; gap: 18px; justify-items: start; }
-.take p { max-width: 34ch; font-weight: 500; }
-.install { display: flex; align-items: center; width: 100%; max-width: 560px; min-height: 60px; padding: 6px 6px 6px 18px; border-radius: 14px; background: #fff; }
-.install code { flex: 1; min-width: 0; font-size: 15px; line-height: 1.35; }
-.install span:not(.sr) { white-space: nowrap; }
-.install button { align-self: stretch; min-width: 78px; min-height: 48px; border-radius: 10px; background: var(--ink); color: #fff; font-weight: 650; font-size: 16px; }
-footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 32px; margin-top: 72px; padding-top: 12px; border-top: 2px solid var(--ink); font-size: 16px; font-weight: 500; }
-footer nav { display: flex; flex-wrap: wrap; gap: 0 22px; }
-footer a { display: flex; align-items: center; min-height: 44px; text-decoration: none; }
-
-@media (max-width: 379px) {
-  .install { padding-left: 14px; }
-  .install code { font-size: 13px; }
-  .install button { min-width: 68px; }
-}
-
 @media (hover: hover) {
-  footer a:hover, header nav a:hover { text-decoration: underline; }
+  header nav a:hover { text-decoration: underline; }
   .download:hover { background: #000; }
-  .nuke:hover, .empty:hover, .again:hover, .run:hover { background: #ff6a26; }
-}
-
-@media (min-width: 640px) {
-  .fates { grid-template-columns: repeat(3, 1fr); margin-top: 24px; gap: 0 32px; }
-  .fates article { display: block; }
-  .fates img { width: 122%; margin: 0 0 -4% -15%; }
-  .fates h3 { font-size: clamp(28px, 3.3vw, 46px); }
-  .fates p { margin-top: 14px; max-width: 30ch; }
-  .cubes { grid-template-columns: repeat(24, 1fr); }
-  .more dl div { grid-template-columns: 5fr 7fr; align-items: baseline; gap: 24px; }
-  footer { flex-wrap: nowrap; }
+  .nuke:hover, .empty:hover, .again:hover { background: #ff6a26; }
 }
 
 @media (min-width: 900px) {
@@ -262,16 +206,6 @@ footer a { display: flex; align-items: center; min-height: 44px; text-decoration
   .step .room p { bottom: auto; top: 0; left: calc(2 * var(--gutter) + 4vw + var(--room) - 100vw); width: max-content; font-size: clamp(22px, 2.1vw, 36px); line-height: 1.2; font-weight: 600; letter-spacing: -.02em; }
   .dock { width: 440px; margin: -124px 0 28px var(--gutter); bottom: 28px; }
   section:not(.story) { padding-inline: max(var(--gutter), 50vw - 864px); }
-  .under { grid-template-columns: auto 1fr; align-items: center; gap: 40px; }
-  .race { margin-top: 72px; gap: 40px; }
-  .more { display: grid; grid-template-columns: 5fr 7fr; gap: 48px; }
-  .more > h2 { font-size: clamp(56px, 5.6vw, 92px); }
-  .more dl { margin-top: 0; }
-  .end { min-height: 100svh; display: grid; grid-template-rows: auto 1fr auto; }
-  .end > img { position: absolute; right: max(0px, 50vw - 880px); bottom: 76px; width: min(38vw, 56svh); margin: 0; transform: none; }
-  .take { align-self: end; margin-top: 60px; }
-  .install code { font-size: 16px; }
-  footer { position: relative; }
 }
 @media (min-width: 900px) and (max-width: 1199px) {
   .story { --room: min(45vw, 100svh - 130px); }
