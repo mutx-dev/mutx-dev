@@ -1,368 +1,396 @@
-const install = document.querySelector('.install')
+import { buildDisk, buildFrame, levels, FREE } from './disk.js'
+import { createRenderer, rest } from './cube.js'
+
+const find = selector => document.querySelector(selector)
+const still = matchMedia('(prefers-reduced-motion: reduce)')
+const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x))
+const mix = (a, b, t) => a + (b - a) * t
+const ease = t => t * t * t * (t * (t * 6 - 15) + 10)
+// 0 before a, 1 after b, smooth between.
+const ramp = (x, a, b) => ease(clamp((x - a) / (b - a)))
+const linear = (x, a, b) => clamp((x - a) / (b - a))
+const gb = n => (n >= 100 && Math.abs(n - Math.round(n)) < .15 && n > 400 ? Math.round(n) : n.toFixed(1)) + ' GB'
+
+const story = find('.story')
+const stage = find('.stage')
+const stillImage = find('.still')
+
+/* ---- The story: a pose for every scroll position. u is 0 at the hero, then 1 to 4 for each step. ---- */
+
+function track(u, ...stops) {
+  let value = stops[0][1]
+  for (let i = 1; i < stops.length; i++) value = mix(value, stops[i][1], ramp(u, stops[i - 1][0], stops[i][0]))
+  return value
+}
+
+function storyPose(u) {
+  const blast = .5 * linear(u, 2.4, 3) + .5 * linear(u, 3.05, 3.7)
+  return {
+    out1: linear(u, .3, .95),
+    out2: linear(u, 1.3, 1.95),
+    gone1: blast, gone2: blast, trash2: blast, trash3: blast,
+    lit1: 1,
+    lit2: 1 - ramp(u, .2, .6) + ramp(u, 1.1, 1.5),
+    lit3: 1 - ramp(u, .2, .6) + ramp(u, 2, 2.35),
+    shock: .07 * ramp(u, 2.42, 2.65) * (1 - ramp(u, 3.6, 3.95)),
+    settle: linear(u, 3.2, 3.85),
+    yaw: track(u, [0, rest.yaw], [1, -.74], [2, -.6], [3, -.66], [3.9, 0]),
+    pitch: track(u, [0, rest.pitch], [1, .3], [2, .32], [3, .34], [3.9, .05]),
+    zoom: track(u, [0, 1], [1, .92], [2, .92], [3, .7], [3.9, 1])
+  }
+}
+
+/* ---- The Nuke button: tracks of [time, value] over the same pose. ---- */
+
+const sample = (stops, t) => {
+  if (t <= stops[0][0]) return stops[0][1]
+  for (let i = 1; i < stops.length; i++) {
+    const [[a, from], [b, to, curve = ease]] = [stops[i - 1], stops[i]]
+    if (t < b) return mix(from, to, curve((t - a) / (b - a)))
+  }
+  return stops.at(-1)[1]
+}
+const flat = t => t
+const front = { yaw: -.66, pitch: .33 }
+
+// Each returns { tracks, length, count }: count is when the free space counter runs.
+function nukeTracks(level, from) {
+  // Rebuild the block first if the story has already taken it apart.
+  const apart = from.out1 + from.gone1 + from.trash3 + from.settle > .001
+  const a = apart ? .8 : 0
+  const to = (key, ...stops) => [[0, from[key]], [a || .001, key.startsWith('lit') ? 1 : 0], ...stops]
+  const b = a + (level === 1 ? .5 : .62)
+  const gone = [[b, 0], [b + 1.7, 1, flat]]
+  const held = [[b, 0], [b + .85, .5, flat]]
+  const tracks = {
+    out1: to('out1', [a + .6, 1, flat]),
+    out2: to('out2', ...(level > 1 ? [[a + .1, 0], [a + .7, 1, flat]] : [])),
+    gone1: to('gone1', ...gone),
+    gone2: to('gone2', ...(level > 1 ? gone : [])),
+    trash2: to('trash2', ...(level > 1 ? held : [])),
+    trash3: to('trash3', ...(level > 2 ? held : [])),
+    settle: to('settle'),
+    shock: to('shock', [b, 0], [b + .18, level === 3 ? .1 : .035], [b + 1.3, level === 3 ? .02 : 0]),
+    lit1: to('lit1'), lit2: to('lit2'), lit3: to('lit3'),
+    yaw: [[0, from.yaw], [a || .7, front.yaw]],
+    pitch: [[0, from.pitch], [a || .7, front.pitch]],
+    zoom: [[0, from.zoom], [a + .7, level === 3 ? .7 : .92]]
+  }
+  return { tracks, length: b + 1.75, count: [b, b + 1.1] }
+}
+const hold = from => Object.fromEntries(Object.entries(from).map(([key, value]) => [key, [[0, value]]]))
+
+function emptyTracks(level, from) {
+  const tracks = { ...hold(from), trash2: [[0, from.trash2], [.9, level > 1 ? 1 : 0, flat]], trash3: [[0, from.trash3], [.9, level > 2 ? 1 : 0, flat]] }
+  if (level > 2) Object.assign(tracks, {
+    settle: [[.45, 0], [1.75, 1, flat]],
+    shock: [[0, from.shock], [.6, .1], [1.2, .1], [1.9, 0]],
+    zoom: [[0, from.zoom], [1.9, 1]]
+  })
+  return { tracks, length: level > 2 ? 1.9 : .9, count: [.1, .9] }
+}
+const undoTracks = from => ({
+  tracks: { ...hold(from), trash2: [[0, from.trash2], [.85, 0, flat]], trash3: [[0, from.trash3], [.85, 0, flat]], out2: [[.6, from.out2], [1.15, 0, flat]], shock: [[0, from.shock], [.9, 0]], zoom: [[0, from.zoom], [1.1, .95]] },
+  length: 1.15, count: [0, .1]
+})
+function resetTracks(from) {
+  const calm = { out1: 0, out2: 0, gone1: 0, gone2: 0, trash2: 0, trash3: 0, settle: 0, shock: 0 }
+  const tracks = hold(from)
+  for (const key in calm) tracks[key] = [[0, from[key]], [1, calm[key]]]
+  tracks.zoom = [[0, from.zoom], [1, 1]]
+  return { tracks, length: 1, count: [0, .8] }
+}
+
+/* ---- Layout: read the boxes CSS lays out, only when the size changes. ---- */
+
+const steps = [...document.querySelectorAll('.step')]
+let layout
+function measure() {
+  const square = el => ({ x: el.offsetLeft + el.offsetWidth / 2, y: el.offsetTop + el.offsetHeight / 2, side: el.offsetWidth })
+  const room = find('.room')
+  const roomTop = parseFloat(getComputedStyle(room).top)
+  const side = room.offsetWidth / .527
+  const view = find('.view canvas')
+  layout = {
+    width: view.offsetWidth, height: view.offsetHeight, screen: stage.offsetHeight,
+    hero: square(stillImage),
+    spot: square(find('.spot')),
+    room: { x: room.offsetLeft + room.offsetWidth / 2, y: roomTop + room.offsetHeight / 2 + side * .0066, side },
+    top: story.getBoundingClientRect().top + scrollY,
+    // Where each step's text comes to rest under the stage.
+    stops: steps.map(step => step.offsetTop + parseFloat(getComputedStyle(step).paddingTop) - parseFloat(getComputedStyle(step.firstElementChild).top))
+  }
+}
+function scrollProgress() {
+  const y = scrollY - layout.top
+  const H = layout.screen
+  let u = 0
+  layout.stops.forEach((stop, i) => { u += linear(y, Math.max(0, stop - H * .86), stop + H * (i === 3 ? .12 : i === 2 ? .3 : .06)) })
+  return u
+}
+function place(u) {
+  const { hero, spot, room } = layout
+  const a = ramp(u, 0, .9), b = ramp(u, 3.25, 3.9)
+  const at = key => mix(mix(hero[key], spot[key], a), room[key], b)
+  return { width: layout.width, height: layout.height, x: at('x'), y: at('y'), side: at('side') }
+}
+
+/* ---- One loop. It draws while something moves and stops when nothing does. ---- */
+
+const dock = find('.dock')
+const pick = find('.pick')
+const result = find('.result')
+const message = result.querySelector('p')
+const freeLabel = find('.free')
+let renderer = null
+let visible = true
+let u = 0
+let frame = 0
+let last = 0
+let demo = null       // { tracks, length, count, start, free: [from, to], at }
+let back = null       // { from, start } while returning to the story
+let turn = 0, spin = 0, held = false
+let sharp = Math.min(devicePixelRatio || 1, 2)
+let slow = 0
+let shown = { ...rest }
+let free = FREE
+
+function wake() {
+  if (!frame && visible && !document.hidden && layout) { last = 0; frame = requestAnimationFrame(tick) }
+}
+
+function tick(now) {
+  frame = 0
+  const dt = last ? Math.min(.05, (now - last) / 1000) : 1 / 120
+  // A phone that cannot keep up gets fewer pixels instead of fewer frames.
+  if (last && renderer && now - last > 24) slow++; else slow = Math.max(0, slow - .5)
+  if (slow > 24 && sharp > 1) { sharp = Math.max(1, sharp - .5); slow = 0 }
+  last = now
+
+  const goal = still.matches ? Math.round(scrollProgress()) : scrollProgress()
+  let busy = false
+  if (still.matches || Math.abs(goal - u) < .0004) u = goal
+  else { u += (goal - u) * (1 - Math.exp(-dt / .055)); busy = true }
+
+  if (!held && spin) {
+    turn += spin * dt
+    spin *= Math.exp(-dt / .32)
+    if (Math.abs(spin) < .01) spin = 0
+    else busy = true
+  }
+
+  const pose = storyPose(u)
+  if (demo) {
+    if (Math.abs(scrollY - demo.at) > layout.screen * .35) release(now)
+    else {
+      const t = still.matches ? demo.length : (now - demo.start) / 1000
+      for (const key in demo.tracks) pose[key] = sample(demo.tracks[key], t)
+      free = mix(...demo.free, 1 - (1 - linear(t, ...demo.count)) ** 3)
+      showFree()
+      if (t < demo.length) busy = true
+    }
+  }
+  if (!demo) {
+    free = FREE + total(3) * linear(u, 3.02, 3.6)
+    showFree()
+  }
+  if (back) {
+    const t = still.matches ? 1 : (now - back.start) / 650
+    if (t >= 1) back = null
+    else { for (const key in pose) pose[key] = mix(back.from[key], pose[key], ease(t)); busy = true }
+  }
+  shown = pose
+
+  if (renderer) {
+    const facing = demo ? 1 : 1 - ramp(u, 3.2, 3.8)
+    renderer.draw({ ...pose, yaw: pose.yaw + turn * facing }, place(u), sharp)
+    if (!story.classList.contains('live')) story.classList.add('live')
+  } else {
+    // Without WebGL the stills stand in for the story.
+    const wanted = pose.settle > .5 || pose.trash3 > .4 ? 'disk-free.webp' : ''
+    if (wanted !== (stillImage.dataset.now || '')) {
+      stillImage.dataset.now = wanted
+      if (wanted) { stillImage.srcset = ''; stillImage.src = wanted } else { stillImage.srcset = 'disk-900.webp 900w, disk-1500.webp 1500w' }
+    }
+  }
+  follow()
+  if (busy) frame = requestAnimationFrame(tick)
+  else last = 0
+}
+
+/* ---- Dock ---- */
+
+let chosen = false
+let lastFree = ''
+const picked = () => Number(pick.elements.level.value)
+const showFree = () => { const text = gb(free); if (text !== lastFree) freeLabel.textContent = lastFree = text }
+const total = level => levels[level - 1].gone + levels[level - 1].trash
+const showPick = () => { pick.querySelector('.nuke span').textContent = gb(total(picked())) }
+
+// Until someone picks a level, the dock follows the story.
+function follow() {
+  if (chosen || demo) return
+  const level = clamp(Math.round(u), 1, 3)
+  if (level !== picked()) { pick.elements.level.value = level; showPick() }
+}
+function say(text, ...buttons) {
+  pick.hidden = true
+  result.hidden = false
+  message.textContent = text
+  for (const name of ['undo', 'empty', 'again']) result.querySelector('.' + name).hidden = !buttons.includes(name)
+}
+function play(make, level, to) {
+  demo = { ...make, level, start: performance.now(), at: scrollY, free: [free, to] }
+  back = null
+  wake()
+}
+function release(now) {
+  back = { from: shown, start: now }
+  demo = null
+  pick.hidden = false
+  result.hidden = true
+}
+pick.addEventListener('change', () => { chosen = true; showPick() })
+pick.addEventListener('submit', event => {
+  event.preventDefault()
+  const level = picked(), { gone, trash } = levels[level - 1]
+  free = FREE
+  play(nukeTracks(level, shown), level, FREE + gone)
+  say(gb(gone) + ' freed.' + (trash ? ' ' + gb(trash) + ' in Trash.' : ''), ...(trash ? ['undo', 'empty'] : ['again']))
+  result.querySelector(trash ? '.empty' : '.again').focus({ preventScroll: true })
+})
+result.addEventListener('click', event => {
+  if (!demo || event.target.localName !== 'button') return
+  const { level } = demo, { gone, trash } = levels[level - 1]
+  if (event.target.className === 'empty') {
+    play(emptyTracks(level, shown), level, FREE + gone + trash)
+    say(gb(gone + trash) + ' freed.', 'again')
+  } else if (event.target.className === 'undo') {
+    play(undoTracks(shown), level, FREE + gone)
+    say(gb(trash) + ' put back.', 'again')
+  } else {
+    play(resetTracks(shown), level, FREE)
+    const { start, length } = demo
+    setTimeout(() => { if (demo?.start === start) { release(performance.now()); wake() } }, still.matches ? 0 : length * 1000)
+    pick.hidden = false
+    result.hidden = true
+    pick.querySelector('.nuke').focus({ preventScroll: true })
+    return
+  }
+  result.querySelector('.again').focus({ preventScroll: true })
+})
+
+/* ---- Turning the block. Vertical touches still scroll the page (touch-action: pan-y). ---- */
+
+let grabbed = null
+story.addEventListener('pointerdown', event => {
+  if (event.button || !renderer || event.target.closest('a, button, .dock')) return
+  grabbed = { id: event.pointerId, x: event.clientX, time: event.timeStamp }
+  spin = 0
+})
+addEventListener('pointermove', event => {
+  if (grabbed?.id !== event.pointerId) return
+  const dx = event.clientX - grabbed.x
+  const dt = Math.max(1, event.timeStamp - grabbed.time) / 1000
+  if (!held && Math.abs(dx) < 4) return
+  if (!held) story.classList.add('held')
+  held = true
+  const angle = dx / Math.min(innerWidth, 900) * 2.8
+  turn += angle
+  spin = mix(spin, clamp(angle / dt, -6, 6), .5)
+  grabbed = { id: event.pointerId, x: event.clientX, time: event.timeStamp }
+  wake()
+})
+const drop = event => {
+  if (grabbed?.id !== event.pointerId) return
+  if (still.matches || event.timeStamp - grabbed.time > 80) spin = 0
+  grabbed = null
+  held = false
+  story.classList.remove('held')
+  wake()
+}
+addEventListener('pointerup', drop)
+addEventListener('pointercancel', drop)
+
+/* ---- Start ---- */
+
+measure()
+u = scrollProgress()
+dock.hidden = false
+showPick()
+wake()
+addEventListener('scroll', wake, { passive: true })
+document.addEventListener('visibilitychange', wake)
+addEventListener('pageshow', wake)
+still.addEventListener('change', wake)
+new ResizeObserver(() => { measure(); wake() }).observe(story)
+new ResizeObserver(() => { measure(); wake() }).observe(find('.view canvas'))
+new IntersectionObserver(([entry]) => { visible = entry.isIntersecting; wake() }).observe(story)
+
+async function start() {
+  const canvas = find('.view canvas')
+  try { renderer = await createRenderer(canvas, [...buildDisk(), ...buildFrame()]) } catch { renderer = null }
+  wake()
+}
+find('.view canvas').addEventListener('webglcontextlost', event => {
+  event.preventDefault()
+  renderer = null
+  story.classList.remove('live')
+  wake()
+})
+find('.view canvas').addEventListener('webglcontextrestored', start)
+start()
+
+/* ---- 48 worktrees, in the time it really took ---- */
+
+const lanes = [...document.querySelectorAll('.lane')]
+for (const lane of lanes) for (let i = 0; i < 48; i++) lane.querySelector('.cubes').append(document.createElement('i'))
+const run = find('.run')
+if (Element.prototype.animate) {
+  run.hidden = false
+  run.addEventListener('click', () => {
+    run.disabled = true
+    const start = performance.now()
+    const clocks = lanes.map(lane => ({ label: lane.querySelector('span'), time: Number(lane.dataset.seconds) }))
+    for (const lane of lanes) {
+      const time = Number(lane.dataset.seconds) * 1000
+      lane.querySelectorAll('i').forEach((cube, i) => {
+        cube.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: still.matches ? 'none' : 'translateY(-45%) scale(.5)' }],
+          { duration: 180, delay: Math.max(0, time * (i + 1) / 48 - 180), easing: 'ease-in', fill: 'forwards' })
+      })
+    }
+    const count = now => {
+      const t = Math.max(0, now - start) / 1000
+      for (const clock of clocks) clock.label.textContent = Math.min(t, clock.time).toFixed(1) + ' s'
+      if (t < 10.9) return requestAnimationFrame(count)
+      setTimeout(() => {
+        lanes.forEach(lane => lane.querySelectorAll('i').forEach(cube => cube.getAnimations().forEach(a => a.cancel())))
+        run.disabled = false
+      }, 900)
+    }
+    requestAnimationFrame(count)
+  })
+}
+
+/* ---- Copy ---- */
+
+const install = find('.install')
 const copy = install.querySelector('button')
 if (navigator.clipboard) {
   copy.hidden = false
   let timer
   copy.addEventListener('click', async () => {
-    const command = document.querySelector('#brew')
+    const command = find('#brew')
     const status = install.querySelector('[role=status]')
     clearTimeout(timer)
     try {
       await navigator.clipboard.writeText(command.textContent)
-      copy.classList.add('done')
+      copy.textContent = 'Copied'
       status.textContent = 'Copied'
     } catch {
-      const selection = window.getSelection()
-      selection.selectAllChildren(command)
+      getSelection().selectAllChildren(command)
       status.textContent = 'Command selected. Use Copy to continue.'
     }
-    timer = setTimeout(() => {
-      copy.classList.remove('done')
-      status.textContent = ''
-    }, 2000)
+    timer = setTimeout(() => { copy.textContent = 'Copy'; status.textContent = '' }, 2000)
   })
 }
-
-const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)')
-
-function horizon() {
-  const art = document.querySelector('.horizon')
-  const canvas = art.querySelector('canvas')
-  const toggle = document.querySelector('.motion')
-  // Leave the network and GPU to the still and the page until everything else has loaded.
-  const loaded = document.readyState === 'complete' ? Promise.resolve() : new Promise(done => addEventListener('load', done, { once: true }))
-  let hole
-  let paused = false
-  let visible = false
-
-  const still = () => reduceMotion.matches || navigator.connection?.saveData
-  const wanted = () => !still() && !paused && visible && !document.hidden
-
-  async function update() {
-    toggle.hidden = still() || hole === null
-    if (hole === null) return
-    if (!wanted()) return hole?.pause?.()
-    hole ??= loaded.then(() => import('/horizon.js')).then(({ blackHole }) =>
-      blackHole(canvas, { onReady: () => art.classList.add('live') }))
-    const ready = await hole
-    if (!ready) {
-      // No WebGL 2 with float targets: keep the still.
-      hole = null
-      toggle.hidden = true
-      return
-    }
-    hole = ready
-    if (wanted()) ready.play()
-    else ready.pause()
-  }
-  function showState() {
-    toggle.classList.toggle('paused', paused)
-    toggle.setAttribute('aria-label', paused ? 'Play animation' : 'Pause animation')
-  }
-  canvas.addEventListener('horizonlost', () => art.classList.remove('live'))
-  toggle.addEventListener('click', () => {
-    paused = !paused
-    showState()
-    update()
-  })
-  document.addEventListener('visibilitychange', update)
-  reduceMotion.addEventListener('change', update)
-  new IntersectionObserver(([entry]) => {
-    visible = entry.isIntersecting
-    update()
-  }).observe(art)
-}
-
-const easing = 'cubic-bezier(.2,.8,.2,1)'
-function reveal(element, distance = 12, delay = 0) {
-  if (reduceMotion.matches || !element.animate) return
-  element.animate([
-    { opacity: 0, transform: 'translateY(' + distance + 'px)' },
-    { opacity: 1, transform: 'translateY(0)' }
-  ], { duration: 540, delay, easing, fill: 'backwards' })
-}
-
-// Match the SwiftUI Vortex in NukeDial.swift. Only draw frames during a transition.
-function drawDial(ctx, power) {
-  const tau = 2 * Math.PI
-  const energy = (power - 1) / 2
-  const turn = .29 + energy * .88
-  const radius = ctx.canvas.width / 2
-  const point = (angle, r) => [Math.cos(angle) * r, Math.sin(angle) * r]
-  ctx.setTransform(radius, 0, 0, radius, radius, radius)
-  ctx.clearRect(-1, -1, 2, 2)
-  const halo = ctx.createRadialGradient(0, 0, .35, 0, 0, 1)
-  halo.addColorStop(0, '#fe4a0200')
-  halo.addColorStop(.58, 'rgba(254,74,2,' + (.13 + energy * .12) + ')')
-  halo.addColorStop(1, '#fe4a0200')
-  ctx.fillStyle = halo
-  ctx.fillRect(-1, -1, 2, 2)
-  for (let i = 0; i < 120; i++) {
-    const angle = tau * i / 120
-    const major = i % 10 === 0
-    ctx.strokeStyle = major ? '#ffffff75' : '#ffffff36'
-    ctx.lineWidth = major ? .0065 : .0045
-    ctx.beginPath()
-    ctx.moveTo(...point(angle, major ? .959 : .977))
-    ctx.lineTo(...point(angle, .994))
-    ctx.stroke()
-  }
-  const step = tau / 156
-  for (let i = 0; i < 156; i++) {
-    const a = i * step
-    const angle = a + energy * 1.65
-    const ripple = Math.cos(4 * a + power * 1.08) * (1 - energy) + Math.cos(3 * a + power * .8) * energy
-    const light = (Math.cos(2 * a - .47 + energy * 1.3) + 1) / 2
-    const outer = .85 + (.061 + energy * .027) * ripple + .01 * Math.sin(a * 6 + energy)
-    const inner = .658 - .095 * energy + (.022 + .014 * energy) * Math.sin(3 * a + power)
-    const end = angle + turn + .105 * ripple
-    const width = step * (.84 + energy * .1)
-    const begin = point(angle, inner)
-    const tip = point(end, outer)
-    const shade = ctx.createLinearGradient(...begin, ...tip)
-    shade.addColorStop(0, 'rgba(255,' + (97 - 56 * energy + 117 * light) + ',' + (17 + 61 * light) + ',' + (.64 + light * .36) + ')')
-    shade.addColorStop(.52, 'rgba(255,' + (66 - 54 * energy + 71 * light) + ',' + (10 + 18 * light) + ',.98)')
-    shade.addColorStop(1, 'rgba(255,' + (79 - 51 * energy) + ',4,' + (.29 + light * .69) + ')')
-    ctx.fillStyle = shade
-    ctx.beginPath()
-    ctx.moveTo(...begin)
-    ctx.bezierCurveTo(...point(angle + turn * .32, inner + .018), ...point(end - turn * .33, outer + .022), ...tip)
-    ctx.bezierCurveTo(...point(end - turn * .33 + width * 1.55, outer + .022),
-      ...point(angle + turn * .32 + width, inner + .018), ...point(angle + width * .72, inner))
-    ctx.closePath()
-    ctx.fill()
-  }
-}
-
-function vortex(canvas) {
-  const ctx = canvas.getContext('2d')
-  let frame
-  let power = 1
-  return level => {
-    cancelAnimationFrame(frame)
-    const from = power
-    const start = performance.now()
-    function step(time) {
-      const t = reduceMotion.matches ? 1 : Math.min(1, Math.max(0, (time - start) / 650))
-      power = from + (level - from) * (1 - (1 - t) ** 3)
-      drawDial(ctx, power)
-      if (t < 1) frame = requestAnimationFrame(step)
-    }
-    if (from === level) drawDial(ctx, level)
-    else step(start)
-  }
-}
-
-// Sample data in decimal GB, grouped like the app's categories. Like the app, only `trash` items go to the Trash.
-const sweep = [
-  { title: 'Linked worktrees', icon: 'branch', gb: 18.2, n: 34 },
-  { title: 'Abandoned agent worktrees', icon: 'branch', gb: 11.1, n: 21 },
-  { title: 'Xcode DerivedData', icon: 'cache', gb: 9.6, n: 12 },
-  { title: 'Landed agent worktrees', icon: 'branch', gb: 2.8, n: 9 },
-  { title: 'Download caches', icon: 'download', gb: 2.6, n: 7 },
-  { title: 'npx installs', icon: 'folder', gb: 1.9, n: 13 },
-  { title: 'Logs', icon: 'file', gb: .9, n: 40 }
-]
-const deep = [
-  ...sweep,
-  { title: 'Installed toolchains', icon: 'chip', gb: 15.1, n: 23 },
-  { title: 'Simulators', icon: 'phone', gb: 6.4, n: 8 },
-  { title: 'Docker images', icon: 'cube', gb: 4.2, n: 16 },
-  { title: 'Old screenshots', icon: 'image', gb: 3.5, n: 3895, trash: true },
-  { title: 'Xcode archives', icon: 'cache', gb: 2.3, n: 5, trash: true }
-]
-const levels = {
-  sweep: { name: 'Sweep', power: 1, title: 'Clear builds and clutter', detail: 'Caches, logs, build output and agent worktrees.', items: sweep },
-  deep: { name: 'Deep', power: 2, title: 'Clear developer tools', detail: 'Also simulators, Docker, toolchains, archives and old screenshots.', items: deep },
-  moab: {
-    name: 'MOAB', power: 3, title: 'Clear everything', detail: 'Also music, movies, downloads, apps, models, VMs and backups.',
-    items: [
-      ...deep,
-      { title: 'Music, movies and downloads', icon: 'film', gb: 69.2, n: 1638, trash: true },
-      { title: 'Virtual machine disks', icon: 'cube', gb: 27, n: 2, trash: true },
-      { title: 'Agent context folders', icon: 'context', gb: 22.4, n: 131, trash: true },
-      { title: 'Local AI models', icon: 'chip', gb: 18.6, n: 2, trash: true },
-      { title: 'Device backups', icon: 'phone', gb: 12.1, n: 2, trash: true },
-      { title: 'Large apps', icon: 'app', gb: 9.8, n: 6, trash: true }
-    ]
-  }
-}
-const size = gb => gb < 1 ? Math.round(gb * 1000) + ' MB' : (gb >= 100 ? gb.toFixed(0) : gb.toFixed(1)) + ' GB'
-const items = n => n.toLocaleString('en-US') + (n === 1 ? ' item' : ' items')
-const icon = id => '<svg aria-hidden="true"><use href="#' + id + '"/></svg>'
-
-function cleanupDemo(app) {
-  const find = selector => app.querySelector(selector)
-  const dial = vortex(find('canvas'))
-  const effect = find('.effect')
-  const primary = find('.demo-actions .primary')
-  const secondary = find('.demo-actions .secondary')
-  const rows = find('.items')
-  const alert = find('.alert')
-  const status = find('.app [role=status]')
-  let free = 182.4
-  let level
-  let off
-  let open
-  let state
-
-  const chosen = () => level.items.filter(item => !off.has(item.title))
-  const sum = list => list.reduce((total, item) => total + item.gb, 0)
-  const count = list => list.reduce((total, item) => total + item.n, 0)
-  function showFree() { find('.free b').textContent = size(free) }
-
-  function showPlan(key) {
-    level = levels[key]
-    off = new Set()
-    open = false
-    state = 'plan'
-    find('#level-' + key).checked = true
-    effect.pause()
-    app.classList.remove('receipt', 'playing')
-    find('.levels').hidden = false
-    find('.description h3').textContent = level.title
-    find('.description p').textContent = level.detail
-    dial(level.power)
-    update()
-    reveal(find('.description'), 6)
-  }
-
-  function update() {
-    const list = chosen()
-    find('.reading strong').innerHTML = size(sum(list)).replace(' ', ' <small>') + '</small>'
-    find('.reading span').textContent = items(count(list))
-    primary.querySelector('use').setAttribute('href', '#bolt')
-    primary.querySelector('span').textContent = list.length ? 'Nuke ' + size(sum(list)) : 'Nothing selected'
-    primary.disabled = !list.length
-    secondary.hidden = true
-    find('.hint').textContent = level === levels.sweep
-      ? 'What you can rebuild or download again is deleted for good.'
-      : 'What you can rebuild or download again is deleted for good. The rest goes to the Trash.'
-    status.textContent = level.name + '. ' + size(sum(list)) + ' selected.'
-    showRows()
-  }
-
-  function showRows() {
-    const sorted = [...level.items].sort((a, b) => b.gb - a.gb)
-    const shown = open || sorted.length <= 7 ? sorted : sorted.slice(0, 6)
-    rows.replaceChildren()
-    shown.forEach((item, index) => {
-      const row = document.createElement('label')
-      row.className = 'item'
-      row.innerHTML = '<input type="checkbox" role="switch"' + (off.has(item.title) ? '' : ' checked') + '>' +
-        icon(item.icon) + '<span>' + item.title + ' <small>' + items(item.n) + '</small></span><b>' + size(item.gb) + '</b>'
-      row.querySelector('input').addEventListener('change', event => {
-        if (event.target.checked) off.delete(item.title)
-        else off.add(item.title)
-        update()
-      })
-      if (state === 'plan') reveal(row, 6, index * 30)
-      rows.append(row)
-    })
-    if (shown.length < sorted.length) {
-      const more = document.createElement('button')
-      more.type = 'button'
-      more.className = 'item more-rows'
-      const rest = sorted.slice(shown.length)
-      more.innerHTML = icon('list') + '<span>' + rest.length + ' more categories</span><b>' + size(sum(rest)) + '</b>'
-      more.addEventListener('click', () => { open = true; showRows() })
-      rows.append(more)
-    }
-  }
-
-  function nuke() {
-    const list = chosen()
-    if (alert.open) alert.close()
-    const trashed = list.filter(item => item.trash)
-    const moved = sum(trashed)
-    const deleted = sum(list) - moved
-    free += deleted
-    showFree()
-    find('.description h3').textContent = size(deleted || moved) + (deleted ? ' freed' : ' in Trash')
-    primary.dataset.moved = moved
-    if (moved) {
-      state = 'trash'
-      find('.description p').textContent = (deleted ? size(moved) + ' more is in Trash. ' : '') +
-        'Empty it to get that back now, or Undo to put it back.'
-      primary.querySelector('use').setAttribute('href', '#bolt')
-      primary.querySelector('span').textContent = 'Empty Trash'
-      secondary.hidden = false
-      secondary.textContent = 'Undo'
-      find('.hint').textContent = 'Only what this cleanup moved is deleted.'
-    } else finish('Gone for good. You can rebuild, download or check these out again.')
-    primary.disabled = false
-    status.textContent = find('.description h3').textContent + '.'
-    if (!reduceMotion.matches && !navigator.connection?.saveData) {
-      // Short clips of the app's Metal shader. The result never waits for playback.
-      effect.src = '/' + level.name.toLowerCase() + '-run.mp4'
-      effect.play().catch(() => app.classList.remove('playing'))
-    }
-    reveal(find('.description'))
-    primary.focus({ preventScroll: true })
-  }
-
-  function finish(detail) {
-    state = 'freed'
-    find('.description p').textContent = detail
-    primary.querySelector('use').setAttribute('href', '#reset')
-    primary.querySelector('span').textContent = 'Start over'
-    secondary.hidden = true
-    find('.hint').textContent = 'Sample data. This demo can’t see your Mac.'
-  }
-
-  function empty() {
-    free += Number(primary.dataset.moved)
-    showFree()
-    find('.description h3').textContent = size(sum(chosen())) + ' freed'
-    finish('Gone for good. ' + size(free) + ' free now.')
-    status.textContent = find('.description h3').textContent + '.'
-    reveal(find('.description'))
-  }
-
-  function ask() {
-    const list = chosen()
-    const personal = level === levels.moab ? sum(list.filter(item => ['film', 'app'].includes(item.icon))) : 0
-    const permanent = list.filter(item => ['Simulators', 'Docker images'].includes(item.title)).length
-    find('#alert-title').textContent = 'Nuke ' + size(sum(list)) + '?'
-    find('#alert-text').textContent = 'Anything in use or changed since the scan stays put.' +
-      (personal ? ' This includes ' + size(personal) + ' of your music, movies, downloads and apps.' : '') +
-      (permanent ? ' Simulators and Docker data can’t be put back.' : '') +
-      ' What you can rebuild or download again is deleted for good.' +
-      (list.some(item => item.trash) ? ' Put the rest back from History.' : '')
-    find('.alert .nuke').textContent = 'Nuke ' + items(count(list))
-    alert.showModal()
-    find('.alert .cancel').focus()
-  }
-
-  effect.addEventListener('playing', () => {
-    if (state !== 'plan' && !reduceMotion.matches) app.classList.add('playing')
-  })
-  effect.addEventListener('ended', () => app.classList.remove('playing'))
-  reduceMotion.addEventListener('change', () => {
-    effect.pause()
-    app.classList.remove('playing')
-  })
-  primary.addEventListener('click', () => {
-    if (state === 'plan') level === levels.sweep ? nuke() : ask()
-    else if (state === 'trash') empty()
-    else { free = 182.4; showFree(); showPlan(level.name.toLowerCase()) }
-  })
-  secondary.addEventListener('click', () => {
-    finish('Undo complete. What was in the Trash is back.')
-    status.textContent = 'Undo complete.'
-    primary.focus({ preventScroll: true })
-  })
-  find('.alert .nuke').addEventListener('click', nuke)
-  find('.alert .cancel').addEventListener('click', () => alert.close())
-  find('.levels').addEventListener('change', event => showPlan(event.target.value))
-  showFree()
-  showPlan('sweep')
-  app.hidden = false
-  document.querySelector('.try').hidden = false
-}
-
-const app = document.querySelector('.demo')
-if (app.querySelector('canvas').getContext('2d') && app.querySelector('dialog').showModal) cleanupDemo(app)
-// Content below the fold is never hidden and faded back in: a reveal that starts after the content is already on
-// screen makes it blink out while scrolling, worst on phones.
-if ('IntersectionObserver' in window) horizon()

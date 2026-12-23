@@ -48,4 +48,4 @@ open dist/debug/MUTX.app
 
 ## License
 
-MUTX for Mac is open source under the [Apache License 2.0](LICENSE). The site bundles [Geist](Site/fonts/LICENSE.txt) under the SIL Open Font License. See the [trademark policy](TRADEMARKS.md).
+MUTX for Mac is open source under the [Apache License 2.0](LICENSE). The site bundles a subset of [Mona Sans](Site/fonts/LICENSE.txt) under the SIL Open Font License. See the [trademark policy](TRADEMARKS.md).

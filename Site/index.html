@@ -3,11 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>MUTX for Mac — Storage and cleanup</title>
+  <title>MUTX for Mac: storage and cleanup</title>
   <meta name="description" content="One button clears builds, caches, agent worktrees and everything else filling your Mac. Free and open source.">
-  <meta name="theme-color" content="#030304">
-  <meta name="color-scheme" content="dark">
-  <meta property="og:title" content="MUTX for Mac — Storage and cleanup">
+  <meta name="theme-color" content="#c4c8ca">
+  <meta name="color-scheme" content="light">
+  <meta property="og:title" content="MUTX for Mac: storage and cleanup">
   <meta property="og:description" content="One button clears builds, caches, agent worktrees and everything else filling your Mac.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="MUTX">
@@ -20,10 +20,11 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image:alt" content="MUTX for Mac. Make room to build. Storage and cleanup for Mac.">
   <link rel="canonical" href="https://mutx.dev/">
-  <link rel="icon" href="/mark.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-  <link rel="preload" href="/fonts/Geist.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="preload" href="fonts/Sans.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="disk-900.webp" as="image" type="image/webp" imagesrcset="disk-900.webp 900w, disk-1500.webp 1500w" imagesizes="(max-width: 899px) 124vw, 74vw" fetchpriority="high">
+  <link rel="stylesheet" href="style.css">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -44,211 +45,164 @@
     "codeRepository": "https://github.com/mutx-dev/mutx-dev"
   }
   </script>
-  <script defer src="/site.js"></script>
+  <link rel="modulepreload" href="cube.js">
+  <link rel="modulepreload" href="disk.js">
+  <script type="module" src="./site.js"></script>
 </head>
 <body>
-  <svg aria-hidden="true" class="icons" xmlns="http://www.w3.org/2000/svg">
-    <symbol id="reset" viewBox="0 0 24 24"><path d="M4 10a8.2 8.2 0 1 1 1 7M4 4v6h6"/></symbol>
-    <symbol id="bolt" viewBox="0 0 24 24"><path fill="currentColor" d="M14 2 4.5 13.5h7l-1 8.5L20 10.5h-7z"/></symbol>
-    <symbol id="list" viewBox="0 0 24 24"><circle cx="5" cy="7" r="2"/><circle cx="5" cy="17" r="2"/><path d="M12 7h9m-9 10h9"/></symbol>
-    <symbol id="disk" viewBox="0 0 24 24"><path d="M2 14 5 5h14l3 9M6 17h1m3 0h1"/><rect x="2" y="13" width="20" height="8" rx="2"/></symbol>
-    <symbol id="cache" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="4" rx="1"/><path d="M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8M10 12h4"/></symbol>
-    <symbol id="file" viewBox="0 0 24 24"><path d="M5 3h10l4 4v14H5zM14 3v5h5M9 12h6m-6 4h6"/></symbol>
-    <symbol id="browser" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
-    <symbol id="folder" viewBox="0 0 24 24"><path d="M2 7a2 2 0 0 1 2-2h6l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2zM2 10h20"/></symbol>
-    <symbol id="branch" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.5"/><circle cx="6" cy="19" r="2.5"/><circle cx="18" cy="5" r="2.5"/><path d="M6 8v8m12-8c0 6-12 2-12 8"/></symbol>
-    <symbol id="tick" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
-    <symbol id="external" viewBox="0 0 16 16"><path d="M3 13 13 3M4 3h9v9"/></symbol>
-    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/></symbol>
-    <symbol id="film" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4m10 0h4M3 15h4m10 0h4"/></symbol>
-    <symbol id="cube" viewBox="0 0 24 24"><path d="m12 3 8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></symbol>
-    <symbol id="chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4"/></symbol>
-    <symbol id="phone" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18h2"/></symbol>
-    <symbol id="app" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="5"/><path d="M8 15.5 12 7l4 8.5M9.4 12.5h5.2"/></symbol>
-    <symbol id="image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m21 16-5-5-9 9"/></symbol>
-    <symbol id="context" viewBox="0 0 24 24"><path d="M4 6h16M4 12h10M4 18h7"/><circle cx="18" cy="16" r="3"/></symbol>
-    <symbol id="history" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8M3 3v5h5M12 7v5l3 2"/></symbol>
-  </svg>
-  <header class="wrap">
-    <a class="brand" href="/" aria-label="MUTX home"><img src="/wordmark.svg" width="121" height="29" alt="MUTX"></a>
-    <nav aria-label="Main"><a href="/docs">Guide</a>
-      <a href="https://github.com/mutx-dev/mutx-dev">GitHub <svg class="arrow" aria-hidden="true"><use href="#external"/></svg></a>
-    </nav>
-  </header>
   <main>
-    <section class="intro" aria-labelledby="headline">
-      <div class="art">
-        <div class="horizon">
-          <picture>
-            <source type="image/avif" srcset="/horizon-1920.avif 1920w, /horizon-2912.avif 2912w" sizes="(max-width: 440px) 695px, (max-width: 760px) 795px, (max-width: 940px) 940px, 100vw">
-            <img src="/horizon.webp" srcset="/horizon-1920.webp 1920w, /horizon.webp 2912w" sizes="(max-width: 440px) 695px, (max-width: 760px) 795px, (max-width: 940px) 940px, 100vw" width="2912" height="1040" alt="" fetchpriority="high">
-          </picture>
-          <canvas aria-hidden="true"></canvas>
+    <section class="story" aria-label="What is on your disk">
+      <div class="rail stage-rail"><div class="stage">
+        <img class="still" src="disk-900.webp" srcset="disk-900.webp 900w, disk-1500.webp 1500w" sizes="(max-width: 899px) 124vw, 74vw" width="1500" height="1500" alt="A sample 994 GB disk built from cubes, one for each gigabyte. Worktrees, caches, simulators, media and models stand out in colour." fetchpriority="high">
+        <div class="spot"></div>
+      </div></div>
+      <div class="rail mask-rail" aria-hidden="true"><div class="mask"></div></div>
+      <div class="rail view-rail" aria-hidden="true"><div class="view"><canvas></canvas></div></div>
+
+      <div class="hero">
+        <header>
+          <a class="brand" href="./" aria-label="MUTX home"><img src="wordmark-dark.svg" width="121" height="29" alt="MUTX"></a>
+          <nav aria-label="Main"><a href="/docs">Guide</a><a href="https://github.com/mutx-dev/mutx-dev">GitHub</a></nav>
+        </header>
+        <h1>Make room <br>to build.</h1>
+        <p class="pitch">Your agents leave worktrees, caches and builds all over your Mac. MUTX clears them with one button.</p>
+        <div class="get">
+          <a class="download" href="/download/macos">Download for Mac</a>
+          <p>Free. <a href="/download/macos/release-notes">v3.2.0</a><br>macOS 14+</p>
         </div>
-        <button type="button" class="motion" aria-label="Pause animation" hidden>
-          <svg aria-hidden="true" viewBox="0 0 24 24"><path class="pause" d="M8 5v14m8-14v14"/><path class="play" d="m8 5 11 7-11 7z"/></svg>
-        </button>
       </div>
-      <h1 id="headline">Make room to build<span>.</span></h1>
-      <p class="pitch">One button clears builds, caches, agent worktrees and everything else filling your Mac.</p>
-      <div class="actions">
-        <a class="download" href="/download/macos"><svg aria-hidden="true"><use href="#download"/></svg>Download for Mac</a>
-        <a class="try" href="#demo" hidden><span>Try it</span> <svg aria-hidden="true" viewBox="0 0 20 20"><path d="M10 3v14m-6-6 6 6 6-6"/></svg></a>
+
+      <div class="step"><div class="text">
+        <h2>Sweep <b>47.1 GB</b></h2>
+        <p>The everyday mess. Agent worktrees, build output, caches and logs.</p>
+        <ul class="key">
+          <li class="agent">Agent worktrees <b>32.1</b></li>
+          <li class="xcode">DerivedData <b>9.6</b></li>
+          <li class="cache">Caches and logs <b>5.4</b></li>
+        </ul>
+      </div></div>
+      <div class="step"><div class="text">
+        <h2>Deep <b>78.6 GB</b></h2>
+        <p>Sweep, plus heavy developer tools and old sessions.</p>
+        <ul class="key">
+          <li class="xcode">Toolchains, archives <b>17.4</b></li>
+          <li class="virtual">Simulators, Docker <b>10.6</b></li>
+          <li class="media">Old screenshots <b>3.5</b></li>
+        </ul>
+      </div></div>
+      <div class="step"><div class="text">
+        <h2>MOAB <b>237.7 GB</b></h2>
+        <p>All of that, plus the big stuff.</p>
+        <ul class="key">
+          <li class="media">Music, movies, downloads <b>69.2</b></li>
+          <li class="virtual">VM disks <b>27.0</b></li>
+          <li class="agent">Agent context <b>22.4</b></li>
+          <li class="model">Local AI models <b>18.6</b></li>
+          <li class="app">Backups, large apps <b>21.9</b></li>
+        </ul>
+      </div></div>
+      <div class="step last"><div class="room">
+        <h2><b>420 GB</b> of room to build.</h2>
+        <p>Up from 182.4 GB.<br>Same Mac,<br>Trash emptied.</p>
+      </div></div>
+
+      <div class="dock" hidden>
+        <p class="meter"><span><b class="free">182.4 GB</b> free</span> <span>Sample disk, 1 cube = 1 GB</span></p>
+        <form class="pick">
+          <fieldset>
+            <legend class="sr">Cleanup level</legend>
+            <label><input type="radio" name="level" value="1" checked><span>Sweep</span></label>
+            <label><input type="radio" name="level" value="2"><span>Deep</span></label>
+            <label><input type="radio" name="level" value="3"><span>MOAB</span></label>
+          </fieldset>
+          <button type="submit" class="nuke">Nuke <span>47.1 GB</span></button>
+        </form>
+        <div class="result" hidden>
+          <p role="status"></p>
+          <button type="button" class="undo">Undo</button>
+          <button type="button" class="empty">Empty Trash</button>
+          <button type="button" class="again">Start over</button>
+        </div>
       </div>
-      <p class="compat"><a href="/download/macos/release-notes">v3.2.0</a> · Free · macOS 14+ · Apple silicon &amp; Intel</p>
     </section>
 
-    <section class="demo wrap" id="demo" aria-label="Interactive cleanup demo" hidden>
-      <div class="app">
-        <div class="toolbar">
-          <span class="lights" aria-hidden="true"></span>
-          <h2>MUTX <span>· Sample data</span></h2>
-          <span class="free"><b></b> free</span>
-        </div>
-        <div class="console">
-          <div class="dial">
-            <canvas aria-hidden="true" width="600" height="600"></canvas>
-            <video class="effect" aria-hidden="true" width="640" height="416" muted playsinline preload="none"></video>
-            <p class="reading"><strong></strong><span></span></p>
-            <svg class="complete" aria-hidden="true"><use href="#tick"/></svg>
-          </div>
-          <div class="controls">
-            <fieldset class="levels">
-              <legend class="sr">Cleanup level</legend>
-              <input class="sr" type="radio" name="cleanup" id="level-sweep" value="sweep" checked>
-              <label for="level-sweep">Sweep</label>
-              <input class="sr" type="radio" name="cleanup" id="level-deep" value="deep">
-              <label for="level-deep">Deep</label>
-              <input class="sr" type="radio" name="cleanup" id="level-moab" value="moab">
-              <label for="level-moab">MOAB</label>
-            </fieldset>
-            <div class="description">
-              <h3></h3>
-              <p></p>
-            </div>
-            <div class="demo-actions">
-              <button type="button" class="primary"><svg aria-hidden="true"><use href="#bolt"/></svg><span></span></button>
-              <button type="button" class="secondary" hidden></button>
-            </div>
-            <p class="hint"></p>
-          </div>
-        </div>
-        <div class="items"></div>
-        <p class="sr" role="status"></p>
-      </div>
-      <dialog class="alert" aria-labelledby="alert-title" aria-describedby="alert-text">
-        <svg class="alert-icon" aria-hidden="true"><use href="#bolt"/></svg>
-        <h3 id="alert-title"></h3>
-        <p id="alert-text"></p>
-        <div class="alert-actions">
-          <button type="button" class="nuke"></button>
-          <button type="button" class="cancel">Cancel</button>
-        </div>
-      </dialog>
-    </section>
-
-    <section class="features wrap" aria-labelledby="features-title">
-      <h2 id="features-title">Everything it clears. Everything it knows.</h2>
-      <div class="bento">
-        <article class="tile worktrees">
-          <h3>Finds the worktrees agents forget.</h3>
-          <p>Merged, abandoned or idle. Uncommitted work stays.</p>
-          <ul class="mock trees" aria-label="Example worktrees">
-            <li><svg aria-hidden="true"><use href="#branch"/></svg><code>codex/fix-auth</code><span class="tag good">Landed</span><b>2.1 GB</b></li>
-            <li><svg aria-hidden="true"><use href="#branch"/></svg><code>claude/billing-ui</code><span class="tag warn">Abandoned · 12 d</span><b>4.8 GB</b></li>
-            <li><svg aria-hidden="true"><use href="#branch"/></svg><code>cursor/e2e-tests</code><span class="tag warn">Abandoned · 30 d</span><b>3.3 GB</b></li>
-            <li class="kept"><svg aria-hidden="true"><use href="#branch"/></svg><code>feat/payments</code><span class="tag">Uncommitted · kept</span><b>1.2 GB</b></li>
-          </ul>
+    <section class="fate" aria-labelledby="fate-title">
+      <h2 id="fate-title">Every cube has a fate.</h2>
+      <div class="fates">
+        <article>
+          <img src="cube-orange.webp" width="640" height="640" alt="" loading="lazy">
+          <h3>Gone for good.</h3>
+          <p>Anything you can rebuild, download or check out again. The space is back at once.</p>
         </article>
-        <article class="tile trash">
-          <h3>Space back now. Undo for the rest.</h3>
-          <p>Builds, caches and clean worktrees are deleted on the spot. Everything else goes to the Trash first.</p>
-          <div class="mock receipt-mock">
-            <b>72.8 <small>GB</small></b><span>freed · 5.8 GB in Trash</span>
-            <div class="buttons"><span class="pill solid">Empty Trash</span><span class="pill"><svg aria-hidden="true"><use href="#history"/></svg>Undo</span></div>
-          </div>
+        <article>
+          <img src="cube-pink.webp" width="640" height="640" alt="" loading="lazy">
+          <h3>In the Trash.</h3>
+          <p>Everything else MUTX clears. Undo puts it back.</p>
         </article>
-        <article class="tile usage">
-          <h3>See your AI limits coming.</h3>
-          <p>Codex windows and what your tokens would cost at API prices.</p>
-          <div class="mock meters">
-            <div><span>Codex · 5-hour window</span><b>62%</b><i style="--v:.62"></i><small>At this rate, runs out 6:40 PM</small></div>
-            <div><span>Codex · weekly</span><b>41%</b><i style="--v:.41"></i></div>
-            <div class="cost"><span>Claude Code · this week</span><b>$412</b><small>at API list prices</small></div>
-          </div>
-        </article>
-        <article class="tile menubar">
-          <h3>Free space, always in view.</h3>
-          <p>From the menu bar.</p>
-          <div class="mock menu">
-            <div class="bar" aria-hidden="true"><svg><use href="#bolt"/></svg><span>245 GB</span></div>
-            <div class="drop">
-              <b>245 GB <small>free of 994 GB</small></b>
-              <i style="--v:.75"></i>
-              <span>Largest</span>
-              <ol><li>Developer<b>412 GB</b></li><li>Library<b>138 GB</b></li><li>Music<b>69 GB</b></li></ol>
-            </div>
-          </div>
-        </article>
-        <article class="tile speed">
-          <b class="figure">35<small>ms</small></b>
-          <h3>to recheck 172 GB.</h3>
-          <p>A local index rescans only what changed. <a href="https://github.com/mutx-dev/mutx-dev/tree/main/docs/benchmarks/2026-12-13-0540-load8">Benchmarks</a></p>
-        </article>
-        <article class="tile auto">
-          <h3>Runs itself, if you let it.</h3>
-          <div class="mock toggles">
-            <div><span>Hourly cleanup</span><i class="on"></i></div>
-            <div><span>Automatic rules</span><i class="on"></i></div>
-            <div><span>Keep in Trash</span><em>7 days</em></div>
-          </div>
-        </article>
-        <article class="tile bollard">
-          <h3>Knows what’s running.</h3>
-          <p>Pair with <a href="https://getbollard.pages.dev/">Bollard</a> to skip live projects.</p>
-          <div class="mock live">
-            <div><i></i><code>next dev</code><span>:3000</span></div>
-            <div><i></i><code>claude</code><span>~/Developer/api</span></div>
-            <small>Both folders stay put.</small>
-          </div>
-        </article>
-        <article class="tile agents">
-          <h3>Agents can clean up too.</h3>
-          <p>A command line and a local MCP server.</p>
-<pre class="mock term" aria-label="Example terminal session"><span class="dim"># alias mutx=<wbr>/Applications/<wbr>MUTX.app/<wbr>Contents/<wbr>MacOS/<wbr>MUTX</span>
-<span class="prompt">$</span> mutx --plan --json      <span class="dim"># preview a cleanup</span>
-<span class="prompt">$</span> mutx --explain ~/Developer/api
-<span class="prompt">$</span> mutx --mcp              <span class="dim"># local MCP server</span></pre>
-        </article>
-        <article class="tile private" id="privacy">
-          <h3>Stays on your Mac.</h3>
-          <p>It reads file metadata, never contents. <a href="/docs#local-by-design">Local data</a></p>
-          <div class="mock marks"><span>No account</span><span>No analytics</span><span>Open source</span></div>
+        <article>
+          <img src="cube-bone.webp" width="640" height="640" alt="" loading="lazy">
+          <h3>Left alone.</h3>
+          <p>Uncommitted work and files in use. Each item is rechecked just before it goes.</p>
         </article>
       </div>
     </section>
 
-    <section class="final wrap" aria-labelledby="final-title">
-      <h2 id="final-title">Make room<span>.</span></h2>
-      <a class="download" href="/download/macos"><svg aria-hidden="true"><use href="#download"/></svg>Download for Mac</a>
-      <div class="install"><code id="brew">brew install --cask <span>mutx-dev/tap/mutx-desktop</span></code>
-        <button type="button" aria-label="Copy Homebrew command" title="Copy Homebrew command" hidden>
-          <svg aria-hidden="true" viewBox="0 0 24 24"><g class="copy"><rect x="8" y="8" width="13" height="13" rx="3"/><path d="M15 5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2"/></g><path class="check" d="m4 12 5 5 11-11"/></svg>
-        </button>
-        <span class="sr" role="status"></span>
+    <section class="window" aria-labelledby="app-title">
+      <h2 id="app-title">One window. <br>One button.</h2>
+      <picture>
+        <source media="(max-width: 699px)" srcset="app-tall.webp" width="748" height="1560">
+        <img src="app-wide.webp" width="2120" height="1478" alt="The MUTX window with sample data: 47.1 GB ready to nuke, listed by category with a switch for each." loading="lazy">
+      </picture>
+    </section>
+
+    <section class="speed" aria-labelledby="speed-title">
+      <h2 id="speed-title">48 worktrees.<br>1.8 seconds.</h2>
+      <div class="race">
+        <div class="lane" data-seconds="1.8"><p><b>3.2.0</b> <span>1.8 s</span></p><div class="cubes" aria-hidden="true"></div></div>
+        <div class="lane" data-seconds="10.9"><p><b>Before</b> <span>10.9 s</span></p><div class="cubes" aria-hidden="true"></div></div>
       </div>
+      <div class="under">
+        <button type="button" class="run" hidden>Run it in real time</button>
+        <p>Measured clearing 48 test worktrees. The local index rechecked a 172 GB folder in 35 ms. <a href="https://github.com/mutx-dev/mutx-dev/tree/main/docs/benchmarks/2026-12-13-0540-load8">See the benchmark</a></p>
+      </div>
+    </section>
+
+    <section class="more" aria-labelledby="more-title">
+      <h2 id="more-title">Small app.<br>Sharp tools.</h2>
+      <dl>
+        <div><dt>Menu bar</dt><dd>Free space, always in view.</dd></div>
+        <div><dt>Hourly cleanup</dt><dd>Optional. Off until you turn it on.</dd></div>
+        <div><dt>Codex limits</dt><dd>What is left, and what your tokens cost at API prices.</dd></div>
+        <div><dt>Command line</dt><dd><code>mutx --plan --json</code></dd></div>
+        <div><dt>MCP server</dt><dd>Local. Your agents can clean up after themselves.</dd></div>
+        <div><dt>Bollard</dt><dd>Pair with <a href="https://getbollard.pages.dev/">Bollard</a> to skip live projects.</dd></div>
+        <div id="privacy"><dt>Private</dt><dd>Reads file metadata, not contents. No account, no analytics. <a href="/docs#local-by-design">Local data</a></dd></div>
+      </dl>
+    </section>
+
+    <section class="end" aria-labelledby="end-title">
+      <h2 id="end-title">Make room.</h2>
+      <img src="disk-free.webp" width="1100" height="1100" alt="The same disk with 420 GB free." loading="lazy">
+      <div class="take">
+        <a class="download" href="/download/macos">Download for Mac</a>
+        <p>Free and open source. macOS 14 or later, Apple silicon and Intel.</p>
+        <div class="install"><code id="brew">brew install --cask <span>mutx-dev/tap/mutx-desktop</span></code>
+          <button type="button" aria-label="Copy Homebrew command" hidden>Copy</button>
+          <span class="sr" role="status"></span>
+        </div>
+      </div>
+      <footer>
+        <span>© 2026 MUTX</span>
+        <nav aria-label="Resources">
+          <a href="/docs">Guide</a>
+          <a href="/download/macos/release-notes">Release notes</a>
+          <a href="https://github.com/mutx-dev/mutx-dev/releases/download/v3.2.0/SHA256SUMS">Checksums</a>
+          <a href="#privacy">Privacy</a>
+          <a href="https://github.com/mutx-dev/mutx-dev/blob/main/LICENSE">Apache 2.0</a>
+          <a href="https://github.com/mutx-dev/mutx-dev/issues">Support</a>
+        </nav>
+      </footer>
     </section>
   </main>
-  <footer class="wrap">
-    <span>© 2026 MUTX</span>
-    <nav aria-label="Resources">
-      <a href="/docs">Guide</a>
-      <a href="/download/macos/release-notes">Release notes</a>
-      <a href="https://github.com/mutx-dev/mutx-dev/releases/download/v3.2.0/SHA256SUMS">Checksums</a>
-      <a href="#privacy">Privacy</a>
-      <a href="https://github.com/mutx-dev/mutx-dev/blob/main/LICENSE">Apache 2.0</a>
-      <a href="https://github.com/mutx-dev/mutx-dev/issues">Support</a>
-    </nav>
-  </footer>
 </body>
 </html>
