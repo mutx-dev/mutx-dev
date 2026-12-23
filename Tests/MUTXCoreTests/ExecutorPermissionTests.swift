@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct ExecutorPermissionTests {
+@Suite(.attended) struct ExecutorPermissionTests {
     /// Change settings at a specific boundary without sleeping or racing a background task.
     private struct Rule: TidyRule {
         let id = "scratch"

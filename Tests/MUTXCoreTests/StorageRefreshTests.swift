@@ -3,7 +3,7 @@ import Testing
 @testable import MUTX
 @testable import MUTXCore
 
-struct StorageRefreshTests {
+@Suite(.attended) struct StorageRefreshTests {
     @Test func cachedRowsAreBatchedAndProgressFlushesTheLastBurst() throws {
         let scratch = try Scratch()
         defer { withExtendedLifetime(scratch) {} }

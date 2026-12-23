@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct TrashTests {
+@Suite(.attended) struct TrashTests {
     private final class Files {
         let home = StorageLocation.physical(URL.temporaryDirectory).appendingPathComponent(UUID().uuidString)
         var shots: URL { home.appendingPathComponent("Pictures/Screenshots") }

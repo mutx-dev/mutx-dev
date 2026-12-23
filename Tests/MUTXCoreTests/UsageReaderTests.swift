@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import MUTXCore
 
-struct UsageReaderTests {
+@Suite(.attended) struct UsageReaderTests {
     private let now = Date(timeIntervalSince1970: 1_797_087_600)  // 2026-12-12 15:00 UTC
     private var utc: Calendar {
         var calendar = Calendar(identifier: .gregorian)

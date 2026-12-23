@@ -76,7 +76,7 @@ struct CleanupPreview: Sendable {
                 : owners.prefix(4).joined(separator: ", ") + (owners.count > 4 ? " +\(owners.count - 4)" : "")
             return Category(
                 id: id, title: title, icon: icon, items: items,
-                bytes: items.reduce(0) { $0 &+ $1.bytes }, detail: detail)
+                bytes: items.reduce(0) { $0 &+ $1.promised }, detail: detail)
         }
         return rows.sorted {
             let left = $0.id == VerifiedCheckout.ruleID
@@ -129,20 +129,20 @@ struct CleanupPanel: View {
         chosen.count { $0.action.kind == .command || $0.action.kind == .pruneWorktrees }
     }
 
-    /// Caches and scratch that rebuild themselves skip Trash, so their space comes back at once.
+    /// What can be rebuilt, downloaded or checked out again skips Trash, so its space comes back at once.
     private var deleting: Int {
         chosen.count { TidyEngine.removesForGood($0, policy: tidy.policy) }
     }
 
     private var confirmation: String {
-        let personal = chosen.filter { $0.rule.hasPrefix("personal-") }.reduce(Int64(0)) { $0 &+ $1.bytes }
+        let personal = chosen.filter { $0.rule.hasPrefix("personal-") }.reduce(Int64(0)) { $0 &+ $1.promised }
         var lines = ["Anything in use or changed since the scan stays put."]
         if personal > 0 {
             lines.append("This includes \(Readout.size(personal)) of your music, movies, downloads and apps.")
         }
         if deleting > 0 {
             lines.append(
-                "\(deleting.formatted()) \(deleting == 1 ? "item rebuilds itself and is" : "items rebuild themselves and are") deleted for good."
+                "\(deleting.formatted()) \(deleting == 1 ? "item" : "items") you can rebuild, download or check out again \(deleting == 1 ? "is" : "are") deleted for good."
             )
         }
         if permanent > 0 {
@@ -172,7 +172,7 @@ struct CleanupPanel: View {
     var body: some View {
         @Bindable var tidy = tidy
         let chosen = chosen
-        let bytes = chosen.reduce(Int64.zero) { $0 &+ $1.bytes }
+        let bytes = chosen.reduce(Int64.zero) { $0 &+ $1.promised }
         let rescan = requiresRefresh || plan?.findings.isEmpty != false
         VStack(alignment: .leading, spacing: 16) {
             NukeDial(
@@ -227,23 +227,32 @@ struct CleanupPanel: View {
             guard !Task.isCancelled else { return }
             // Build every level's list now, so switching levels never waits.
             let policy = tidy.policy
-            let built = await withTaskGroup(of: CleanupPreview.self) { group in
-                for level in NukeLevel.allCases {
-                    group.addTask {
-                        await CleanupPreview.build(
-                            level, survey: result.survey, policy: policy, roots: scan.roots,
-                            keeping: scan.keeping,
-                            inventory: result)
+            func build(_ survey: TidySurvey) async -> [NukeLevel: CleanupPreview] {
+                await withTaskGroup(of: CleanupPreview.self) { group in
+                    for level in NukeLevel.allCases {
+                        group.addTask {
+                            await CleanupPreview.build(
+                                level, survey: survey, policy: policy, roots: scan.roots,
+                                keeping: scan.keeping, inventory: result)
+                        }
                     }
+                    var all = [NukeLevel: CleanupPreview]()
+                    for await preview in group { all[preview.plan.level] = preview }
+                    return all
                 }
-                var all = [NukeLevel: CleanupPreview]()
-                for await preview in group { all[preview.plan.level] = preview }
-                return all
             }
+            let built = await build(result.survey)
             guard !Task.isCancelled else { return }
             previews = built
             preparedScan = scan
             preparing = false
+            // Then correct the sizes to what deleting really frees: clones and hard links elsewhere keep their share.
+            let measured = await TidyEngine.freeable(
+                built[.moab]?.plan.findings ?? [], seconds: 20, budget: 120)
+            guard !Task.isCancelled else { return }
+            let corrected = await build(result.survey.with(measured))
+            guard !Task.isCancelled else { return }
+            previews = corrected
         }
     }
 
@@ -273,12 +282,12 @@ struct CleanupPanel: View {
         if plan.findings.isEmpty { return "Nothing to clear." }
         if permanent > 0 {
             return deleting > 0
-                ? "Simulators, Docker data and caches that rebuild themselves are deleted. Everything else goes to the Trash."
+                ? "Simulators, Docker data and what you can rebuild or download again are deleted. Everything else goes to the Trash."
                 : "Simulators and Docker data are deleted. Everything else goes to the Trash."
         }
         if deleting > 0 {
             return
-                "Caches and scratch that rebuild themselves are deleted for good. Everything else goes to the Trash."
+                "What you can rebuild or download again is deleted for good. Everything else goes to the Trash."
         }
         return "Everything goes to the Trash. Put it back from History."
     }
@@ -342,7 +351,7 @@ private struct CleanupItems: View {
         guard byFolder else {
             return items.map {
                 Row(
-                    id: $0.id, title: $0.title, detail: $0.url?.shortPath ?? $0.detail, bytes: $0.bytes,
+                    id: $0.id, title: $0.title, detail: $0.url?.shortPath ?? $0.detail, bytes: $0.promised,
                     ids: [$0.id])
             }
         }

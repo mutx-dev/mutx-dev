@@ -72,7 +72,7 @@ private func lostEvents(_ status: DiskIndexStatus) -> Bool {
 }
 
 /// FSEvents history is shared by the whole Mac, so these run one at a time to keep replays short.
-@Suite(.serialized)
+@Suite(.serialized, .attended)
 struct DiskIndexTests {
     @Test func anOptionalIndexNeverWaitsForAnotherBuilder() throws {
         let f = try IndexFixture()

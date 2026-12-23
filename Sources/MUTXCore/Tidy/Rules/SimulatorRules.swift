@@ -89,12 +89,9 @@ struct SimulatorRule: TidyRule, TidyActionKinds {
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
         guard let data = try await list(context.home) else { return [] }
         let cutoff = Toolchain.cutoff(self, context)
-        var findings = [TidyFinding]()
-        for device in try SimulatorDevice.parse(data) where qualifies(device, cutoff: cutoff) {
-            try Task.checkCancellation()
-            if let finding = try? evaluate(device, context: context) { findings.append(finding) }
+        return try await search(SimulatorDevice.parse(data).filter { qualifies($0, cutoff: cutoff) }) {
+            try evaluate($0, context: context)
         }
-        return findings
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {

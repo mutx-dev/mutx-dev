@@ -193,7 +193,8 @@ struct ActivityPresentationTests {
         #expect(presentation.phase(at: 111) == 0)
         #expect(presentation.phase(at: 111.05) > 0)
         #expect(presentation.phase(at: 114) == 1)
-        #expect(presentation.moved == 2 && presentation.bytes == 200)
+        #expect(presentation.moved == 2 && presentation.bytes == run.inTrash)
+        #expect(presentation.bytes == 40)
 
         var fast = CleanupRunState(level: level, count: 4, started: 100)
         fast.complete(.init(run: run, failed: []), at: 100.04)
@@ -214,7 +215,7 @@ struct ActivityPresentationTests {
         var presentation = CleanupRunState(level: .sweep, count: 3, started: 100)
         presentation.complete(.init(run: run, failed: []), at: 111)
         #expect(presentation.moved == 3 && presentation.trashed == 1)
-        #expect(presentation.deleted == 100 && presentation.bytes == 100)
+        #expect(presentation.deleted == 100 && presentation.bytes == 20)
         #expect(run.deleted == 100 && run.inTrash == 20)
         let receipt = ActivityReceipt(run)
         #expect(receipt.outcome.contains("2 deleted for good") && receipt.outcome.contains("1 in Trash"))

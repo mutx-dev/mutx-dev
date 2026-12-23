@@ -121,7 +121,7 @@ private func allowlisted(_ action: TidyAction, home: URL) -> Bool {
     }
 }
 
-@Suite struct ToolchainRulesTests {
+@Suite(.attended) struct ToolchainRulesTests {
     let dependencies = IdleDependenciesRule()
     let outputs = IdleBuildOutputsRule()
 

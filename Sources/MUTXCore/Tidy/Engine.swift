@@ -23,8 +23,8 @@ package enum TidyEngine {
     /// cache most rules finish in milliseconds, so more slots than cores' worth of walks keep the census from queueing.
     static let concurrentRules = 8
 
-    /// Run every rule whose mode is not `.off`, concurrently, each bounded and cancellable. A rule that throws or runs
-    /// out of time contributes a problem and no findings. Overlapping findings are kept once, outermost first.
+    /// Run every rule whose mode is not `.off`, concurrently, each bounded and cancellable. A rule that throws
+    /// contributes a problem and no findings; one that runs out of time, a problem and what it had found. Overlapping findings are kept once, outermost first.
     /// Changes nothing on disk except `status.json`, which a survey of every shipped rule updates.
     package static func survey(
         _ context: TidyContext, rules: [any TidyRule] = rules, progress: SurveyProgress.Observer? = nil
@@ -183,8 +183,8 @@ package enum TidyEngine {
         return result
     }
 
-    /// Returns at the deadline even if the rule ignores cancellation; the abandoned rule is cancelled and its result
-    /// discarded, so it can hold a thread but never a survey slot.
+    /// Returns at the deadline even if the rule ignores cancellation; the abandoned rule is cancelled and never
+    /// waited for, so it can hold a thread but never a survey slot. What its `search` had already found still counts.
     private static func outcome(_ rule: any TidyRule, _ context: TidyContext, seconds: Double) async
         -> TidySurvey.Outcome
     {
@@ -192,9 +192,10 @@ package enum TidyEngine {
             return .init(rule: rule.id, findings: [], problem: "Stopped.", seconds: 0)
         }
         let start = ContinuousClock.now
+        let found = FoundSoFar()
         let work = Task {
             try Task.checkCancellation()
-            return try await rule.findings(in: context)
+            return try await $found.withValue(found) { try await rule.findings(in: context) }
         }
         let race = Race<Result<[TidyFinding], any Error>>()
         let timer = Task {
@@ -215,7 +216,9 @@ package enum TidyEngine {
         let time = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
         guard let result else {
             let problem = Task.isCancelled ? "Stopped." : "Stopped after \(Int(seconds)) seconds."
-            return .init(rule: rule.id, findings: [], problem: problem, seconds: time)
+            return .init(
+                rule: rule.id, findings: Task.isCancelled ? [] : found.all.filter { $0.rule == rule.id },
+                problem: problem, seconds: time)
         }
         switch result {
         case .success(let findings):
@@ -317,7 +320,8 @@ package enum TidyEngine {
         return settled
     }
 
-    /// Time to measure what one finding frees, and for a whole plan.
+    /// Time to measure what one finding frees, and for a whole plan. The cleanup panel allows more, since it shows its
+    /// list first.
     static let freeableSeconds: Double = 3
     static let freeableBudget: Double = 30
 
@@ -392,6 +396,24 @@ package enum TidyEngine {
         await TidyExecutor().tidy(trigger: trigger, context: context)
     }
 
+}
+
+extension TidySurvey {
+    /// The same survey with what each of `measured` frees.
+    package func with(_ measured: [TidyFinding]) -> TidySurvey {
+        let sizes = Dictionary(measured.map { ($0.id, $0.freeable) }) { first, _ in first }
+        return TidySurvey(
+            date: date,
+            outcomes: outcomes.map { outcome in
+                .init(
+                    rule: outcome.rule,
+                    findings: outcome.findings.map { finding in
+                        var finding = finding
+                        finding.freeable = sizes[finding.id] ?? finding.freeable
+                        return finding
+                    }, problem: outcome.problem, seconds: outcome.seconds)
+            }, liveness: liveness)
+    }
 }
 
 /// Resumes a continuation with whichever result arrives first.

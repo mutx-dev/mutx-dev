@@ -404,13 +404,13 @@ struct Checkout: Sendable {
 /// One rule may visit many packages in one checkout. Only its survey shares the Git edit list,
 /// including a successful empty result. Revalidation always runs Git again.
 actor CheckoutEdits {
-    private var latest = [URL: Date?]()
+    private var latest = [URL: Task<Date?, any Error>]()
 
     func date(in checkout: Checkout) async throws -> Date? {
-        if let known = latest[checkout.root] { return known }
-        let date = try await checkout.lastEdit()
-        latest.updateValue(date, forKey: checkout.root)
-        return date
+        if let known = latest[checkout.root] { return try await known.value }
+        let task = Task { try await checkout.lastEdit() }
+        latest[checkout.root] = task
+        return try await task.value
     }
 }
 
@@ -459,14 +459,9 @@ extension DependencyFolderRule {
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
         let discovery = try await DependencyScan.discover(roots(context), context: context)
-        var findings = [TidyFinding]()
         let edits = CheckoutEdits()
-        for folder in discovery.folders where takes(folder) {
-            try Task.checkCancellation()
-            if let finding = try? await evaluate(folder, context: context, discovery: discovery, survey: edits)
-            {
-                findings.append(finding)
-            }
+        var findings = try await search(discovery.folders.filter(takes)) {
+            try await evaluate($0, context: context, discovery: discovery, survey: edits)
         }
         if let stopped = discovery.stopped, let fingerprint = try? Fingerprint.of(stopped) {
             findings.append(
@@ -608,16 +603,10 @@ struct BuildCachesRule: TidyRule {
     }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        var findings = [TidyFinding]()
-        for group in try await DependencyScan.discover(roots(context), context: context).folders
-        where Self.groups.contains(group.lastPathComponent) {
-            for cache in BuildReview.candidates(in: group) where Toolchain.isDirectory(cache) {
-                try Task.checkCancellation()
-                if let finding = try? await evaluate(cache, context: context) { findings.append(finding) }
-            }
-        }
-        try Task.checkCancellation()
-        return findings
+        let groups = try await DependencyScan.discover(roots(context), context: context).folders
+            .filter { Self.groups.contains($0.lastPathComponent) }
+        let caches = groups.flatMap { BuildReview.candidates(in: $0).filter(Toolchain.isDirectory) }
+        return try await search(caches) { try await evaluate($0, context: context) }
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {

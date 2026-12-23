@@ -143,8 +143,8 @@ struct AutomaticSwitch: View {
             ).toggleStyle(.switch).controlSize(.small).font(.system(size: 13, weight: .medium)).padding(.top, 8)
             Text(
                 tidy.policy.keepInTrash
-                    ? "Caches and scratch that rebuild themselves go to Trash too, so you can put them back."
-                    : "Caches and scratch that rebuild themselves are deleted for good, so their space comes back at once. Everything else goes to Trash."
+                    ? "What you can rebuild or download again goes to Trash too, so you can put it back. Its space comes back when you empty Trash."
+                    : "What you can rebuild, download or check out again is deleted for good, so its space comes back at once. Everything else goes to Trash. Scheduled runs only delete caches and scratch."
             ).font(.system(size: 12)).foregroundStyle(Ink.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -421,7 +421,7 @@ private struct Explanation: View {
             fact(
                 "What happens",
                 TidyEngine.removesForGood(finding, policy: tidy.policy)
-                    ? "Deletes it for good, so the space comes back at once. Its tool rebuilds it when needed."
+                    ? "Deletes it for good, so the space comes back at once. You can rebuild, download or check it out again."
                     : finding.action.explanation)
             if finding.actionable {
                 fact(

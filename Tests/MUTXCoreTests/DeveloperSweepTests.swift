@@ -43,7 +43,7 @@ private struct SweepFixture {
     }
 }
 
-struct DeveloperSweepTests {
+@Suite(.attended) struct DeveloperSweepTests {
     @Test func deepScratchMonoreposAndOverlappingRootsAreDiscoveredOnce() async throws {
         let f = try SweepFixture()
         let deep = "Scratch/one/two/three/four/five/six/seven/eight"

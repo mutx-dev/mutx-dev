@@ -86,7 +86,7 @@ struct ReviewSelection {
     let repos: [TidyFinding]
     let commands: [TidyFinding]
     let held: Int
-    /// Items that rebuild themselves, deleted for good instead of moved to Trash.
+    /// Items deleted for good instead of moved to Trash.
     let deleting: Int
 
     init(_ rows: ReviewRows, selected: [TidyFinding], policy: TidyPolicy) {
@@ -107,7 +107,7 @@ struct ReviewSelection {
         let trash = selected.count - commands.count - held - deleting
         if deleting > 0 {
             lines.append(
-                "\(deleting) \(deleting == 1 ? "item rebuilds itself and is" : "items rebuild themselves and are") deleted for good, so the space comes back at once."
+                "\(deleting) \(deleting == 1 ? "item" : "items") you can rebuild, download or check out again \(deleting == 1 ? "is" : "are") deleted for good, so the space comes back at once."
             )
         }
         if trash > 0 {

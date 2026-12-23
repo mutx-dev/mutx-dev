@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct GitObjectRulesTests {
+@Suite(.attended) struct GitObjectRulesTests {
     /// A home, a project folder with one repository and the temporary objects a killed fetch would leave.
     private final class Fixture: Sendable {
         let root = StorageLocation.physical(URL.temporaryDirectory).appending(

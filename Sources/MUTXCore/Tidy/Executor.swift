@@ -36,6 +36,8 @@ struct TidyExecutor: Sendable {
     let helper: any SystemHelping
     /// The data volume's free and purgeable space, recorded before and after acting and purging.
     var space: @Sendable (URL) -> VolumeSpace? = { VolumeSpace.current(at: $0) }
+    /// Linked worktrees removed at once.
+    var workers = 8
     /// Where items that rebuild themselves go to be deleted for good. Nil moves them to Trash like everything else.
     var purge: PurgeFolder?
     /// `renameatx_np`, for moves into and out of the purge folder.
@@ -45,6 +47,7 @@ struct TidyExecutor: Sendable {
 
     /// A plan older than this is refused: what it describes may have changed in ways no fingerprint shows.
     static let planSeconds: TimeInterval = 4 * 3600
+    static let journalProblem = "MUTX couldn’t write its journal, so it stopped before this item."
     /// A census older than this is taken again before the next item. Bollard's workloads are read this often too.
     static let censusSeconds: TimeInterval = 30
     /// Developer outputs are proved a batch at a time, four at once, then share a census taken after the batch's
@@ -88,12 +91,22 @@ struct TidyExecutor: Sendable {
         purge = PurgeFolder(url: directory.appending(path: "Purge", directoryHint: .isDirectory))
     }
 
-    /// True when acting deletes `finding` for good instead of moving it to Trash: a plain move for a rule whose
-    /// items rebuild themselves, unless the person keeps everything in Trash. Worktrees and one-time reviews always
-    /// go to Trash. So does an item the purge folder can't take, such as one on another volume.
-    static func removesForGood(_ finding: TidyFinding, rule: any TidyRule, policy: TidyPolicy) -> Bool {
-        finding.action.kind == .trash && finding.rule == rule.id && rule.safety == .regenerable
-            && rule.group != .worktrees && manualActions[rule.id] == nil && !policy.keepInTrash
+    /// True when acting deletes `finding` for good instead of moving it to Trash, unless the person keeps everything
+    /// in Trash. Unattended runs do so only for rules whose items rebuild themselves. When a person asks, so does
+    /// what a tool builds or downloads again, and a clean worktree Git can check out again. An item the purge folder
+    /// can't take, such as one on another volume, goes to Trash.
+    static func removesForGood(
+        _ finding: TidyFinding, rule: any TidyRule, policy: TidyPolicy, attended: Bool = true
+    ) -> Bool {
+        guard finding.rule == rule.id, !policy.keepInTrash else { return false }
+        switch finding.action.kind {
+        case .removeWorktree: return attended && finding.rebuilds == true
+        case .trash:
+            guard rule.group != .worktrees else { return false }
+            if rule.safety == .regenerable, manualActions[rule.id] == nil { return true }
+            return attended && (rule.safety != .irreplaceable || rule is DeveloperOutputRule)
+        default: return false
+        }
     }
 
     /// Reuse the requested activity sources and the policy that authorized the scan. One stat at
@@ -290,6 +303,19 @@ struct TidyExecutor: Sendable {
             // Cache ownership is proved from the installed bundle. Check its cache before moving the app.
             findings.sort { $0.url?.pathExtension != "app" && $1.url?.pathExtension == "app" }
         }
+        // Worktrees, and items whose checks need no census of their own, are removed several at once, so each of the
+        // two goes together. Pruning checks that a repository's worktree records are as the plan found them, which
+        // removing one changes, so it goes first.
+        func batch(_ finding: TidyFinding) -> Int {
+            switch finding.action.kind {
+            case .pruneWorktrees: 0
+            case .removeWorktree: 1
+            case .trash where purge != nil && purgesAlone(finding, context.policy, attended: attended): 2
+            default: 3
+            }
+        }
+        let batches = Dictionary(grouping: findings, by: batch)
+        findings = (0...3).flatMap { batches[$0] ?? [] }
         func stop(_ remaining: ArraySlice<TidyFinding>, _ reason: String) -> TidyRun {
             run.skipped += remaining.map { .init(finding: $0.id, reason: reason) }
             run.finished = Date()
@@ -312,13 +338,29 @@ struct TidyExecutor: Sendable {
             if stopped.purge != nil { try? await journal.begin(stopped) }
             return stopped
         }
-        let journalFailure = "MUTX couldn’t write its journal, so it stopped before this item."
         if let before = space(context.home) { run.space = .init(before: before) }
-        do { try await journal.begin(run) } catch { return stop(findings[...], journalFailure) }
+        do { try await journal.begin(run) } catch { return stop(findings[...], Self.journalProblem) }
         var nextProgress = ContinuousClock.now
         let bins = purge.map { PurgeBins($0, run: run.id) }
         defer { bins?.close() }
+        let together = [1, 2].compactMap { kind -> Range<Int>? in
+            guard let count = batches[kind]?.count else { return nil }
+            let start = (0..<kind).reduce(0) { $0 + (batches[$1]?.count ?? 0) }
+            return start..<start + count
+        }
         for (index, finding) in findings.enumerated() {
+            if let range = together.first(where: { $0.contains(index) }) {
+                guard index == range.lowerBound else { continue }
+                let end = range.upperBound
+                if let reason = await removeTogether(
+                    findings[range], of: findings.count, into: &run, attended: attended, plan: plan,
+                    permission: permission, activity, bins: bins)
+                {
+                    run = stop(findings[end...], reason)
+                    break
+                }
+                continue
+            }
             if let progress, index > 0, .now >= nextProgress {
                 await progress(index, findings.count)
                 nextProgress = .now.advanced(by: .milliseconds(150))
@@ -354,13 +396,13 @@ struct TidyExecutor: Sendable {
                 do {
                     try await journal.record(entry, identity: identity, unattended: !attended, admin: admin)
                 } catch {
-                    return stop(findings[(index + 1)...], journalFailure)
+                    return stop(findings[(index + 1)...], Self.journalProblem)
                 }
             } catch let refusal as Stopped {
                 run = stop(findings[index...], refusal.reason)
                 break
             } catch is JournalFailure {
-                return stop(findings[index...], journalFailure)
+                return stop(findings[index...], Self.journalProblem)
             } catch let error as Attempted {
                 let reason = error.underlying.localizedDescription
                 run.skipped.append(.init(finding: finding.id, reason: reason))
@@ -390,6 +432,91 @@ struct TidyExecutor: Sendable {
         }
         if !Task.isCancelled { await progress?(findings.count, findings.count) }
         return run
+    }
+
+    private enum Removal: Sendable {
+        case removed, skipped(TidyRun.Skip), stopped(String)
+    }
+
+    /// Items `act` deletes for good after checks that need no process census of their own.
+    private func purgesAlone(_ finding: TidyFinding, _ policy: TidyPolicy, attended: Bool) -> Bool {
+        guard let rule = rules.first(where: { $0.id == finding.rule }), rule.group != .worktrees,
+            !(rule is DeveloperOutputRule), !(rule is MacAppRule), !(rule is BrowserCacheRule),
+            !(rule is CopyReviewRule), rule.id != "personal-media", rule.id != VerifiedCheckout.ruleID
+        else { return false }
+        return Self.removesForGood(finding, rule: rule, policy: policy, attended: attended)
+    }
+
+    /// Removes items `workers` at once: each spends most of its time waiting for Git and the disk.
+    /// Every one is checked and journaled exactly as if it were alone. Returns why the run must stop, if it must.
+    /// What was already under way then still finishes and is recorded.
+    private func removeTogether(
+        _ findings: ArraySlice<TidyFinding>, of total: Int, into run: inout TidyRun, attended: Bool,
+        plan: TidyPlan, permission: Permission, _ activity: Activity, bins: PurgeBins?
+    ) async -> String? {
+        let runID = run.id
+        let locks = RepositoryLocks(directory)
+        var reason: String?
+        var done = findings.startIndex
+        var rest = findings
+        await withTaskGroup(of: (TidyFinding, TidyEntry?, Removal).self) { group in
+            func start() async {
+                guard reason == nil, let finding = rest.first else { return }
+                let fresh = await activity.context(within: Self.censusSeconds)
+                reason =
+                    Task.isCancelled
+                    ? "Stopped before this item."
+                    : Self.planProblem(created: plan.created, at: clock()) ?? permission.activityProblem(fresh)
+                guard reason == nil else { return }
+                rest = rest.dropFirst()
+                group.addTask {
+                    let id = Self.newID()
+                    do {
+                        let (entry, identity, admin) = try await act(
+                            finding, id: id, run: runID, attended: attended, planned: plan.created,
+                            permission: permission, fresh, activity, bins: bins, locks: locks)
+                        do {
+                            try await journal.record(
+                                entry, identity: identity, unattended: !attended, admin: admin)
+                        } catch { return (finding, entry, .stopped(Self.journalProblem)) }
+                        return (finding, entry, .removed)
+                    } catch let refusal as Stopped {
+                        return (finding, nil, .stopped(refusal.reason))
+                    } catch is JournalFailure {
+                        return (finding, nil, .stopped(Self.journalProblem))
+                    } catch let error as Attempted {
+                        let text = error.underlying.localizedDescription
+                        try? await journal.settle(id, reason: text, failed: true)
+                        return (finding, nil, .skipped(.init(finding: finding.id, reason: text)))
+                    } catch {
+                        return (
+                            finding, nil,
+                            .skipped(.init(finding: finding.id, reason: error.localizedDescription))
+                        )
+                    }
+                }
+            }
+            for _ in 0..<workers { await start() }
+            var nextProgress = ContinuousClock.now
+            while let (finding, entry, result) = await group.next() {
+                if let entry { run.entries.append(entry) }
+                switch result {
+                case .removed: break
+                case .skipped(let skip): run.skipped.append(skip)
+                case .stopped(let why):
+                    reason = reason ?? why
+                    if entry == nil { run.skipped.append(.init(finding: finding.id, reason: why)) }
+                }
+                done += 1
+                if let progress, .now >= nextProgress {
+                    await progress(done, total)
+                    nextProgress = .now.advanced(by: .milliseconds(150))
+                }
+                await start()
+            }
+        }
+        if let reason { run.skipped += rest.map { .init(finding: $0.id, reason: reason) } }
+        return reason
     }
 
     private func refreshed(_ context: TidyContext, bollard: Bool) async -> TidyContext {
@@ -448,6 +575,8 @@ struct TidyExecutor: Sendable {
         private var proofs = [String: Result<[URL], any Error>]()
         private var proved = Date.distantPast
         private var shared: (census: TidyContext, captured: Date)?
+        private var current: Task<TidyContext, Never>?
+        private var upcoming: Task<TidyContext, Never>?
 
         init(_ executor: TidyExecutor, _ context: TidyContext, captured: Date, bollard: Bool) {
             self.executor = executor
@@ -462,6 +591,21 @@ struct TidyExecutor: Sendable {
             context = await capture(reusingWorkloads: seconds > 0)
             captured = Date()
             return context
+        }
+
+        /// A census started after this call. Callers waiting at the same time share one.
+        func latest() async -> TidyContext {
+            if let upcoming { return await upcoming.value }
+            let running = current
+            let task = Task {
+                _ = await running?.value
+                // From here on a caller needs a later census than this one.
+                current = upcoming
+                upcoming = nil
+                return await capture(reusingWorkloads: true)
+            }
+            upcoming = task
+            return await task.value
         }
 
         func share(_ users: [String: Result<[URL], any Error>], since began: Date) async {
@@ -540,7 +684,7 @@ struct TidyExecutor: Sendable {
     /// Checks everything, records the intent, then acts. Errors thrown after the intent are wrapped in `Attempted`.
     private func act(
         _ finding: TidyFinding, id: String, run: String, attended: Bool, planned: Date, permission: Permission,
-        _ context: TidyContext, _ activity: Activity, bins: PurgeBins?
+        _ context: TidyContext, _ activity: Activity, bins: PurgeBins?, locks: RepositoryLocks? = nil
     ) async throws -> (TidyEntry, TidyJournal.Identity?, TidyJournal.Admin?) {
         guard let rule = rules.first(where: { $0.id == finding.rule }) else {
             throw Failure("MUTX doesn’t know the rule \(finding.rule).")
@@ -668,7 +812,7 @@ struct TidyExecutor: Sendable {
             try Fingerprint.verify(url, finding.fingerprint)
             // Items that rebuild themselves are deleted for good when the purge folder on their volume opens.
             let bin =
-                Self.removesForGood(finding, rule: rule, policy: context.policy)
+                Self.removesForGood(finding, rule: rule, policy: context.policy, attended: attended)
                 ? bins?.folder(on: spot.device) : nil
             let destination = bin?.url.appending(path: id)
             try await intend(target: spot, purge: destination)
@@ -698,7 +842,7 @@ struct TidyExecutor: Sendable {
                 throw Failure(
                     "MUTX didn’t record this worktree’s Git state when it found it. Check again first.")
             }
-            let lock = try RepositoryLock(common, in: directory)
+            let lock = try await (locks ?? RepositoryLocks(directory)).lock(common)
             defer { withExtendedLifetime(lock) {} }
             guard let admin = Self.admin(of: url, common: common), let adminSpot = TidyJournal.Spot(admin)
             else {
@@ -706,10 +850,11 @@ struct TidyExecutor: Sendable {
             }
             try Self.requireUnlocked(admin)
             guard try await WorktreeState.capture(url) == state else { throw Failure("Changed since review.") }
-            try await Self.requireOnlyRegenerableIgnoredFiles(url)
+            let rebuilds = try await Self.requireOnlyRegenerableIgnoredFiles(url)
             let worktree = try await Self.revision(checkout, common: common)
             let before = try TreeStats.forRemoval(admin, seconds: Self.walkSeconds)
-            try await recheckActivity([url, admin], permission: permission, activity)
+            try await recheckActivity(
+                [url, admin], permission: permission, activity, shared: await activity.latest())
             try settled(url, hours: hours, planned: planned, worktree: true)
             guard try TreeStats.forRemoval(admin, seconds: Self.walkSeconds) == before else {
                 throw Failure("Its Git folder changed during the activity check.")
@@ -722,8 +867,13 @@ struct TidyExecutor: Sendable {
             let start = worktree.branch ?? worktree.head
             let restore = ["git", "-C", common.path, "worktree", "add", url.path, start].map(Self.quoted)
                 .joined(separator: " ")
+            let bin =
+                rebuilds
+                    && Self.removesForGood(finding, rule: rule, policy: context.policy, attended: attended)
+                ? bins?.folder(on: spot.device) : nil
             try await intend(
-                target: spot, admin: adminSpot, common: common, restore: restore, worktree: worktree)
+                target: spot, admin: adminSpot, common: common, restore: restore, worktree: worktree,
+                purge: bin?.url.appending(path: id))
             do {
                 if worktree.branch == nil {
                     // A detached HEAD's commits live only in the worktree's Git folder, which Trash may later
@@ -733,7 +883,17 @@ struct TidyExecutor: Sendable {
                     try settled(url, hours: hours, planned: planned, worktree: true)
                     if let reason = permission.problem { throw Stopped(reason: reason) }
                 }
-                // Trash first, so a failed move leaves Git's records untouched. Git can't delete anything here.
+                // The folder first, so a failed move leaves Git's records untouched. Git can't delete anything here.
+                if let bin {
+                    try moveToPurge(
+                        url, spot, fingerprint: finding.fingerprint, rule: finding.rule, into: bin, as: id)
+                    await purgeAdmin(
+                        admin, spot: adminSpot, common: common, policy: context.policy,
+                        permission: permission, into: bin, as: id)
+                    return (
+                        entry(.deleted, original: url.path, restore: restore, worktree: worktree), nil, nil
+                    )
+                }
                 let (target, identity) = try moveToTrash(
                     url, spot, fingerprint: finding.fingerprint, rule: finding.rule)
                 let record = try await trashAdmin(
@@ -914,19 +1074,43 @@ struct TidyExecutor: Sendable {
         -> TidyJournal.Admin
     {
         var record = TidyJournal.Admin(common: common.path, original: admin.path, trashed: nil, identity: nil)
-        let dryRun = try? await Git(at: common).run(
-            ["worktree", "prune", "--dry-run", "--verbose", "--expire=now"], timeout: 60)
-        guard let dryRun else { return record }
-        let output = String(decoding: dryRun.out + dryRun.err, as: UTF8.self)
-        let entry = "Removing worktrees/\(admin.lastPathComponent):"
-        guard output.split(separator: "\n").contains(where: { $0.hasPrefix(entry) }),
-            spot.present, !policy.fresh().protects(admin),
-            (try? TreeStats.forRemoval(admin, seconds: Self.walkSeconds)) != nil,
-            permission.problem == nil,
+        guard await stale(admin, spot: spot, common: common, policy: policy, permission: permission),
             let (target, identity) = try? moveToTrash(admin, spot), let target, let identity
         else { return record }
         record = .init(common: common.path, original: admin.path, trashed: target.path, identity: identity)
         return record
+    }
+
+    /// Moves a worktree's Git folder into the worktree's own folder in the purge folder, so both are deleted
+    /// together. Under the same checks as `trashAdmin`, and left alone when unsure.
+    private func purgeAdmin(
+        _ admin: URL, spot: TidyJournal.Spot, common: URL, policy: TidyPolicy, permission: Permission,
+        into bin: (fd: Int32, url: URL), as name: String
+    ) async {
+        guard await stale(admin, spot: spot, common: common, policy: policy, permission: permission) else {
+            return
+        }
+        let fd = openat(bin.fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        try? moveToPurge(
+            admin, spot, fingerprint: nil, rule: nil, into: (fd, bin.url.appending(path: name)),
+            as: ".mutx-" + name)
+    }
+
+    /// True when Git would prune exactly this record now that its worktree is gone, and nothing protects it.
+    private func stale(
+        _ admin: URL, spot: TidyJournal.Spot, common: URL, policy: TidyPolicy, permission: Permission
+    ) async -> Bool {
+        let dryRun = try? await Git(at: common).run(
+            ["worktree", "prune", "--dry-run", "--verbose", "--expire=now"], timeout: 60)
+        guard let dryRun else { return false }
+        let output = String(decoding: dryRun.out + dryRun.err, as: UTF8.self)
+        let entry = "Removing worktrees/\(admin.lastPathComponent):"
+        return output.split(separator: "\n").contains { $0.hasPrefix(entry) }
+            && spot.present && !policy.fresh().protects(admin)
+            && (try? TreeStats.forRemoval(admin, seconds: Self.walkSeconds)) != nil
+            && permission.problem == nil
     }
 
     /// `<common>/worktrees/<name>` for the linked worktree at `url`, when its `.git` file and the folder's
@@ -998,7 +1182,8 @@ struct TidyExecutor: Sendable {
     /// A worktree may go to Trash only if it is clean and its ignored files rebuild themselves: Trash is emptied after
     /// the grace period, and nothing else in it should be lost then. Uses the same status and table as the worktree
     /// rules, so what they offer is what this accepts.
-    private static func requireOnlyRegenerableIgnoredFiles(_ url: URL) async throws {
+    /// Returns whether all of them are build output or installed dependencies.
+    private static func requireOnlyRegenerableIgnoredFiles(_ url: URL) async throws -> Bool {
         var checkout = Git(at: url)
         checkout.settings = ["--git-dir=.git"]
         let status = try await checkout.run(
@@ -1015,6 +1200,7 @@ struct TidyExecutor: Sendable {
                 "The worktree has ignored files that don’t rebuild themselves: \(WorktreeCensus.listed(precious))."
             )
         }
+        return IgnoredFiles.onlyOutputs(ignored, in: url)
     }
 
     /// The physical common Git directory of the repository `git` runs in.
@@ -1268,7 +1454,7 @@ struct TidyExecutor: Sendable {
                 throw Failure("Its Git link changed after it was put back.")
             }
             try Self.requireUnlocked(folder)
-            try await Self.requireOnlyRegenerableIgnoredFiles(url)
+            _ = try await Self.requireOnlyRegenerableIgnoredFiles(url)
             let git = Git(at: url)
             if let operation = try await WorktreeCensus.pausedOperation(git) { throw Failure(operation) }
             guard try await WorktreeCensus.hiddenChanges(git, in: url) == 0 else {
@@ -1362,10 +1548,12 @@ package enum WorktreeState {
 
 extension TidyFinding {
     fileprivate func with(arguments: [String]) -> TidyFinding {
-        TidyFinding(
+        var copy = TidyFinding(
             rule: rule, path: path, title: title, detail: detail, bytes: bytes, lastActivity: lastActivity,
             owner: owner, action: TidyAction(action.kind, arguments), fingerprint: fingerprint,
             freeable: freeable)
+        copy.rebuilds = rebuilds
+        return copy
     }
 }
 
@@ -1393,6 +1581,22 @@ final class RepositoryLock: Sendable {
     deinit {
         flock(fd, LOCK_UN)
         close(fd)
+    }
+}
+
+/// The repository locks of one batch of removals. Worktrees of one repository removed at once share its lock.
+actor RepositoryLocks {
+    private let directory: URL
+    private var held = [String: RepositoryLock]()
+
+    init(_ directory: URL) { self.directory = directory }
+
+    func lock(_ common: URL) throws -> RepositoryLock {
+        let key = StorageLocation.physical(common).path
+        if let lock = held[key] { return lock }
+        let lock = try RepositoryLock(common, in: directory)
+        held[key] = lock
+        return lock
     }
 }
 

@@ -153,7 +153,7 @@ function vortex(canvas) {
   }
 }
 
-// Sample data in decimal GB, grouped like the app's categories.
+// Sample data in decimal GB, grouped like the app's categories. Like the app, only `trash` items go to the Trash.
 const sweep = [
   { title: 'Linked worktrees', icon: 'branch', gb: 18.2, n: 34 },
   { title: 'Abandoned agent worktrees', icon: 'branch', gb: 11.1, n: 21 },
@@ -168,8 +168,8 @@ const deep = [
   { title: 'Installed toolchains', icon: 'chip', gb: 15.1, n: 23 },
   { title: 'Simulators', icon: 'phone', gb: 6.4, n: 8 },
   { title: 'Docker images', icon: 'cube', gb: 4.2, n: 16 },
-  { title: 'Old screenshots', icon: 'image', gb: 3.5, n: 3895 },
-  { title: 'Xcode archives', icon: 'cache', gb: 2.3, n: 5 }
+  { title: 'Old screenshots', icon: 'image', gb: 3.5, n: 3895, trash: true },
+  { title: 'Xcode archives', icon: 'cache', gb: 2.3, n: 5, trash: true }
 ]
 const levels = {
   sweep: { name: 'Sweep', power: 1, title: 'Clear builds and clutter', detail: 'Caches, logs, build output and agent worktrees.', items: sweep },
@@ -178,12 +178,12 @@ const levels = {
     name: 'MOAB', power: 3, title: 'Clear everything', detail: 'Also music, movies, downloads, apps, models, VMs and backups.',
     items: [
       ...deep,
-      { title: 'Music, movies and downloads', icon: 'film', gb: 69.2, n: 1638 },
-      { title: 'Virtual machine disks', icon: 'cube', gb: 27, n: 2 },
-      { title: 'Agent context folders', icon: 'context', gb: 22.4, n: 131 },
-      { title: 'Local AI models', icon: 'chip', gb: 18.6, n: 2 },
-      { title: 'Device backups', icon: 'phone', gb: 12.1, n: 2 },
-      { title: 'Large apps', icon: 'app', gb: 9.8, n: 6 }
+      { title: 'Music, movies and downloads', icon: 'film', gb: 69.2, n: 1638, trash: true },
+      { title: 'Virtual machine disks', icon: 'cube', gb: 27, n: 2, trash: true },
+      { title: 'Agent context folders', icon: 'context', gb: 22.4, n: 131, trash: true },
+      { title: 'Local AI models', icon: 'chip', gb: 18.6, n: 2, trash: true },
+      { title: 'Device backups', icon: 'phone', gb: 12.1, n: 2, trash: true },
+      { title: 'Large apps', icon: 'app', gb: 9.8, n: 6, trash: true }
     ]
   }
 }
@@ -235,7 +235,9 @@ function cleanupDemo(app) {
     primary.querySelector('span').textContent = list.length ? 'Nuke ' + size(sum(list)) : 'Nothing selected'
     primary.disabled = !list.length
     secondary.hidden = true
-    find('.hint').textContent = 'Everything goes to the Trash. Put it back from History.'
+    find('.hint').textContent = level === levels.sweep
+      ? 'What you can rebuild or download again is deleted for good.'
+      : 'What you can rebuild or download again is deleted for good. The rest goes to the Trash.'
     status.textContent = level.name + '. ' + size(sum(list)) + ' selected.'
     showRows()
   }
@@ -271,20 +273,25 @@ function cleanupDemo(app) {
   function nuke() {
     const list = chosen()
     if (alert.open) alert.close()
-    state = 'trash'
-    app.classList.add('receipt')
-    find('.levels').hidden = true
-    const moved = sum(list)
-    find('.description h3').textContent = size(moved) + ' in Trash'
-    find('.description p').textContent = items(count(list)) + ' moved. Empty it to get the space back now, or Undo.'
-    primary.querySelector('use').setAttribute('href', '#bolt')
-    primary.querySelector('span').textContent = 'Empty Trash'
-    primary.disabled = false
-    secondary.hidden = false
-    secondary.textContent = 'Undo'
-    find('.hint').textContent = 'Only what this cleanup moved is deleted.'
-    status.textContent = 'Moved ' + size(moved) + ' to the Trash.'
+    const trashed = list.filter(item => item.trash)
+    const moved = sum(trashed)
+    const deleted = sum(list) - moved
+    free += deleted
+    showFree()
+    find('.description h3').textContent = size(deleted || moved) + (deleted ? ' freed' : ' in Trash')
     primary.dataset.moved = moved
+    if (moved) {
+      state = 'trash'
+      find('.description p').textContent = (deleted ? size(moved) + ' more is in Trash. ' : '') +
+        'Empty it to get that back now, or Undo to put it back.'
+      primary.querySelector('use').setAttribute('href', '#bolt')
+      primary.querySelector('span').textContent = 'Empty Trash'
+      secondary.hidden = false
+      secondary.textContent = 'Undo'
+      find('.hint').textContent = 'Only what this cleanup moved is deleted.'
+    } else finish('Gone for good. You can rebuild, download or check these out again.')
+    primary.disabled = false
+    status.textContent = find('.description h3').textContent + '.'
     if (!reduceMotion.matches && !navigator.connection?.saveData) {
       // Short clips of the app's Metal shader. The result never waits for playback.
       effect.src = '/' + level.name.toLowerCase() + '-run.mp4'
@@ -294,18 +301,21 @@ function cleanupDemo(app) {
     primary.focus({ preventScroll: true })
   }
 
-  function empty() {
-    const moved = Number(primary.dataset.moved)
+  function finish(detail) {
     state = 'freed'
-    free += moved
-    showFree()
-    find('.description h3').textContent = size(moved) + ' freed'
-    find('.description p').textContent = 'Gone for good. ' + size(free) + ' free now.'
+    find('.description p').textContent = detail
     primary.querySelector('use').setAttribute('href', '#reset')
     primary.querySelector('span').textContent = 'Start over'
     secondary.hidden = true
     find('.hint').textContent = 'Sample data. This demo can’t see your Mac.'
-    status.textContent = size(moved) + ' freed.'
+  }
+
+  function empty() {
+    free += Number(primary.dataset.moved)
+    showFree()
+    find('.description h3').textContent = size(sum(chosen())) + ' freed'
+    finish('Gone for good. ' + size(free) + ' free now.')
+    status.textContent = find('.description h3').textContent + '.'
     reveal(find('.description'))
   }
 
@@ -316,7 +326,9 @@ function cleanupDemo(app) {
     find('#alert-title').textContent = 'Nuke ' + size(sum(list)) + '?'
     find('#alert-text').textContent = 'Anything in use or changed since the scan stays put.' +
       (personal ? ' This includes ' + size(personal) + ' of your music, movies, downloads and apps.' : '') +
-      (permanent ? ' Simulators and Docker data can’t be put back. Everything else can, from History.' : ' Put things back from History.')
+      (permanent ? ' Simulators and Docker data can’t be put back.' : '') +
+      ' What you can rebuild or download again is deleted for good.' +
+      (list.some(item => item.trash) ? ' Put the rest back from History.' : '')
     find('.alert .nuke').textContent = 'Nuke ' + items(count(list))
     alert.showModal()
     find('.alert .cancel').focus()
@@ -336,8 +348,9 @@ function cleanupDemo(app) {
     else { free = 182.4; showFree(); showPlan(level.name.toLowerCase()) }
   })
   secondary.addEventListener('click', () => {
-    showPlan(level.name.toLowerCase())
-    find('.hint').textContent = 'Undo complete. Everything is back.'
+    finish('Undo complete. What was in the Trash is back.')
+    status.textContent = 'Undo complete.'
+    primary.focus({ preventScroll: true })
   })
   find('.alert .nuke').addEventListener('click', nuke)
   find('.alert .cancel').addEventListener('click', () => alert.close())

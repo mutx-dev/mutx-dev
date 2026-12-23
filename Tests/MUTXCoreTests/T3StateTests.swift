@@ -99,7 +99,7 @@ final class T3Fixture {
     }
 }
 
-struct T3StateTests {
+@Suite(.attended) struct T3StateTests {
     private let root = StorageLocation.physical(URL.temporaryDirectory).appending(
         path: "MUTX-t3-\(UUID().uuidString)", directoryHint: .isDirectory)
     private var home: URL { root.appending(path: "home", directoryHint: .isDirectory) }

@@ -84,6 +84,9 @@ package struct TidyFinding: Identifiable, Sendable, Codable, Hashable {
     /// What acting would give back, measured when a plan is made or right before acting. Nil until then. Not part
     /// of the plan's identity.
     package var freeable: Freeable?
+    /// True for a worktree whose ignored files are all build output or installed dependencies, so Git and the
+    /// project's tools can bring back everything in it.
+    package var rebuilds: Bool?
 
     package var id: String { rule + "\u{1F}" + (path ?? action.arguments.joined(separator: " ")) }
     package var url: URL? { path.map { URL(filePath: $0) } }

@@ -61,7 +61,7 @@ struct CommandTests {
         #expect(raised == .attended)
     }
 
-    @Test func drainsBothStreamsWhileWritingBinaryInput() async throws {
+    @Test(.attended) func drainsBothStreamsWhileWritingBinaryInput() async throws {
         let bytes = Data(repeating: 0, count: 2 * 1024 * 1024) + Data([0xff, 0, 0x80])
         let script = "/usr/bin/head -c 2097152 /dev/zero >&2; /bin/cat; exit 17"
         let result = try await Command.run(
@@ -96,7 +96,7 @@ struct CommandTests {
         #expect(result.status == 0)
     }
 
-    @Test func inheritedPipesDoNotDelayExit() async throws {
+    @Test(.attended) func inheritedPipesDoNotDelayExit() async throws {
         let result = try await Command.run(
             "/bin/sh", ["-c", "/bin/sleep 2 & printf done"],
             in: directory, environment: [:], timeout: 1)
@@ -123,7 +123,7 @@ struct CommandTests {
         }
     }
 
-    @Test(arguments: [Int32(0), Int32(17)])
+    @Test(.attended, arguments: [Int32(0), Int32(17)])
     func returningFromACheckStopsItsBackgroundHelpers(status: Int32) async throws {
         let result = try await Command.run(
             "/bin/sh", ["-c", "/bin/sleep 8 & echo $!; exit \(status)"],
@@ -139,7 +139,7 @@ struct CommandTests {
         #expect(kill(child, 0) == -1 && errno == ESRCH)
     }
 
-    @Test func cancellationStopsTheProcessGroup() async throws {
+    @Test(.attended) func cancellationStopsTheProcessGroup() async throws {
         let (output, stream) = AsyncStream<Data>.makeStream()
         let task = Task {
             defer { stream.finish() }

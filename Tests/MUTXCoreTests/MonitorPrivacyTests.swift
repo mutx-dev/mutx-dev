@@ -4,7 +4,7 @@ import Testing
 @testable import MUTXCore
 
 @MainActor
-struct MonitorPrivacyTests {
+@Suite(.attended) struct MonitorPrivacyTests {
     private func withMonitor(
         _ options: MonitorOptions,
         readBollard: @escaping @Sendable () async throws -> BollardActivity = {

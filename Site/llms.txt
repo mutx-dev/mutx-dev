@@ -1,6 +1,6 @@
 # MUTX for Mac
 
-> MUTX 3.1.0 is a free, open-source storage and cleanup app for macOS 14 or later on Apple silicon and Intel. It runs locally without a MUTX account or analytics.
+> MUTX 3.2.0 is a free, open-source storage and cleanup app for macOS 14 or later on Apple silicon and Intel. It runs locally without a MUTX account or analytics.
 
 Pick a level and press Nuke. One scan serves all three levels, and everything found is included. Turn off a category or open it to leave out single items.
 
@@ -8,7 +8,7 @@ Pick a level and press Nuke. One scan serves all three levels, and everything fo
 - Deep also clears simulators, Docker, old Xcode, archives, toolchains, old sessions and screenshots.
 - MOAB also clears music, movies, downloads, large apps, local models, virtual machine disks, agent `.context` folders and device backups. Possible copies aren't included.
 
-Sweep and Deep skip anything used in the last hour. Deep and MOAB ask once, naming the personal files included and anything Undo can't bring back, such as simulators and Docker data. Everything else goes to the Trash. Undo puts it back. Empty Trash permanently deletes only what that cleanup moved, and only while each item is unchanged.
+Sweep and Deep skip anything used in the last hour. Deep and MOAB ask once, naming the personal files included and anything Undo can't bring back, such as simulators and Docker data. What can be rebuilt, downloaded or checked out again is deleted for good, so its space comes back at once. Everything else goes to the Trash. Undo puts it back. Empty Trash permanently deletes only what that cleanup moved, and only while each item is unchanged.
 
 MUTX checks for changes, protected paths, uncommitted Git work and files in use. The optional signed [Bollard](https://getbollard.pages.dev/) app at `/Applications/Bollard.app` identifies active project folders to skip. Cleanup stops if that protection is enabled and MUTX cannot verify Bollard or read its report.
 

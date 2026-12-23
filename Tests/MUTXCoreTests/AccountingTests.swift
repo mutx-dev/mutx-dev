@@ -4,7 +4,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct AccountingTests {
+@Suite(.attended) struct AccountingTests {
     private func file(_ url: URL, size: Int) throws -> Int64 {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

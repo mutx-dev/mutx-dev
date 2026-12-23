@@ -6,7 +6,7 @@ import Testing
 /// Off unless `MUTX_PURGE_BENCH` is `purge` or `trash`. Acts on 2,000 items that rebuild themselves, half folders of
 /// 50 files and half single files, in a disposable fixture, and prints how long the run took to return and how long
 /// until the space was free: emptying the purge folder, or the run's Empty Trash.
-struct PurgeBenchmark {
+@Suite(.attended) struct PurgeBenchmark {
     static let mode = ProcessInfo.processInfo.environment["MUTX_PURGE_BENCH"]
 
     @Test(.enabled(if: mode != nil), .timeLimit(.minutes(30))) func sweepOfItemsThatRebuildThemselves()

@@ -4,7 +4,7 @@ import Testing
 @testable import MUTXCore
 
 /// Learning from the person: what they put back or protect makes a rule ask first, deterministically.
-struct CorrectionTests {
+@Suite(.attended) struct CorrectionTests {
     private func finding(_ rule: String, _ path: String, action: TidyAction = .trash) -> TidyFinding {
         TidyFinding(
             rule: rule, path: path, title: (path as NSString).lastPathComponent, detail: "Fixture.",

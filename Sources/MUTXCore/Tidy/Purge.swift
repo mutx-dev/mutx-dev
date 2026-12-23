@@ -3,9 +3,8 @@ import Foundation
 
 extension TidyEngine {
     /// True when cleaning up `finding` deletes it for good instead of moving it to Trash, if its volume allows.
-    /// Only standard rules are regenerable; the one-time reviews' own rules always go to Trash.
     package static func removesForGood(_ finding: TidyFinding, policy: TidyPolicy) -> Bool {
-        guard let rule = rule(finding.rule) else { return false }
+        guard let rule = NukeLevel.planRules[finding.rule] ?? rule(finding.rule) else { return false }
         return TidyExecutor.removesForGood(finding, rule: rule, policy: policy)
     }
 }
@@ -57,8 +56,9 @@ struct PurgeFolder: Sendable {
 }
 
 /// One run's purge folders, opened at most once per volume, so each item costs only its rename. Used by one run's
-/// act loop, one item at a time.
+/// act loop, several items at once.
 final class PurgeBins: @unchecked Sendable {
+    private let lock = NSLock()
     private let purge: PurgeFolder
     private let run: String
     private var opened = [Int64: (fd: Int32, url: URL)?]()
@@ -70,6 +70,8 @@ final class PurgeBins: @unchecked Sendable {
 
     /// The run's folder on `device`, or nil when MUTX can't use one there and the item goes to Trash.
     func folder(on device: Int64) -> (fd: Int32, url: URL)? {
+        lock.lock()
+        defer { lock.unlock() }
         if let known = opened[device] { return known }
         let bin = purge.open(run: run, device: device)
         opened[device] = bin

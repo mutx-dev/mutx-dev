@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct GitInspectionTests {
+@Suite(.attended) struct GitInspectionTests {
     private func checkout(_ files: TidyFixture, at path: String) async throws -> Git {
         let git = Git(at: try files.folder(path))
         try await git.text("init", "-q", "--template=", "-b", "main")

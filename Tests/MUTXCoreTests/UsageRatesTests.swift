@@ -2,7 +2,7 @@ import Foundation
 import MUTXCore
 import Testing
 
-struct UsageRatesTests {
+@Suite(.attended) struct UsageRatesTests {
     private let rates = UsageRates()
 
     @Test func codexChargesFreshAndCachedInputOnce() throws {

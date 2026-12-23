@@ -177,11 +177,13 @@ struct PrunableWorktreesRule: TidyRule, TidyActionKinds {
 
 private func linkedFinding(_ record: WorktreeRecord, rule: String, detail: String) -> TidyFinding? {
     guard let fingerprint = record.fingerprint else { return nil }
-    return TidyFinding(
+    var finding = TidyFinding(
         rule: rule, path: record.path.path, title: title(record), detail: detail, bytes: record.bytes,
         lastActivity: record.lastActivity, owner: record.harness.owner,
         action: TidyAction(.removeWorktree, [record.commonDir.path, record.head, record.stamp]),
         fingerprint: fingerprint)
+    finding.rebuilds = IgnoredFiles.onlyOutputs(record.rebuildable, in: record.path)
+    return finding
 }
 
 /// Reinspect only the chosen worktree, outside the survey cache. The action binds its common Git directory,

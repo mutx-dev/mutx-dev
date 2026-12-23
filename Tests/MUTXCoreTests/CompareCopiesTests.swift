@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct CompareCopiesTests {
+@Suite(.attended) struct CompareCopiesTests {
     @Test func compareStreamsTheLastChunkAndRejectsChangedFiles() async throws {
         let f = try TidyFixture()
         _ = try f.file("home/Library/Safari/Bookmarks.plist", "")

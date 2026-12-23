@@ -4,7 +4,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct LivenessTests {
+@Suite(.attended) struct LivenessTests {
     @Test func theCensusSeesWorkingDirectoriesAndOpenFiles() async throws {
         let fixture = try TidyFixture()
         let busy = try fixture.folder("busy")

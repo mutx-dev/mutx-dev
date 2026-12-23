@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import MUTXCore
 
-@Suite(.serialized) struct GitHubTests {
+@Suite(.serialized, .attended) struct GitHubTests {
     @Test func validatesOwnerAndRepositoryNames() throws {
         for name in ["Owner/one.two", "art-ist/.github", "owner/repo_name"] {
             let repo = try #require(GitHubRepo.components(of: name))

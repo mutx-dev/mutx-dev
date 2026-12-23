@@ -6,7 +6,7 @@ import Testing
 @testable import MUTXCore
 
 /// System rules and the executor's helper-backed path, against a fake helper. Nothing runs as root.
-struct SystemRulesTests {
+@Suite(.attended) struct SystemRulesTests {
     final class FakeHelper: SystemHelping, @unchecked Sendable {
         private let lock = NSLock()
         private var state = State()

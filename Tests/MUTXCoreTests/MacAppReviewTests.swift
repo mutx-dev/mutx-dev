@@ -4,7 +4,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct MacAppReviewTests {
+@Suite(.attended) struct MacAppReviewTests {
     private let rule = MacAppRule()
     private let appID = "org.example.Sketchpad"
     private let appPath = "home/Applications/Sketchpad.app"

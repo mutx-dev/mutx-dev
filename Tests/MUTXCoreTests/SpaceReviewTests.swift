@@ -4,7 +4,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct SpaceReviewTests {
+@Suite(.attended) struct SpaceReviewTests {
     private let rule = PersonalMediaRule(minimumBytes: 1)
 
     /// A disposable home with a successful local access probe. No system libraries, media or cloud services.

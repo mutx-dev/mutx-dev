@@ -5,7 +5,7 @@ import Testing
 @testable import MUTXCore
 
 @MainActor
-struct CleanupSessionTests {
+@Suite(.attended) struct CleanupSessionTests {
     @Test func cleanupIsTheOnlyLandingPageEvenWithOldProjectSettings() throws {
         let suite = "CleanupSessionTests-\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))

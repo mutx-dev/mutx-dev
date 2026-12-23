@@ -16,7 +16,7 @@ See the [tap instructions](https://github.com/mutx-dev/homebrew-tap#mutx-for-mac
 
 ## Your first cleanup
 
-Pick a level and press **Nuke**. Scanning moves nothing. Caches and scratch that rebuild themselves are deleted for good, so the space comes back at once; everything else you nuke goes to the Trash.
+Pick a level and press **Nuke**. Scanning moves nothing. What you can rebuild, download or check out again is deleted for good, so the space comes back at once; everything else you nuke goes to the Trash.
 
 - **Sweep** clears caches, logs, build output and agent worktrees.
 - **Deep** also clears simulators, Docker, old Xcode, archives, toolchains, old sessions and screenshots.

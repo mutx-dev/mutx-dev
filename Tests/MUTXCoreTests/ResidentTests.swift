@@ -62,7 +62,7 @@ private func eventually(_ seconds: TimeInterval = 60, _ condition: () -> Bool) -
     return condition()
 }
 
-@Suite(.serialized)
+@Suite(.serialized, .attended)
 struct ResidentTests {
     @Test func lookupsEqualTheIndexWalkForEveryFolder() throws {
         let f = try ResidentFixture()

@@ -3,7 +3,7 @@ import Testing
 @testable import MUTX
 @testable import MUTXCore
 
-struct NukeTests {
+@Suite(.attended) struct NukeTests {
     private func survey(_ items: [TidyFinding], at now: Date = .now) -> TidySurvey {
         TidySurvey(
             date: now,

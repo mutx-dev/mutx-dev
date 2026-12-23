@@ -13,7 +13,7 @@ struct CleanupRunState: Identifiable {
     /// What sits in Trash, and how many items.
     private(set) var bytes: Int64 = 0
     private(set) var trashed = 0
-    /// What was deleted for good because it rebuilds itself. Counted as back from the start; corrected by `settle`
+    /// What was deleted for good. Counted as back from the start; corrected by `settle`
     /// once the purge folder is emptied.
     private(set) var deleted: Int64 = 0
     /// Items approved for deleting for good that MUTX couldn't delete completely. Their space isn't back.
@@ -35,7 +35,7 @@ struct CleanupRunState: Identifiable {
             case .trashed:
                 moved += 1
                 trashed += 1
-                bytes &+= item.bytes
+                bytes &+= item.promised
             case .deleted:
                 moved += 1
                 deleted &+= item.promised

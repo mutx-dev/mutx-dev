@@ -3,7 +3,7 @@ import Testing
 
 @testable import MUTXCore
 
-struct UsageLimitsTests {
+@Suite(.attended) struct UsageLimitsTests {
     private let now = Date(timeIntervalSince1970: 1_797_087_600)  // 2026-12-12 15:00 UTC
 
     private func limit(_ minutes: Int, _ used: Double, resetIn seconds: Double, observed: Double = 0)

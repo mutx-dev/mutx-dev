@@ -47,7 +47,7 @@ private final class BuildFixture: Sendable {
     }
 }
 
-@Test func buildReviewAcceptsOnlySpecificOldProductsWithoutWritingToGit() async throws {
+@Test(.attended) func buildReviewAcceptsOnlySpecificOldProductsWithoutWritingToGit() async throws {
     let f = try await BuildFixture()
     let index = try Data(contentsOf: f.url(".git/index"))
     let fixtures = [
@@ -86,7 +86,7 @@ private final class BuildFixture: Sendable {
     #expect(try Data(contentsOf: f.url(".git/index")) == index)
 }
 
-@Test func buildReviewRechecksProtectedAncestorsAndChildNames() async throws {
+@Test(.attended) func buildReviewRechecksProtectedAncestorsAndChildNames() async throws {
     let f = try await BuildFixture()
     try f.write(f.product)
     let review = try await BuildReview.evaluate(f.cache)
@@ -100,7 +100,7 @@ private final class BuildFixture: Sendable {
     }
 }
 
-@Test func buildReviewAllowsLinkedWorktreesAndRejectsDependencyCheckouts() async throws {
+@Test(.attended) func buildReviewAllowsLinkedWorktreesAndRejectsDependencyCheckouts() async throws {
     let f = try await BuildFixture()
     try await f.git("worktree", "add", "--detach", "linked", "HEAD")
     try f.write("linked/" + f.product)
@@ -113,7 +113,7 @@ private final class BuildFixture: Sendable {
     await #expect(throws: (any Error).self) { try await BuildReview.evaluate(nested) }
 }
 
-@Test func buildReviewRejectsSpecialFilesAndSymlinkedGitMarkers() async throws {
+@Test(.attended) func buildReviewRejectsSpecialFilesAndSymlinkedGitMarkers() async throws {
     let f = try await BuildFixture()
     try f.write(f.product)
     let pack = f.url(".next/cache/webpack/client-production/1.pack")
@@ -129,7 +129,7 @@ private final class BuildFixture: Sendable {
     await #expect(throws: (any Error).self) { try await BuildReview.evaluate(f.cache) }
 }
 
-@Test func buildReviewRejectsNestedWorktreeInsideIgnoredOutput() async throws {
+@Test(.attended) func buildReviewRejectsNestedWorktreeInsideIgnoredOutput() async throws {
     let f = try await BuildFixture()
     try f.write(f.product)
     let review = try await BuildReview.evaluate(f.cache)
@@ -139,7 +139,7 @@ private final class BuildFixture: Sendable {
     await #expect(throws: (any Error).self) { try await BuildReview.evaluate(f.cache) }
 }
 
-@Test func buildReviewRejectsUntrackedManifestUnignoredAndTrackedProducts() async throws {
+@Test(.attended) func buildReviewRejectsUntrackedManifestUnignoredAndTrackedProducts() async throws {
     let f = try await BuildFixture()
     try f.write(f.product)
     try Data().write(to: f.url(".gitignore"))
@@ -156,7 +156,7 @@ private final class BuildFixture: Sendable {
     await #expect(throws: (any Error).self) { try await BuildReview.evaluate(f.cache) }
 }
 
-@Test func buildReviewRejectsNewDescendantsAndSameSizeRewrites() async throws {
+@Test(.attended) func buildReviewRejectsNewDescendantsAndSameSizeRewrites() async throws {
     let f = try await BuildFixture()
     try f.write(f.product)
     let review = try await BuildReview.evaluate(f.cache)
@@ -169,7 +169,7 @@ private final class BuildFixture: Sendable {
     await #expect(throws: (any Error).self) { try await BuildReview.evaluate(f.cache) }
 }
 
-@Test func buildReviewDetectsReplacedAncestorsAndLinks() async throws {
+@Test(.attended) func buildReviewDetectsReplacedAncestorsAndLinks() async throws {
     let f = try await BuildFixture()
     try f.write(f.product)
     let review = try await BuildReview.evaluate(f.cache)
@@ -193,7 +193,7 @@ private final class BuildFixture: Sendable {
     await #expect(throws: (any Error).self) { try await BuildReview.evaluate(f.cache) }
 }
 
-@Test func buildReviewRejectsBroadFoldersAndRespectsCancellation() async throws {
+@Test(.attended) func buildReviewRejectsBroadFoldersAndRespectsCancellation() async throws {
     let f = try await BuildFixture()
     for path in [".git", "node_modules", "dist", ".build", "target", "target/debug", ".next/cache", ".cache"] {
         await #expect(throws: (any Error).self) { try await BuildReview.evaluate(f.url(path)) }

@@ -6,7 +6,7 @@ import Testing
 
 /// The root helper's decisions, run as the test user against temporary folders that stand in for /Applications,
 /// /Library and /Users. The helper's owner check expects the test user here instead of root.
-struct SystemHelperTests {
+@Suite(.attended) struct SystemHelperTests {
     final class Fixture: Sendable {
         let root: String
         let roots: SystemRoots

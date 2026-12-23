@@ -163,15 +163,19 @@ extension AgentRule {
     /// Values of `"cwd"` and `"relocatedCwd"` keys in JSON Lines text, without parsing the lines themselves.
     static func recordedFolders(_ data: Data) -> [String] {
         let bytes = [UInt8](data)
+        func next(_ key: [UInt8], from index: Int) -> Int? {
+            bytes.withUnsafeBytes { buffer in
+                guard let base = buffer.baseAddress, index < buffer.count,
+                    let match = memmem(base + index, buffer.count - index, key, key.count)
+                else { return nil }
+                return UnsafeRawPointer(match) - base
+            }
+        }
         var found = [String]()
         for key in [Array(#""cwd":"#.utf8), Array(#""relocatedCwd":"#.utf8)] {
             var index = 0
-            while index + key.count < bytes.count {
-                guard bytes[index..<index + key.count].elementsEqual(key) else {
-                    index += 1
-                    continue
-                }
-                var start = index + key.count
+            while let match = next(key, from: index) {
+                var start = match + key.count
                 while start < bytes.count, bytes[start] == 0x20 { start += 1 }
                 index = start
                 guard start < bytes.count, bytes[start] == 0x22 else { continue }

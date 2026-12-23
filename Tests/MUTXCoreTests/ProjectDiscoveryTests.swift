@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import MUTXCore
 
-struct ProjectDiscoveryTests {
+@Suite(.attended) struct ProjectDiscoveryTests {
     @Test func skipsDependencyTreesHiddenFoldersSymlinksAndGitInternals() async throws {
         let files = try TidyFixture()
         let root = try files.folder("projects")

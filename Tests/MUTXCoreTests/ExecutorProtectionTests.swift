@@ -4,7 +4,7 @@ import os
 
 @testable import MUTXCore
 
-struct ExecutorProtectionTests {
+@Suite(.attended) struct ExecutorProtectionTests {
     /// Simulates activity beginning while the checkout's online verification is in flight.
     private actor Activity {
         private(set) var checked = false
