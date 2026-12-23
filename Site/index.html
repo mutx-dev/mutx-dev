@@ -25,6 +25,7 @@
   <link rel="preload" href="fonts/Sans.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="disk-900.webp" as="image" type="image/webp" imagesrcset="disk-900.webp 900w, disk-1500.webp 1500w" imagesizes="(max-width: 899px) 124vw, 74vw" fetchpriority="high">
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="lower.css">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -50,6 +51,7 @@
   <link rel="modulepreload" href="nuke.js">
   <link rel="modulepreload" href="tags.js">
   <script type="module" src="./site.js"></script>
+  <script type="module" src="./lower.js"></script>
 </head>
 <body>
   <main>
@@ -129,23 +131,28 @@
     </section>
 
     <section class="fate" aria-labelledby="fate-title">
-      <h2 id="fate-title">Every cube has a fate.</h2>
-      <div class="fates">
+      <h2 id="fate-title">Every cube <br>has a fate.</h2>
+      <div class="shelves">
+        <img class="print wide" src="fate-wide.webp" width="1920" height="840" alt="" loading="lazy">
+        <canvas aria-hidden="true"></canvas>
         <article>
-          <img src="cube-orange.webp" width="640" height="640" alt="" loading="lazy">
+          <div class="shelf"><img class="print" src="fate-gone.webp" width="780" height="629" alt="" loading="lazy"></div>
           <h3>Gone for good.</h3>
           <p>Anything you can rebuild, download or check out again. The space is back at once.</p>
         </article>
         <article>
-          <img src="cube-pink.webp" width="640" height="640" alt="" loading="lazy">
+          <div class="shelf"><img class="print" src="fate-trash.webp" width="780" height="771" alt="" loading="lazy"></div>
           <h3>In the Trash.</h3>
-          <p>Everything else MUTX clears. Undo puts it back.</p>
+          <p>Everything else MUTX clears. <button type="button" class="restore">Undo</button> puts it back.</p>
         </article>
         <article>
-          <img src="cube-bone.webp" width="640" height="640" alt="" loading="lazy">
+          <div class="shelf"><img class="print" src="fate-stays.webp" width="780" height="629" alt="" loading="lazy"></div>
           <h3>Left alone.</h3>
           <p>Uncommitted work and files in use. Each item is rechecked just before it goes.</p>
         </article>
+        <button type="button" class="poke" aria-label="Clear it"></button>
+        <button type="button" class="poke" aria-label="Move it to the Trash"></button>
+        <button type="button" class="poke" aria-label="Poke it"></button>
       </div>
     </section>
 
@@ -244,33 +251,58 @@
     <script type="module" src="./window.js"></script>
 
     <section class="speed" aria-labelledby="speed-title">
-      <h2 id="speed-title">48 worktrees.<br>1.8 seconds.</h2>
+      <h2 id="speed-title">48 worktrees. <br>1.8 seconds.</h2>
       <div class="race">
-        <div class="lane" data-seconds="1.8"><p><b>3.2.0</b> <span>1.8 s</span></p><div class="cubes" aria-hidden="true"></div></div>
-        <div class="lane" data-seconds="10.9"><p><b>Before</b> <span>10.9 s</span></p><div class="cubes" aria-hidden="true"></div></div>
+        <canvas aria-hidden="true"></canvas>
+        <div class="lane" data-seconds="1.8">
+          <p><b>3.2.0</b> <span><span class="time">1.8</span> s</span></p>
+          <div class="track" aria-hidden="true">
+            <picture>
+              <source media="(max-width: 699px)" srcset="race-new-tall.webp" width="780" height="300">
+              <img class="print" src="race-new.webp" width="1300" height="285" alt="" loading="lazy">
+            </picture>
+            <span class="won">Done.</span>
+          </div>
+        </div>
+        <div class="lane" data-seconds="10.9">
+          <p><b>Before</b> <span><span class="time">10.9</span> s</span></p>
+          <div class="track" aria-hidden="true">
+            <picture>
+              <source media="(max-width: 699px)" srcset="race-old-tall.webp" width="780" height="300">
+              <img class="print" src="race-old.webp" width="1300" height="285" alt="" loading="lazy">
+            </picture>
+          </div>
+        </div>
       </div>
       <div class="under">
-        <button type="button" class="run" hidden>Run it in real time</button>
-        <p>Measured clearing 48 test worktrees. The local index rechecked a 172 GB folder in 35 ms. <a href="https://github.com/mutx-dev/mutx-dev/tree/main/docs/benchmarks/2026-12-13-0540-load8">See the benchmark</a></p>
+        <button type="button" class="run" hidden>Race again</button>
+        <p>Real time, clearing 48 test worktrees. The local index rechecked a 172 GB folder in 35 ms. <a href="https://github.com/mutx-dev/mutx-dev/tree/main/docs/benchmarks/2026-12-13-0540-load8">See the benchmark</a></p>
       </div>
     </section>
 
     <section class="more" aria-labelledby="more-title">
-      <h2 id="more-title">Small app.<br>Sharp tools.</h2>
-      <dl>
-        <div><dt>Menu bar</dt><dd>Free space, always in view.</dd></div>
-        <div><dt>Hourly cleanup</dt><dd>Optional. Off until you turn it on.</dd></div>
-        <div><dt>Codex limits</dt><dd>What is left, and what your tokens cost at API prices.</dd></div>
-        <div><dt>Command line</dt><dd><code>mutx --plan --json</code></dd></div>
-        <div><dt>MCP server</dt><dd>Local. Your agents can clean up after themselves.</dd></div>
-        <div><dt>Bollard</dt><dd>Pair with <a href="https://getbollard.pages.dev/">Bollard</a> to skip live projects.</dd></div>
-        <div id="privacy"><dt>Private</dt><dd>Reads file metadata, not contents. No account, no analytics. <a href="/docs#local-by-design">Local data</a></dd></div>
-      </dl>
+      <h2 id="more-title">Small app. <br>Sharp tools.</h2>
+      <div class="sculpture" aria-hidden="true">
+        <img class="print" src="tools.webp" width="1000" height="859" alt="" loading="lazy">
+        <canvas></canvas>
+      </div>
+      <ul class="tools">
+        <li data-shape="menu"><h3>Free space in the menu bar.</h3><p>Always in view.</p></li>
+        <li data-shape="hourly"><h3>Cleanup every hour.</h3><p>Optional. Off until you turn it on.</p></li>
+        <li data-shape="codex"><h3>Codex limits.</h3><p>What is left, and what your tokens cost at API prices.</p></li>
+        <li data-shape="shell"><h3>Command line and MCP.</h3><p><code>mutx --plan --json</code> for you. A local server for your agents.</p></li>
+        <li data-shape="bollard"><h3>Pairs with <a href="https://getbollard.pages.dev/">Bollard</a>.</h3><p>Live projects are skipped.</p></li>
+        <li data-shape="privacy" id="privacy"><h3>Private.</h3><p>Reads file metadata, not contents. No account, no analytics. <a href="/docs#local-by-design">Local data</a></p></li>
+        <li class="here" aria-hidden="true"></li>
+      </ul>
     </section>
 
     <section class="end" aria-labelledby="end-title">
-      <h2 id="end-title">Make room.</h2>
-      <img src="disk-free.webp" width="1100" height="1100" alt="The same disk with 420 GB free." loading="lazy">
+      <h2 id="end-title">Make <br>room.</h2>
+      <div class="mark">
+        <canvas aria-hidden="true"></canvas>
+        <div class="frame"><img class="print" src="end-mark.webp" width="1100" height="1179" alt="The MUTX mark, built from the cubes that stayed on the disk." loading="lazy"></div>
+      </div>
       <div class="take">
         <a class="download" href="/download/macos">Download for Mac</a>
         <p>Free and open source. macOS 14 or later, Apple silicon and Intel.</p>
