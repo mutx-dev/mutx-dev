@@ -199,6 +199,8 @@ struct TidyActions: Sendable {
     var journal: TidyJournal
     /// The last survey the engine saved, shown at launch while a new one runs.
     var saved: @Sendable () -> TidySurvey? = { nil }
+    /// Keeps the cleanup panel's saved results young enough to act on when it opens.
+    var warm: @Sendable (_ bollard: Bool) async -> Void = { _ in }
 
     static let live = TidyActions(
         context: { await TidyEngine.context(bollard: $0, projectFolders: $1) },
@@ -207,7 +209,10 @@ struct TidyActions: Sendable {
         restore: { await TidyEngine.restore($0) },
         redo: { await TidyEngine.redo($0, context: $1) },
         reconcile: { await TidyEngine.reconcile() },
-        journal: .shared, saved: { TidySurvey.saved() })
+        journal: .shared, saved: { TidySurvey.saved() },
+        warm: { bollard in
+            await SavedCleanup.refresh { await TidyEngine.context(bollard: bollard, projectFolders: $0) }
+        })
 }
 
 /// What a finished run did, for the cleanup report: moved, kept with reasons, and failed.
@@ -292,6 +297,8 @@ final class TidyModel {
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let policyFile: URL
     @ObservationIgnored private var task: Task<Void, Never>?
+    @ObservationIgnored private var warming: Task<Void, Never>?
+    @ObservationIgnored private var warmed: Date?
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var watcher: (any DispatchSourceFileSystemObject)?
     @ObservationIgnored private var ticket = 0
@@ -400,7 +407,11 @@ final class TidyModel {
     /// Whether someone can see MUTX: the app is in front. Set by the app delegate.
     func attend(_ present: Bool) {
         attended = present
-        if present { surveyIfDue() }
+        if present {
+            // The panel scans for itself, and one scan at a time can use the cache.
+            warming?.cancel()
+            surveyIfDue()
+        }
     }
 
     /// The menu can open without bringing the main window forward.
@@ -431,6 +442,21 @@ final class TidyModel {
             checked = now
             await reloadJournal()
         }
+        if !attended { warm(now: now) }
+    }
+
+    /// Keeps the cleanup panel's results current while nobody is looking. Looks at most every half hour; `SavedCleanup` decides whether they are old enough to scan again.
+    private func warm(now: Date) {
+        guard !applying, Schedule.due(since: warmed, minutes: 30, now: now),
+            !ProcessInfo.processInfo.isLowPowerModeEnabled
+        else { return }
+        warmed = now
+        let bollard = bollard()
+        warming?.cancel()
+        warming = Task(priority: .unattended) {
+            await actions.warm(bollard)
+            relieveMemory()
+        }
     }
 
     func stop() {
@@ -439,6 +465,7 @@ final class TidyModel {
         watcher?.cancel()
         watcher = nil
         task?.cancel()
+        warming?.cancel()
         bannerTask?.cancel()
         ticket += 1
         phase = nil

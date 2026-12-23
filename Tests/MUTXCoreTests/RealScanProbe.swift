@@ -23,6 +23,20 @@ import Testing
                     String(format: "RULE pass=%d %6.1fs %4d ", pass, outcome.seconds, outcome.findings.count)
                         + outcome.rule)
             }
+            // What opening the panel costs once a scan is saved.
+            let folder = context.caches ?? FileManager.default.temporaryDirectory
+            SavedCleanup(roots: roots, keeping: [], inventory: result).save(in: folder)
+            let opened = Date()
+            let saved = try #require(SavedCleanup.load(in: folder))
+            for level in NukeLevel.allCases {
+                _ = NukePlan(
+                    level: level, survey: saved.inventory.survey, policy: context.policy,
+                    inventory: saved.inventory, roots: roots)
+            }
+            print(
+                String(
+                    format: "OPEN pass=%d %.3fs findings=%d", pass, Date().timeIntervalSince(opened),
+                    saved.inventory.survey.findings.count))
             guard pass == 2 else { continue }
             for outcome in result.survey.outcomes where outcome.problem != nil {
                 print("PROBLEM", outcome.rule, outcome.problem ?? "")
@@ -51,6 +65,49 @@ import Testing
             {
                 print("KEPT", items.count, reasons, items.first?.detail ?? "")
             }
+        }
+    }
+
+    /// What opening the panel costs with the results `levels` saved, step by step.
+    @Test(.enabled(if: folders != nil), .timeLimit(.minutes(5))) func opening() async throws {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        let folder = FileManager.default.temporaryDirectory.appending(path: "mutx-real-scan")
+        let policy = TidyPolicy.load()
+        for _ in 0..<Int(ProcessInfo.processInfo.environment["MUTX_OPENINGS"] ?? "3")! {
+            var mark = Date()
+            func lap(_ name: String) {
+                print(String(format: "LAP %.3fs ", Date().timeIntervalSince(mark)) + name)
+                mark = Date()
+            }
+            let saved = try #require(SavedCleanup.load(in: folder)).inventory
+            lap("load \(saved.survey.findings.count)")
+            _ = TidyEngine.distinct(saved.survey.outcomes)
+            lap("distinct")
+            for level in NukeLevel.allCases {
+                _ = NukePlan(level: level, survey: saved.survey, policy: policy, inventory: saved)
+                lap("plan \(level)")
+            }
+        }
+    }
+
+    /// What making the home index costs, and bringing it up to date, which each storage check and scan then do.
+    @Test(.enabled(if: folders != nil), .timeLimit(.minutes(10))) func index() async throws {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        let home = URL(filePath: NSHomeDirectory(), directoryHint: .isDirectory)
+        let folder = FileManager.default.temporaryDirectory.appending(path: "mutx-real-scan")
+        let scope = DiskIndexScope(
+            home: home, temporary: StorageLocation.physical(FileManager.default.temporaryDirectory),
+            shared: URL(filePath: "/private/tmp"),
+            fullDiskAccess: CoverageReport.hasFullDiskAccess(home: home), system: [])
+        for _ in 1...3 {
+            let started = Date()
+            let cpu = clock()
+            let status = try #require(try await DiskIndex.open(scope, in: folder)).1
+            print(
+                String(
+                    format: "INDEX %.1fs cpu=%.1fs folders=%d bytes=%d ", Date().timeIntervalSince(started),
+                    Double(clock() - cpu) / Double(CLOCKS_PER_SEC), status.directories, status.fileBytes)
+                    + "rebuilt=\(status.rebuilt ?? "no")")
         }
     }
 

@@ -101,7 +101,10 @@ struct CleanupPanel: View {
     /// One MOAB-wide scan. Each level is a filter over it, so switching levels never scans again.
     @State private var previews = [NukeLevel: CleanupPreview]()
     private var preview: CleanupPreview? { previews[tidy.intensity] }
+    /// A scan is running. The last results stay on screen, and can be acted on, until its own are ready.
     @State private var preparing = false
+    /// Finished results that wait for an open confirmation, so it never changes under the pointer.
+    @State private var next: [NukeLevel: CleanupPreview]?
     @State private var preparedScan: Scan?
     @State private var progress: SurveyProgress?
     /// Everything is in by default. People only ever take things out.
@@ -155,8 +158,15 @@ struct CleanupPanel: View {
         return lines.joined(separator: " ")
     }
 
+    /// There is nothing to act on before the running scan ends.
     private var loading: Bool {
-        preparing || plan == nil
+        guard let plan else { return true }
+        return preparing && (requiresRefresh || plan.findings.isEmpty)
+    }
+
+    /// What the running scan has found for this level so far.
+    private var found: Int64 {
+        progress?.found.reduce(0) { tidy.intensity.includes($1.key) ? $0 &+ $1.value : $0 } ?? 0
     }
 
     private var requiresRefresh: Bool {
@@ -177,9 +187,10 @@ struct CleanupPanel: View {
         VStack(alignment: .leading, spacing: 16) {
             NukeDial(
                 level: $tidy.intensity, plan: plan, count: chosen.count, bytes: bytes,
-                busy: loading || tidy.applying, progress: progress, status: scanTitle, hint: hint,
+                busy: loading || tidy.applying, progress: progress, found: found, status: scanTitle, hint: hint,
                 button: button(chosen.count, bytes),
-                disabled: loading || tidy.applying || (rescan && tidy.busy) || tidy.policyProblem != nil
+                disabled: loading || tidy.applying || (rescan && (tidy.busy || preparing))
+                    || tidy.policyProblem != nil
                     || (!rescan && chosen.isEmpty),
                 rescan: rescan,
                 partial: preview.map {
@@ -208,32 +219,27 @@ struct CleanupPanel: View {
             Text(confirmation)
         }
         .onChange(of: tidy.intensity) { expanded = nil }
+        .onChange(of: confirming) {
+            if !confirming, let next { show(next) }
+        }
         // The panel is open, so someone is waiting for this scan.
         .task(id: scan, priority: .attended) {
             progress = nil
             preparedScan = nil
             previews = [:]
+            next = nil
             excluded = []
             guard !scan.waiting, !tidy.applying else { preparing = false; return }
             preparing = true
-            let context = await tidy.actions.context(tidy.bollard(), scan.roots)
-            guard !Task.isCancelled else { return }
-            let result = await NukeLevel.moab.survey(context, keeping: scan.keeping) { value in
-                guard !Task.isCancelled else { return }
-                await MainActor.run {
-                    if !Task.isCancelled { progress = value }
-                }
-            }
-            guard !Task.isCancelled else { return }
-            // Build every level's list now, so switching levels never waits.
             let policy = tidy.policy
-            func build(_ survey: TidySurvey) async -> [NukeLevel: CleanupPreview] {
+            // Build every level's list at once, so switching levels never waits.
+            func build(_ inventory: DeveloperInventory) async -> [NukeLevel: CleanupPreview] {
                 await withTaskGroup(of: CleanupPreview.self) { group in
                     for level in NukeLevel.allCases {
                         group.addTask {
                             await CleanupPreview.build(
-                                level, survey: survey, policy: policy, roots: scan.roots,
-                                keeping: scan.keeping, inventory: result)
+                                level, survey: inventory.survey, policy: policy, roots: scan.roots,
+                                keeping: scan.keeping, inventory: inventory)
                         }
                     }
                     var all = [NukeLevel: CleanupPreview]()
@@ -241,19 +247,59 @@ struct CleanupPanel: View {
                     return all
                 }
             }
-            let built = await build(result.survey)
+            let saved = await Task.detached(priority: .attended) { SavedCleanup.load() }.value
+                .flatMap { $0.roots == scan.roots && $0.keeping == scan.keeping ? $0.inventory : nil }
+            if let saved {
+                let built = await build(saved)
+                guard !Task.isCancelled else { return }
+                show(built)
+            }
+            let context = await tidy.actions.context(tidy.bollard(), scan.roots)
             guard !Task.isCancelled else { return }
-            previews = built
-            preparedScan = scan
+            let found = await NukeLevel.moab.survey(context, keeping: scan.keeping) { value in
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    if !Task.isCancelled { progress = value }
+                }
+            }
+            guard !Task.isCancelled else { return }
+            var result = found
+            if let saved { result = found.with(found.survey.carrying(saved.survey)) }
+            let built = await build(result)
+            guard !Task.isCancelled else { return }
+            show(built)
             preparing = false
+            save(result)
             // Then correct the sizes to what deleting really frees: clones and hard links elsewhere keep their share.
             let measured = await TidyEngine.freeable(
                 built[.moab]?.plan.findings ?? [], seconds: 20, budget: 120)
             guard !Task.isCancelled else { return }
-            let corrected = await build(result.survey.with(measured))
+            let corrected = result.with(result.survey.with(measured))
+            let final = await build(corrected)
             guard !Task.isCancelled else { return }
-            previews = corrected
+            show(final)
+            save(corrected)
         }
+    }
+
+    private func save(_ inventory: DeveloperInventory) {
+        let record = SavedCleanup(roots: scan.roots, keeping: scan.keeping, inventory: inventory)
+        Task.detached(priority: .unattended) { record.save() }
+    }
+
+    /// Puts `built` on screen. What the person took out stays out, and so does anything new in a category they
+    /// took out completely.
+    private func show(_ built: [NukeLevel: CleanupPreview]) {
+        guard !confirming else { next = built; return }
+        next = nil
+        let off = (previews[.moab]?.categories ?? []).filter { group in
+            group.items.allSatisfy { excluded.contains($0.id) }
+        }.map(\.id)
+        for group in built[.moab]?.categories ?? [] where off.contains(group.id) {
+            excluded.formUnion(group.items.map(\.id))
+        }
+        previews = built
+        preparedScan = scan
     }
 
     private func button(_ count: Int, _ bytes: Int64) -> String {
@@ -272,6 +318,10 @@ struct CleanupPanel: View {
         if loading {
             if let progress { return "\(progress.completed) of \(progress.total) areas scanned" }
             return "Scanning moves nothing."
+        }
+        if preparing, let preview {
+            return
+                "As of \(preview.plan.created.formatted(date: .omitted, time: .shortened)). Checking for changes…"
         }
         if plan?.expired() == true { return "This scan is over four hours old." }
         if preview?.census.bollardProblem != nil {

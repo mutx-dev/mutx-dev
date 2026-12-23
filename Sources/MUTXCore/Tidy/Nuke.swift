@@ -308,12 +308,17 @@ package struct NukePlan: Sendable {
     }
 }
 
-package struct DeveloperInventory: Sendable {
+package struct DeveloperInventory: Sendable, Codable {
     package let survey: TidySurvey
     package let repositories: [URL]
     let folders: [URL]
     let keeping: [URL]
     package let problems: [String]
+
+    package func with(_ survey: TidySurvey) -> Self {
+        Self(
+            survey: survey, repositories: repositories, folders: folders, keeping: keeping, problems: problems)
+    }
 
     package struct Verification: Sendable {
         package var verified: [VerifiedCheckout] = []

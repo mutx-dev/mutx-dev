@@ -67,7 +67,7 @@ package final class SurveyCache: @unchecked Sendable {
 
     /// Opens the cache in `directory` and drops everything FSEvents reports changed since it was saved. Nil when
     /// another survey in this process holds it or FSEvents has no history for the home volume.
-    package static func begin(in directory: URL, home: URL, now: Date = Date(), timeout: TimeInterval = 20)
+    package static func begin(in directory: URL, home: URL, now: Date = Date(), timeout: TimeInterval = 60)
         -> SurveyCache?
     {
         guard
@@ -261,7 +261,8 @@ package enum DiskChanges {
     /// the history couldn't be read in time.
     static func since(_ cursor: UInt64, after start: UInt64, marker: URL, timeout: TimeInterval) -> Found? {
         try? FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true)
-        let target = SurveyCache.fold(marker.path)
+        // FSEvents reports physical paths.
+        let target = SurveyCache.fold(StorageLocation.physical(marker).path)
         let reader = Reader(marker: target, start: start)
         var context = FSEventStreamContext(
             version: 0, info: Unmanaged.passUnretained(reader).toOpaque(), retain: nil, release: nil,
@@ -280,7 +281,7 @@ package enum DiskChanges {
                 nil, callback, &context, ["/"] as CFArray, cursor, 0,
                 FSEventStreamCreateFlags(kFSEventStreamCreateFlagUseCFTypes | kFSEventStreamCreateFlagNoDefer))
         else { return nil }
-        let queue = DispatchQueue(label: "dev.mutx.survey-changes", qos: .utility)
+        let queue = DispatchQueue(label: "dev.mutx.survey-changes", target: .global(qos: .caller))
         FSEventStreamSetDispatchQueue(stream, queue)
         defer {
             FSEventStreamStop(stream)
@@ -296,7 +297,7 @@ package enum DiskChanges {
     }
 
     /// Collects events on the stream's queue until the marker shows up.
-    private final class Reader: @unchecked Sendable {
+    final class Reader: @unchecked Sendable {
         let marker: String
         let start: UInt64
         let done = DispatchSemaphore(value: 0)
@@ -312,10 +313,15 @@ package enum DiskChanges {
 
         func add(_ path: String, _ flags: FSEventStreamEventFlags, _ id: FSEventStreamEventId) {
             guard !finished else { return }
+            let dropped = kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
             if flags & FSEventStreamEventFlags(kFSEventStreamEventFlagHistoryDone) != 0 {
                 replayed = true
+            } else if flags & FSEventStreamEventFlags(dropped) != 0, id > start {
+                // On a busy Mac the live events that follow the history overflow almost every time. The next replay
+                // starts at `start` and reads them from the log, so nothing is lost. The stream is past `start`,
+                // which is all the marker would show, and its own event may be among the dropped.
+                marked = true
             } else {
-                let dropped = kFSEventStreamEventFlagUserDropped | kFSEventStreamEventFlagKernelDropped
                 let lost = kFSEventStreamEventFlagEventIdsWrapped | kFSEventStreamEventFlagRootChanged
                 if flags & FSEventStreamEventFlags(lost) != 0 {
                     found.everything = true

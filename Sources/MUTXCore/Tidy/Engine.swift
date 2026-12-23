@@ -1,11 +1,13 @@
 import Foundation
 
-/// Coalesced counts only. Findings stay private until overlap resolution and activity checks finish.
+/// Coalesced counts and sizes only. Findings stay private until overlap resolution and activity checks finish.
 package struct SurveyProgress: Sendable {
     package typealias Observer = @Sendable (SurveyProgress) async -> Void
     package let completed: Int
     package let total: Int
     package let checking: String
+    /// Bytes each finished rule found that can be removed.
+    package var found = [String: Int64]()
 }
 
 /// Runs rules and applies plans. Surveys only read; acting goes through `TidyExecutor`.
@@ -122,7 +124,16 @@ package enum TidyEngine {
                 if let progress, !Task.isCancelled, completed == active.count || .now >= nextUpdate {
                     let checking =
                         order.first { outcomes[$0] == nil }.map { active[$0].title } ?? "Verifying results"
-                    await progress(.init(completed: completed, total: active.count, checking: checking))
+                    let found = distinct(outcomes.compactMap { $0 }).map { outcome in
+                        (
+                            outcome.rule,
+                            outcome.findings.reduce(Int64(0)) { $1.actionable ? $0 &+ $1.bytes : $0 }
+                        )
+                    }
+                    await progress(
+                        .init(
+                            completed: completed, total: active.count, checking: checking,
+                            found: Dictionary(uniqueKeysWithValues: found)))
                     nextUpdate = .now.advanced(by: .milliseconds(250))
                 }
             }
@@ -233,53 +244,55 @@ package enum TidyEngine {
     /// twice. The outer finding wins; at equal paths the earlier rule wins. Path-less findings are kept once by id.
     /// Reports never act, so they neither shadow nor get shadowed.
     static func distinct(_ outcomes: [TidySurvey.Outcome]) -> [TidySurvey.Outcome] {
-        let kept = keep(outcomes.map(\.findings))
-        return outcomes.enumerated().map { index, outcome in
-            .init(
-                rule: outcome.rule,
-                findings: outcome.findings.indices.filter { kept.contains([index, $0]) }.map {
-                    outcome.findings[$0]
-                },
+        var kept = keep(outcomes.lazy.flatMap(\.findings))[...]
+        return outcomes.map { outcome in
+            defer { kept = kept.dropFirst(outcome.findings.count) }
+            return .init(
+                rule: outcome.rule, findings: zip(outcome.findings, kept).filter(\.1).map(\.0),
                 problem: outcome.problem, seconds: outcome.seconds)
         }
     }
 
     static func distinct(_ findings: [TidyFinding]) -> [TidyFinding] {
-        let kept = keep(findings.map { [$0] })
-        return findings.indices.filter { kept.contains([$0, 0]) }.map { findings[$0] }
+        zip(findings, keep(findings)).filter(\.1).map(\.0)
     }
 
-    private static func keep(_ groups: [[TidyFinding]]) -> Set<[Int]> {
-        let items = groups.enumerated().flatMap { group, findings in
-            findings.enumerated().map { (position: [group, $0], finding: $1, key: $1.path.map(key)) }
-        }
-        let ordered = items.sorted {
-            ($0.key?.count ?? 0, $0.position[0], $0.position[1]) < (
-                $1.key?.count ?? 0, $1.position[0], $1.position[1]
-            )
-        }
-        var paths = Set<[Substring]>()
+    /// Whether each finding stays. Sorted by path, everything inside a folder directly follows it, so one pass that
+    /// remembers the last path kept finds every overlap.
+    private static func keep(_ findings: some Sequence<TidyFinding>) -> [Bool] {
+        var kept = [Bool]()
+        var paths = [(key: [UInt8], position: Int)]()
         var ids = Set<String>()
-        var kept = Set<[Int]>()
-        for item in ordered {
-            if item.finding.action.kind == .report {
-                kept.insert(item.position)
-            } else if let key = item.key {
-                guard !(0...key.count).contains(where: { paths.contains(Array(key.prefix($0))) }) else {
-                    continue
-                }
-                paths.insert(key)
+        for (position, finding) in findings.enumerated() {
+            if finding.action.kind == .report {
+                kept.append(true)
+            } else if let path = finding.path {
+                kept.append(false)
+                paths.append((key(path), position))
             } else {
-                guard ids.insert(item.finding.id).inserted else { continue }
+                kept.append(ids.insert(finding.id).inserted)
             }
-            kept.insert(item.position)
+        }
+        paths.sort { a, b in
+            a.key == b.key ? a.position < b.position : a.key.lexicographicallyPrecedes(b.key)
+        }
+        var last: [UInt8]?
+        for (key, position) in paths where last.map(key.starts(with:)) != true {
+            last = key
+            kept[position] = true
         }
         return kept
     }
 
-    private static func key(_ path: String) -> [Substring] {
-        StorageLocation.physical(URL(filePath: path)).path.precomposedStringWithCanonicalMapping.lowercased()
-            .split(separator: "/")
+    /// The path in APFS's comparison form with a zero byte after each component. Zero sorts first, so `a/b` comes
+    /// before `a-b`, and `a` is never a prefix of `ab`.
+    private static func key(_ path: String) -> [UInt8] {
+        let folded = StorageLocation.physical(URL(filePath: path)).path.precomposedStringWithCanonicalMapping
+            .lowercased()
+        return folded.utf8.split(separator: UInt8(ascii: "/")).reduce(into: [0]) { key, part in
+            key += part
+            key.append(0)
+        }
     }
 
     /// Build a context with a fresh liveness census and the saved policy.
