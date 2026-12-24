@@ -144,7 +144,7 @@ struct AutomaticSwitch: View {
             Text(
                 tidy.policy.keepInTrash
                     ? "What you can rebuild or download again goes to Trash too, so you can put it back. Its space comes back when you empty Trash."
-                    : "What you can rebuild, download or check out again is deleted for good, so its space comes back at once. Everything else goes to Trash. Scheduled runs only delete caches and scratch."
+                    : "What you can rebuild, download or check out again is deleted for good, so its space comes back at once. Everything else goes to Trash."
             ).font(.system(size: 12)).foregroundStyle(Ink.muted)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -882,10 +882,9 @@ struct ActivityReceipt {
     init(_ run: TidyRun) {
         date = run.started.formatted(date: .abbreviated, time: .shortened) + " · " + run.trigger.label
         estimate = TidyOverview.reclaimed(run)
-        var trash = 0, held = 0, removed = 0, restored = 0, purged = 0, deleted = 0, retained = 0
+        var trash = 0, removed = 0, restored = 0, purged = 0, deleted = 0, retained = 0
         for entry in run.entries {
             switch entry.state {
-            case .trashed where entry.held: held += 1
             case .trashed: trash += 1
             case .restored: restored += 1
             case .purged: purged += 1
@@ -898,7 +897,6 @@ struct ActivityReceipt {
         if deleted > 0 { parts.append("\(deleted) deleted for good") }
         if retained > 0 { parts.append("\(retained) not fully deleted") }
         if trash > 0 { parts.append("\(trash) in Trash") }
-        if held > 0 { parts.append("\(held) held by MUTX") }
         if removed > 0 { parts.append("\(removed) removed") }
         if restored > 0 { parts.append("\(restored) put back") }
         if purged > 0 { parts.append("\(purged) permanently deleted") }
@@ -953,7 +951,7 @@ struct CleanupReportView: View {
                     .font(.system(size: 14, weight: .semibold)).monospacedDigit()
                 if let change = receipt.volume { Text(change).foregroundStyle(Ink.muted) }
                 if current.removed.contains(where: { $0.state == .deleted }) {
-                    Text("Items that rebuild themselves were deleted for good, so their space is free already.")
+                    Text("Items deleted for good have already given their space back.")
                         .foregroundStyle(Ink.muted)
                 }
                 if current.removed.contains(where: { $0.state == .retained }) {
@@ -962,7 +960,7 @@ struct CleanupReportView: View {
                     )
                     .foregroundStyle(Ink.muted)
                 }
-                if trashed.contains(where: { !$0.held }) {
+                if !trashed.isEmpty {
                     Text("Items in Trash still take up space. You can put them back until Trash is emptied.")
                         .foregroundStyle(Ink.muted)
                 }
@@ -1057,11 +1055,11 @@ private struct ReceiptEntry: View {
                 // Older vendor receipts store command arguments in the original field.
                 if entry.state == .removed {
                     Text(rule).fontWeight(.medium)
-                    Text(entry.label).foregroundStyle(Ink.muted).font(.system(size: 11))
+                    Text(entry.state.label).foregroundStyle(Ink.muted).font(.system(size: 11))
                 } else {
                     Text(path).fontWeight(.medium).lineLimit(1).truncationMode(.middle).help(entry.original)
                         .textSelection(.enabled)
-                    Text("\(rule) · \(entry.label)").foregroundStyle(Ink.muted).font(.system(size: 11))
+                    Text("\(rule) · \(entry.state.label)").foregroundStyle(Ink.muted).font(.system(size: 11))
                 }
                 if let revision = TidyFormat.revision(entry) {
                     Text(revision).font(.system(size: 11, design: .monospaced)).foregroundStyle(Ink.muted)
@@ -1242,20 +1240,8 @@ extension TidyAction {
         case .command:
             "Runs \(arguments.first.map { ($0 as NSString).lastPathComponent } ?? "a vendor tool") with fixed arguments."
         case .system:
-            "MUTX’s system helper checks it again as root and moves it to a holding folder. Undo puts it back; after the grace period the helper deletes it."
+            "MUTX’s system helper checks it again as root and deletes it for good."
         case .report: "Nothing. It’s listed so you know about it."
-        }
-    }
-}
-
-extension TidyEntry {
-    /// Held system items have no Trash: they wait in the helper's holding folder.
-    var label: String {
-        guard held else { return state.label }
-        switch state {
-        case .trashed: return "Held by MUTX"
-        case .purged: return "Deleted after the grace period"
-        default: return state.label
         }
     }
 }

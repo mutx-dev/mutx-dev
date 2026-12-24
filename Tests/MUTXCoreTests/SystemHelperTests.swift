@@ -231,81 +231,76 @@ import Testing
         #expect(refusal(.simulatorRuntime, f.roots.runtimes + "/iOS 16.simruntime") != nil)
     }
 
-    // MARK: Holding, Undo and purge
+    // MARK: Deleting
 
-    @Test func heldItemsGoBackOnlyToTheirOwnPlaceAndPurgeOnlyAfterTheGrace() throws {
-        let f = try Fixture()
-        try f.file("Library/Caches/org.example/blob", bytes: 8192)
-        let path = f.roots.caches + "/org.example"
-        let service = f.service()
-        let fingerprint = try #require(
-            f.gate().candidates(census: Self.idle, deadline: .distantFuture).first { $0.path == path }?
-                .fingerprint)
-        let run = UUID().uuidString.lowercased()
-        let id = UUID().uuidString.lowercased()
-
-        let held = try Self.hold(
-            service,
-            SystemHoldRequest(
-                id: id, run: run, cleanup: .libraryCache, path: path, fingerprint: fingerprint, hours: 720))
-        #expect(held.state == .held && held.original == path && held.bytes >= 8192)
-        #expect(!FileManager.default.fileExists(atPath: path))
-        #expect(FileManager.default.fileExists(atPath: held.held + "/blob"))
-        var info = stat()
-        #expect(lstat(f.roots.held, &info) == 0 && info.st_mode & 0o077 == 0)
-        #expect(service.store.held().map(\.id) == [id])
-
-        // The same id can't be used twice.
-        #expect(throws: SystemRefusal.self) {
-            _ = try Self.hold(
-                service,
-                SystemHoldRequest(
-                    id: id, run: run, cleanup: .libraryCache, path: path, fingerprint: fingerprint, hours: 720))
-        }
-
-        // Undo never replaces something new at the original place.
-        try f.file("Library/Caches/org.example/new")
-        #expect(throws: SystemRefusal.self) { try Self.done { service.restore(id, reply: $0) } }
-        try FileManager.default.removeItem(atPath: path)
-        try Self.done { service.restore(id, reply: $0) }
-        #expect(FileManager.default.fileExists(atPath: path + "/blob"))
-        #expect(service.store.items()[id]?.state == .restored && service.store.held().isEmpty)
-
-        // Hold again, then purge: refused within a day whatever the client asks, done after the grace.
-        let again = UUID().uuidString.lowercased()
-        let fresh = try #require(
-            f.gate().candidates(census: Self.idle, deadline: .distantFuture).first { $0.path == path }?
-                .fingerprint)
-        let second = try Self.hold(
-            service,
-            SystemHoldRequest(
-                id: again, run: run, cleanup: .libraryCache, path: path, fingerprint: fresh, hours: 720))
-        let store = service.store
-        #expect(throws: SystemRefusal.self) {
-            _ = try store.purge(again, graceHours: 0, now: second.date.addingTimeInterval(3600))
-        }
-        let purged = try store.purge(again, graceHours: 1, now: second.date.addingTimeInterval(25 * 3600))
-        #expect(purged.state == .purged && !FileManager.default.fileExists(atPath: second.held))
-        #expect(throws: SystemRefusal.self) { try Self.done { service.restore(again, reply: $0) } }
+    private func request(_ f: Fixture, _ path: String) throws -> SystemRemovalRequest {
+        let candidates = f.gate().candidates(census: Self.idle, deadline: .distantFuture)
+        let fingerprint = try #require(candidates.first { $0.path == path }?.fingerprint)
+        return SystemRemovalRequest(cleanup: .libraryCache, path: path, fingerprint: fingerprint, hours: 720)
     }
 
-    @Test func undoRefusesWhenTheOriginalFolderWasReplaced() throws {
+    @Test func approvedItemsAreDeletedInPlaceAndNothingElseIs() throws {
+        let f = try Fixture()
+        try f.file("Library/Caches/org.example/deep/er/blob", bytes: 8192)
+        try f.file("Library/Caches/org.neighbour/blob")
+        let outside = try f.file("Users/bob/notes")
+        let path = f.roots.caches + "/org.example"
+        try FileManager.default.createSymbolicLink(
+            atPath: path + "/link", withDestinationPath: f.root + "/Users/bob")
+        try FileManager.default.linkItem(atPath: outside, toPath: path + "/shared")
+
+        let removal = try Self.remove(f.service(), try request(f, path))
+        #expect(removal.problem == nil && removal.bytes >= 8192)
+        #expect(!FileManager.default.fileExists(atPath: path))
+        #expect(FileManager.default.fileExists(atPath: outside))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: f.roots.caches) == ["org.neighbour"])
+        #expect(!FileManager.default.fileExists(atPath: f.root + "/Library/Application Support"))
+    }
+
+    @Test func aSwapAfterTheCheckDeletesNothing() throws {
         let f = try Fixture()
         try f.file("Library/Caches/org.example/blob")
         let path = f.roots.caches + "/org.example"
-        let service = f.service()
-        let fingerprint = try #require(
-            f.gate().candidates(census: Self.idle, deadline: .distantFuture).first?.fingerprint)
-        let id = UUID().uuidString
-        _ = try Self.hold(
-            service,
-            SystemHoldRequest(
-                id: id, run: UUID().uuidString, cleanup: .libraryCache, path: path, fingerprint: fingerprint,
-                hours: 0))
-        try FileManager.default.moveItem(atPath: f.roots.caches, toPath: f.root + "/old-caches")
-        try FileManager.default.createDirectory(atPath: f.roots.caches, withIntermediateDirectories: true)
-        #expect(throws: SystemRefusal.self) { try Self.done { service.restore(id, reply: $0) } }
-        #expect(service.store.held().count == 1)
+        let checked = try f.gate().check(
+            .libraryCache, path: path, hours: 0, census: Self.idle, deadline: .distantFuture)
+        try FileManager.default.moveItem(atPath: path, toPath: f.root + "/aside")
+        try f.file("Library/Caches/org.example/new")
+        #expect(throws: SystemRefusal.self) { try SystemRemoval.remove(checked) }
+        #expect(FileManager.default.fileExists(atPath: path + "/new"))
+        #expect(FileManager.default.fileExists(atPath: f.root + "/aside/blob"))
+    }
+
+    @Test func aPartThatCantBeDeletedIsReported() throws {
+        let f = try Fixture()
+        try f.file("Library/Caches/org.example/free/blob")
+        let stuck = try f.file("Library/Caches/org.example/locked/blob")
+        let path = f.roots.caches + "/org.example"
+        #expect(chflags(stuck, UInt32(UF_IMMUTABLE)) == 0)
+        defer { chflags(stuck, 0) }
+        let removal = try Self.remove(f.service(), try request(f, path))
+        #expect(removal.problem?.hasPrefix("The helper couldn’t delete all of it") == true)
+        #expect(FileManager.default.fileExists(atPath: stuck))
+        #expect(!FileManager.default.fileExists(atPath: path + "/free"))
+    }
+
+    @Test func anOldHoldingFolderIsDeletedWithEverythingInIt() throws {
+        let f = try Fixture()
+        try f.file("Library/Application Support/MUTX/Held/run/id/Xcode.app/Contents/x")
+        try f.file("Library/Application Support/MUTX/Held/manifest.jsonl")
+        try f.file("Library/Application Support/Other/x")
+        SystemRemoval.clearHoldingFolder(f.roots)
+        #expect(
+            try FileManager.default.contentsOfDirectory(atPath: f.root + "/Library/Application Support")
+                == ["Other"])
+
+        // Never through a link.
+        try f.file("elsewhere/x")
+        try FileManager.default.createDirectory(
+            atPath: f.root + "/Library/Application Support/MUTX", withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: f.roots.held, withDestinationPath: f.root + "/elsewhere")
+        SystemRemoval.clearHoldingFolder(f.roots)
+        #expect(FileManager.default.fileExists(atPath: f.root + "/elsewhere/x"))
     }
 
     @Test func theServiceTrustsNothingTheClientSays() throws {
@@ -314,33 +309,26 @@ import Testing
         let path = f.roots.caches + "/org.example"
         let fingerprint = try #require(
             f.gate().candidates(census: Self.idle, deadline: .distantFuture).first?.fingerprint)
-        func request(_ fingerprint: String, id: String = UUID().uuidString, path: String = path)
-            -> SystemHoldRequest
-        {
-            SystemHoldRequest(
-                id: id, run: UUID().uuidString, cleanup: .libraryCache, path: path, fingerprint: fingerprint,
-                hours: 0)
+        func request(_ fingerprint: String, path: String = path) -> SystemRemovalRequest {
+            SystemRemovalRequest(cleanup: .libraryCache, path: path, fingerprint: fingerprint, hours: 0)
         }
         // Not an administrator.
         #expect(throws: SystemRefusal.self) {
-            _ = try Self.hold(f.service(administrator: false), request(fingerprint))
+            _ = try Self.remove(f.service(administrator: false), request(fingerprint))
         }
         #expect(throws: SystemRefusal.self) {
             try Self.done { f.service(administrator: false).purgePageCache(reply: $0) }
         }
-        // A changed identity, an id that isn't a UUID, a path outside the cleanup's folder, garbage.
-        #expect(throws: SystemRefusal.self) { _ = try Self.hold(f.service(), request("1:2:3:4")) }
+        // A changed identity, a path outside the cleanup's folder, garbage.
+        #expect(throws: SystemRefusal.self) { _ = try Self.remove(f.service(), request("1:2:3:4")) }
         #expect(throws: SystemRefusal.self) {
-            _ = try Self.hold(f.service(), request(fingerprint, id: "../../etc"))
-        }
-        #expect(throws: SystemRefusal.self) {
-            _ = try Self.hold(f.service(), request(fingerprint, path: f.root + "/Library/org.example"))
+            _ = try Self.remove(f.service(), request(fingerprint, path: f.root + "/Library/org.example"))
         }
         // Too recent: the client's idle hours never go below the cleanup's month.
-        #expect(throws: SystemRefusal.self) { _ = try Self.hold(f.service(days: 2), request(fingerprint)) }
+        #expect(throws: SystemRefusal.self) { _ = try Self.remove(f.service(days: 2), request(fingerprint)) }
         let service = f.service()
         let reply = Reply()
-        service.hold(Data("{}".utf8)) { reply.set($0, $1) }
+        service.remove(Data("{}".utf8)) { reply.set($0, $1) }
         #expect(reply.problem != nil && reply.data == nil)
         #expect(FileManager.default.fileExists(atPath: path))
     }
@@ -418,13 +406,12 @@ import Testing
         var value: Int { lock.withLock { count } }
     }
 
-    static func hold(_ service: SystemHelperService, _ request: SystemHoldRequest) throws -> SystemHeldItem {
+    static func remove(_ service: SystemHelperService, _ request: SystemRemovalRequest) throws -> SystemRemoval
+    {
         let reply = Reply()
-        service.hold(try JSONEncoder().encode(request)) { reply.set($0, $1) }
+        service.remove(try JSONEncoder().encode(request)) { reply.set($0, $1) }
         guard let data = reply.data else { throw SystemRefusal(reply.problem ?? "No reply.") }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(SystemHeldItem.self, from: data)
+        return try JSONDecoder().decode(SystemRemoval.self, from: data)
     }
 
     static func done(_ call: (@escaping @Sendable (String?) -> Void) -> Void) throws {

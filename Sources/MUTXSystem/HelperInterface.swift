@@ -46,7 +46,7 @@ package enum SystemNames {
 }
 
 /// The helper's whole XPC surface. Payloads are JSON so the Objective-C interface stays this small; the helper
-/// decodes and re-checks every one. There is no call that runs a command or deletes a path the client names.
+/// decodes and re-checks every one. There is no call that runs a command, and the only paths it deletes are ones its own checks allow.
 @objc package protocol SystemHelperXPC {
     /// `SystemHelperVersion.current`, so an app and a helper from different builds refuse each other.
     func version(reply: @escaping @Sendable (Int) -> Void)
@@ -54,20 +54,14 @@ package enum SystemNames {
     func measure(reply: @escaping @Sendable (Data?, String?) -> Void)
     /// `[SystemCandidate]`: root-owned items that pass every allowlist check right now.
     func candidates(reply: @escaping @Sendable (Data?, String?) -> Void)
-    /// `SystemHoldRequest` in, `SystemHeldItem` out. Moves one allowlisted item into the holding folder.
-    func hold(_ request: Data, reply: @escaping @Sendable (Data?, String?) -> Void)
-    /// Puts a held item back, by the id the helper recorded when it held it.
-    func restore(_ id: String, reply: @escaping @Sendable (String?) -> Void)
-    /// Deletes a held item once it has been held for at least `graceHours` (and never less than a day).
-    func purge(_ id: String, graceHours: Int, reply: @escaping @Sendable (String?) -> Void)
-    /// `[SystemHeldItem]` currently in the holding folder.
-    func held(reply: @escaping @Sendable (Data?, String?) -> Void)
+    /// `SystemRemovalRequest` in, `SystemRemoval` out. Checks one allowlisted item again and deletes it for good.
+    func remove(_ request: Data, reply: @escaping @Sendable (Data?, String?) -> Void)
     /// Runs `/usr/sbin/purge` so a benchmark can start with a cold page cache. At most once every five seconds.
     func purgePageCache(reply: @escaping @Sendable (String?) -> Void)
 }
 
 package enum SystemHelperVersion {
-    package static let current = 1
+    package static let current = 2
 }
 
 /// Why the helper refused. Nothing was changed.
@@ -128,63 +122,18 @@ package struct SystemCandidate: Codable, Sendable, Hashable {
     }
 }
 
-/// What the app asks the helper to hold. Ids are UUIDs from the app's journal, so Undo can name the item later.
-package struct SystemHoldRequest: Codable, Sendable, Hashable {
-    package let id: String
-    package let run: String
+/// What the app asks the helper to delete.
+package struct SystemRemovalRequest: Codable, Sendable, Hashable {
     package let cleanup: SystemCleanup
     package let path: String
     package let fingerprint: String
     /// The rule's idle time after policy. The helper never uses less than the cleanup's own minimum.
     package let hours: Int
 
-    package init(id: String, run: String, cleanup: SystemCleanup, path: String, fingerprint: String, hours: Int)
-    {
-        self.id = id
-        self.run = run
+    package init(cleanup: SystemCleanup, path: String, fingerprint: String, hours: Int) {
         self.cleanup = cleanup
         self.path = path
         self.fingerprint = fingerprint
         self.hours = hours
-    }
-}
-
-/// One item in the holding folder, as the helper's own manifest records it.
-package struct SystemHeldItem: Codable, Sendable, Hashable {
-    package enum State: String, Codable, Sendable {
-        /// Written before the move, so a crash leaves a record of where the item went.
-        case holding
-        case held, restored, purged, failed
-    }
-    package let id: String
-    package let run: String
-    package let cleanup: SystemCleanup
-    package let original: String
-    package let held: String
-    package let bytes: Int64
-    package let date: Date
-    package var state: State
-    package let device: Int64
-    package let inode: UInt64
-    package let parentDevice: Int64
-    package let parentInode: UInt64
-
-    package init(
-        id: String, run: String, cleanup: SystemCleanup, original: String, held: String, bytes: Int64,
-        date: Date,
-        state: State, device: Int64, inode: UInt64, parentDevice: Int64, parentInode: UInt64
-    ) {
-        self.id = id
-        self.run = run
-        self.cleanup = cleanup
-        self.original = original
-        self.held = held
-        self.bytes = bytes
-        self.date = date
-        self.state = state
-        self.device = device
-        self.inode = inode
-        self.parentDevice = parentDevice
-        self.parentInode = parentInode
     }
 }

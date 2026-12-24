@@ -38,6 +38,14 @@ package struct DiskIndexScope: Sendable, Equatable {
         skippedExtensions = fullDiskAccess ? [] : CoverageReport.promptingExtensions
     }
 
+    /// Home and the temporary folders, which is all the app's Storage check measures.
+    package static func storage(fullDiskAccess: Bool) -> Self {
+        Self(
+            home: FileManager.default.homeDirectoryForCurrentUser,
+            temporary: FileManager.default.temporaryDirectory, shared: URL(filePath: "/private/tmp"),
+            fullDiskAccess: fullDiskAccess, system: [])
+    }
+
     /// One folder and everything in it, under its own index file: `mutx --index --scope` times the index against
     /// other tools on the same tree.
     package init(root: URL, fullDiskAccess: Bool) {

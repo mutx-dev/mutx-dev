@@ -16,7 +16,7 @@ The confirmation for Deep and MOAB names the personal files included, how many i
 
 **Browser caches** in Deep and MOAB cover known web and code cache layouts under `~/Library/Caches` for supported Chromium browsers and Firefox. The `browser-caches` rule checks for a closed browser, an idle profile and 24 hours of inactivity by default. It skips unrecognized cache contents. History, cookies, logins and site data stay in place.
 
-**Personal files in MOAB** come from the same scans as **Storage**: media and media-only folders from 500 MB, installers, archives and disk images left in Downloads for 90 days, and standalone user-owned apps idle for 24 hours. Documents, managed libraries such as Photos, mail and iCloud-only files stay out. These rules never run on a schedule. Possible copies aren't part of any level, because matching names and sizes don't prove identical contents.
+**Personal files in MOAB** come from the same scans as **Storage**: media and media-only folders from 100 MB (5 MB in Downloads), installers, archives and disk images left in Downloads for 90 days, or at once when the archive is already unpacked beside it or the installer’s app is installed, and standalone user-owned apps idle for 24 hours. Documents, managed libraries such as Photos, mail and iCloud-only files stay out. These rules never run on a schedule. **Old renders and drafts** (`personal-renders`) finds video, frames and audio from 100 MB in render, draft, cache or archive folders of your projects, untouched for three days and not in Git. Anything named as final, master or delivered stays. **Copies** also compares with Documents, where files always stay. Possible copies aren't part of any level, because matching names and sizes don't prove identical contents.
 
 ## Safety model
 
@@ -61,7 +61,7 @@ Without Full Disk Access macOS won't let MUTX list `~/.Trash`. MUTX opens the fo
 - `removeWorktree`: for a clean linked worktree. At plan time MUTX records its commit, branch and a hash of `git status`. Just before acting, under a per-repository lock, it recomputes them, and it refuses if anything changed or Git is mid-operation. It then moves the folder to Trash, then Git's record of the worktree, but only if a dry-run prune lists exactly that entry. It never runs a real prune, `git clean` or `--force`. Undo puts the record back, then the folder, then runs `git worktree repair`.
 - `pruneWorktrees`: removes admin data only.
 - `command`: a short allowlist of vendor commands, such as `xcrun simctl delete <udid>`.
-- `system`: a root-owned item that the optional system helper checks again as root and moves into its holding folder. See [System areas and Endpoint Security](#system-areas-and-endpoint-security).
+- `system`: a root-owned item that the optional system helper checks again as root and deletes for good. See [System areas and Endpoint Security](#system-areas-and-endpoint-security).
 
 **Agent worktrees.** MUTX keeps a checkout for any of the following reasons.
 
@@ -105,7 +105,7 @@ A command's removal can't be undone from Trash. The journal records it as remove
 
 **New rules:** a rule an update adds that is `regenerable` joins automatic tidying when the master switch is on, and the app names it. Any other new rule suggests until the person chooses.
 
-**Trash and recovery.** Automatic moves stay in Trash for at least `policy.graceHours` (72 hours by default). Zero leaves them there until you empty Trash. MUTX only purges an automatic move if its identity still matches and the folder and its contents have stayed unchanged since the move. Missing timestamps, including older receipts, keep the item in Trash. Manual moves stay until you empty it. The optional helper holds system items separately. Those expire after the configured period even with automatic cleanup off, subject to the helper’s minimum hold. Vendor commands and items that can be recreated ([deleted for good](#deleted-for-good)) bypass Trash. Deleting any simulator requires individual review because its apps and data cannot be recovered.
+**Trash and recovery.** Automatic moves stay in Trash for at least `policy.graceHours` (72 hours by default). Zero leaves them there until you empty Trash. MUTX only purges an automatic move if its identity still matches and the folder and its contents have stayed unchanged since the move. Missing timestamps, including older receipts, keep the item in Trash. Manual moves stay until you empty it. Vendor commands and items that can be recreated ([deleted for good](#deleted-for-good)) bypass Trash. Deleting any simulator requires individual review because its apps and data cannot be recovered.
 
 **Corrections:** MUTX learns from the person without a model. Putting back an item a rule removed (Undo, `mutx --undo`), or protecting a path a rule found in the last survey, records a correction for that rule in `policy.json` under `corrections`, with the item, its scope and the date. The scope is the item's folder, or for worktree removals the repository (its common Git directory). Corrections only ever make a rule ask first:
 
@@ -129,13 +129,13 @@ A command's removal can't be undone from Trash. The journal records it as remove
 
 ### Deleted for good
 
-A plain move (`trash`) for a `regenerable` rule skips Trash, so the space comes back without emptying it. When a person starts the cleanup, these skip it too:
+These skip Trash, so the space comes back without emptying it, whether a person or a schedule starts the cleanup:
 
-- `recoverable` rules, whose items a tool downloads or builds again.
+- Plain moves (`trash`) for `regenerable` and `recoverable` rules, whose items a tool builds or downloads again.
 - Developer outputs, developer caches and browser caches from the one-time reviews.
 - Linked worktrees that are clean and whose ignored files are all build output, installed dependencies or symbolic links, which hold nothing themselves. Commits stay in the repository, a detached HEAD is pinned under `refs/mutx/`, and the receipt keeps the `git worktree add` command. A worktree with any other ignored file, such as an export or a log, goes to Trash.
 
-Scheduled and other unattended runs delete only `regenerable` items for good. `irreplaceable` rules, verified checkouts, personal files and apps, commands and system items still go to Trash or the helper’s holding folder, with Undo.
+`irreplaceable` rules, verified checkouts, and personal files and apps still go to Trash, with Undo. A worktree or a checkout with a broken Git link that goes to Trash leaves its installed dependencies and build output behind first: `node_modules`, `.build`, `target`, `Pods`, virtual environments and tool caches are deleted when the manifest beside them, or a `pyvenv.cfg` inside, shows which tool made them. Put Back returns everything else. Unattended runs never touch system items.
 
 Every check up to the move is the same: the identity fingerprint, the settled walk, liveness and the parent folder's identity. MUTX writes the intent first, with where the item is going. It then renames the item into `Purge/<run>/<entry>` beside the journal, relative to the folder descriptor the checks used and never replacing anything (`RENAME_EXCL`). That is one rename per item. Worktrees, and items whose checks need no activity census of their own, are removed up to eight at once. If something else took the item's place, MUTX puts it back, or else moves it to Trash, and refuses. If both fail, it stays where it is and the refusal says where; it never gets a journal entry, so nothing deletes it. The journal records the item as `deleted`, with what it promised to free. It has no Put Back; History, the cleanup result, `--tidy` and `--recovery` say it was deleted for good.
 
@@ -242,22 +242,19 @@ Both are optional and off by default. Neither sends anything off the Mac.
 
 ### The system helper
 
-Settings → Access → **Measure and tidy system areas** (also on the onboarding permissions step) registers a LaunchDaemon with `SMAppService.daemon(plistName: "dev.mutx.desktop.helper.plist")`. The plist ships in `Contents/Library/LaunchDaemons`; its `BundleProgram` is `Contents/MacOS/MUTXHelper`, a separate executable in the app bundle. macOS asks you to approve it in System Settings → General → Login Items & Extensions. It starts on demand when MUTX connects and exits a minute after the last connection. Turning the switch off deletes held items whose grace ran out, then unregisters it; anything still held waits in the holding folder until you turn it on again.
+Settings → Access → **Measure and tidy system areas** (also on the onboarding permissions step) registers a LaunchDaemon with `SMAppService.daemon(plistName: "dev.mutx.desktop.helper.plist")`. The plist ships in `Contents/Library/LaunchDaemons`; its `BundleProgram` is `Contents/MacOS/MUTXHelper`, a separate executable in the app bundle. macOS asks you to approve it in System Settings → General → Login Items & Extensions. It starts on demand when MUTX connects and exits a minute after the last connection. Turning the switch off unregisters it.
 
-The helper offers one narrow XPC Mach service, `dev.mutx.desktop.helper`. Every connection must come from MUTX's own signature, `anchor apple generic and identifier "dev.mutx.desktop" and certificate leaf[subject.OU] = "95MRXX25LF"`, which `NSXPCConnection.setCodeSigningRequirement` checks on every message. Debug builds run as `dev.mutx.desktop.debug.helper` and accept only the ad hoc signed debug app (`identifier "dev.mutx.desktop.debug"`), which anyone could imitate, so they are for development only. The app checks the helper's signature the same way. Moving, restoring, purging and the page cache need the connecting user to be an administrator; measuring doesn't.
+The helper offers one narrow XPC Mach service, `dev.mutx.desktop.helper`. Every connection must come from MUTX's own signature, `anchor apple generic and identifier "dev.mutx.desktop" and certificate leaf[subject.OU] = "95MRXX25LF"`, which `NSXPCConnection.setCodeSigningRequirement` checks on every message. Debug builds run as `dev.mutx.desktop.debug.helper` and accept only the ad hoc signed debug app (`identifier "dev.mutx.desktop.debug"`), which anyone could imitate, so they are for development only. The app checks the helper's signature the same way. Deleting and the page cache need the connecting user to be an administrator; measuring doesn't.
 
 | Call | What it does |
 |---|---|
 | `version` | The interface version. App and helper from different builds refuse each other. |
 | `measure` | Sizes of root-only areas: `/private/var/db` with `diagnostics` and `uuidtext`, the Spotlight index, `/private/var/log`, `/private/var/vm`, `/Library/Caches`, `/Library/Developer/CoreSimulator`, `/Library/Updates`, each macOS installer app, and other accounts' `/private/var/folders` as one total with a folder count. Sizes only, never names inside. |
 | `candidates` | Root-owned items that pass every check below right now. |
-| `hold(request)` | Moves one item into the holding folder after checking it again. |
-| `restore(id)` | Puts a held item back. |
-| `purge(id, graceHours)` | Deletes a held item after the grace period, never less than a day. |
-| `held` | Items in the holding folder. |
+| `remove(request)` | Checks one item again and deletes it for good. |
 | `purgePageCache` | Runs `/usr/sbin/purge`, at most every five seconds. Only `mutx --purge-page-cache` calls it, for `COLD=1 Tools/bench.sh`. |
 
-There is no call that runs a command or deletes a path the client names. A hold names one of five cleanups and a path, and the helper decides the rest:
+There is no call that runs a command and no general way to delete a path. A request names one of five cleanups and a path, and the helper decides the rest:
 
 | Cleanup | Folder | Evidence |
 |---|---|---|
@@ -269,11 +266,11 @@ There is no call that runs a command or deletes a path the client names. A hold 
 
 **Checked again as root, every time.** The path is absolute and plain and its folder is exactly the cleanup's folder. The folder opens without following any symbolic link (`O_NOFOLLOW_ANY`) and belongs to root. The item is not a link, belongs to root and is on the same volume. The cleanup's evidence holds. No `.mutx-keep` sits above it and no protected name inside it. Everything inside is readable and unchanged for the cleanup's idle time (30 days, 7 for simulator caches) or the rule's, if longer. No process of any user or of the system holds it: the helper takes its own census of every process's working directory, executable, open and mapped files, and an incomplete census refuses. Its identity still matches the finding's fingerprint.
 
-**Holding, Undo and grace.** The move is one rename on the same volume (`RENAME_EXCL`), through the folder descriptor the checks used, into `/Library/Application Support/MUTX/Held/<run>/<id>/`, which only root can read. The helper writes its own manifest there before and after the move, and MUTX's journal records the held path. Undo asks the helper by id; it moves the item back only while it and its original folder are the ones it recorded, and never replaces anything. After `policy.graceHours` the next tidy run asks the helper to delete it. Nothing root-owned is ever deleted directly. A refusal from the helper changes nothing and isn't counted as a failure.
+**Deleting.** The item goes at once and for good, right after those checks; there is no Undo and nothing is set aside. The helper compares its identity once more, then deletes it through folder descriptors only, without following a symbolic link or entering another volume, so nothing swapped in meanwhile can lead it elsewhere. If part of an item can't be deleted, the rest still goes and MUTX reports a failure. A refusal changes nothing and isn't counted as a failure. Versions before 3.4 moved items to `/Library/Application Support/MUTX/Held` instead; the helper deletes that folder when it starts.
 
 The rules add your own gates: your protected paths, your process census and your `xcode-select`. Markers inside folders you can't read are the helper's to check.
 
-`kern.maxvnodes` stays as macOS sets it: no measurement here shows MUTX's scans reaching the vnode limit. macOS may refuse to move an app in `/Applications` without App Management permission; the helper then reports the refusal and changes nothing. That path hasn't been exercised as root yet.
+`kern.maxvnodes` stays as macOS sets it: no measurement here shows MUTX's scans reaching the vnode limit. macOS may refuse to delete an app in `/Applications` without App Management permission; the helper then reports the refusal and changes nothing. That path hasn't been exercised as root yet.
 
 ### Endpoint Security
 
@@ -319,7 +316,7 @@ New worktree receipts include the local Git directory, branch if attached and fu
 
 When MUTX knows how the item can be recreated, `recreate.kind` identifies the recovery method and `recreate.steps` describes it. These steps cover linked worktrees, verified GitHub checkouts, generated developer output, dependencies and known caches. MUTX supplies these instructions from its own rules and never executes them. If the method is unknown, `recreate` is `null`.
 
-One-time actions require a new selection in the app after Undo. These include `browser-caches` and `developer-outputs` in Deep or MOAB, plus `developer-worktrees`, `developer-caches`, `verified-github-checkouts`, `personal-media`, `personal-copies` and `personal-apps` in MOAB. Schedules, command-line plans, MCP approvals and Redo cannot repeat those actions. Keep the Trash copy of personal files you may want back.
+One-time actions require a new selection in the app after Undo. These include `browser-caches` and `developer-outputs` in Deep or MOAB, plus `developer-worktrees`, `developer-caches`, `verified-github-checkouts`, `personal-media`, `personal-renders`, `personal-copies` and `personal-apps` in MOAB. Schedules, command-line plans, MCP approvals and Redo cannot repeat those actions. Keep the Trash copy of personal files you may want back.
 
 `mutx --worktrees` shows removal evidence and the reasons MUTX keeps each checkout. Its JSON output remains an array of rule groups. A partial survey returns exit code 2 with a `problem` on affected groups or `census: false` for an incomplete process check. The MCP `worktrees` tool returns the same results.
 
@@ -438,7 +435,7 @@ Each one is optional. Onboarding shows all of them on one step, with what you lo
 | Notifications | Low disk space, fast growth and what a scheduled tidy reclaimed. | Status shows only in the app and menu bar. |
 | Background item | The hourly LaunchAgent (`SMAppService.agent`) that runs `MUTX --tidy --trigger scheduled`. macOS lists it under Login Items → Allow in the Background. | No hourly cleanup runs. You can still clean up manually. |
 | Login item | Opens MUTX at login, so free space and the last tidy stay in the menu bar. | Open MUTX yourself after a restart. |
-| System helper | Measures root-only areas and moves old installers, Xcode copies, simulator files and caches you approve into a holding folder (`SMAppService.daemon`). Approved in Login Items. | System areas stay unmeasured and untouched. |
+| System helper | Measures root-only areas and deletes old installers, Xcode copies, simulator files and caches you approve (`SMAppService.daemon`). Approved in Login Items. | System areas stay unmeasured and untouched. |
 | Endpoint Security | Only in builds with an Endpoint Security profile. Shows which agent wrote what, and where. Approved in Login Items & Extensions, plus Full Disk Access for the extension. | MUTX sees folder sizes, not who wrote them. |
 
 MUTX detects Full Disk Access by opening files only that permission allows, such as `~/Library/Safari/Bookmarks.plist` and the system `TCC.db`. These fail with `EPERM` and never prompt. Recent macOS versions keep no per-user `TCC.db`, so it isn't used as a probe. When macOS offers to quit and reopen MUTX after the switch is turned on, onboarding resumes at the same step.

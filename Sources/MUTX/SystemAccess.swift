@@ -1,3 +1,4 @@
+import Darwin
 import AppKit
 import MUTXCore
 import MUTXSystem
@@ -63,9 +64,10 @@ final class SystemAccess {
                 if service.status != .enabled && service.status != .requiresApproval { try service.register() }
                 if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
             } else if service.status.registered {
-                // Held items whose grace ran out go now; the rest wait in the holding folder until it's back on.
-                let grace = TidyPolicy.load().graceHours
-                _ = await TidyJournal.shared.purge(graceHours: grace, now: Date(), heldOnly: true)
+                // Starting the helper deletes a holding folder that an earlier version left.
+                if Darwin.access(SystemRoots.heldFolder, F_OK) == 0 {
+                    _ = try? await SystemHelperClient.live.measure()
+                }
                 try await service.unregister()
             }
         } catch {
@@ -147,7 +149,7 @@ struct SystemAccessRows: View {
             PermissionRow(
                 icon: "internaldrive", title: "Measure and tidy system areas",
                 detail:
-                    "A small helper measures system caches, logs and simulator files, and moves old installers, Xcode copies and caches you approve into a holding folder you can undo.",
+                    "A small helper measures system caches, logs and simulator files, and deletes the old installers, Xcode copies and caches you approve. Deleting can’t be undone.",
                 without: "Without it, system folders stay unmeasured and untouched.",
                 state: state(access.helper) { await access.setHelper($0) }
             ) { SMAppService.openSystemSettingsLoginItems() }

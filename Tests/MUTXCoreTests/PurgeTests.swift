@@ -103,24 +103,53 @@ import Testing
         for url in [downloads, evidence, folder, scratch] { #expect(exists(url)) }
     }
 
-    @Test func onlyAPersonDeletesWhatToolsDownloadAgain() throws {
+    @Test func whatToolsDownloadAgainNeverGoesToTrash() async throws {
         let fixture = try TidyFixture()
-        let item = try fixture.file("home/scratch/download.zip")
-        func forGood(_ rule: any TidyRule, attended: Bool) throws -> Bool {
-            TidyExecutor.removesForGood(
-                try fixture.finding(item, rule: rule.id), rule: rule, policy: fixture.policy, attended: attended
-            )
+        let downloads = StubRule(id: "downloads", safety: .recoverable)
+        let item = try fixture.file("home/scratch/modules/a/b.js").deletingLastPathComponent()
+        for rule in [downloads, DeveloperOutputRule(), BrowserCacheRule()] as [any TidyRule] {
+            let finding = try fixture.finding(item, rule: rule.id)
+            #expect(TidyExecutor.removesForGood(finding, rule: rule, policy: fixture.policy))
         }
-        for rule in [
-            StubRule(id: "downloads", safety: .recoverable), DeveloperOutputRule(), BrowserCacheRule(),
+        let evidence = StubRule(id: "evidence", safety: .irreplaceable)
+        #expect(
+            !TidyExecutor.removesForGood(
+                try fixture.finding(item, rule: evidence.id), rule: evidence, policy: fixture.policy))
+
+        var policy = fixture.policy
+        policy.automatic = true
+        policy.modes["downloads"] = .automatic
+        policy.consented = ["downloads"]
+        let run = await fixture.executor([downloads], purge: true).apply(
+            TidyPlan(findings: [try fixture.finding(item, rule: "downloads")], created: Date()),
+            trigger: .scheduled, context: fixture.context(policy: policy))
+        #expect(run.entries.map(\.state) == [.deleted])
+        await Purger.shared.drained()
+    }
+
+    @Test func aCheckoutGoesToTrashWithoutItsDependencies() async throws {
+        let fixture = try TidyFixture()
+        var rule = StubRule(id: "orphans", safety: .irreplaceable)
+        rule.group = .worktrees
+        let tree = try fixture.folder("home/scratch/orphan")
+        let kept = ["package.json", "src/main.js", "notes/node_modules/mine.txt", "Package.swift", "target/x"]
+        let gone = [
+            "node_modules/a/b.js", ".build/debug/x", "src/__pycache__/m.pyc", "py/.venv/pyvenv.cfg",
+            "py/.venv/bin/activate", "py/.venv/lib/python3.13/site-packages/a.py",
         ]
-            as [any TidyRule]
-        {
-            #expect(try forGood(rule, attended: true))
-            #expect(try !forGood(rule, attended: false))
+        for path in kept + gone { _ = try fixture.file("home/scratch/orphan/" + path) }
+        let executor = fixture.executor([rule], purge: true)
+        let run = await executor.apply(
+            TidyPlan(findings: [try fixture.finding(tree, rule: "orphans")], created: Date()),
+            trigger: .manual, context: fixture.context())
+        let entry = try #require(run.entries.first, "\(run.skipped)")
+        let trashed = URL(filePath: try #require(entry.trashed))
+        for path in kept { #expect(exists(trashed.appending(path: path)), "\(path)") }
+        for path in ["node_modules", ".build", "src/__pycache__", "py/.venv"] {
+            #expect(!exists(trashed.appending(path: path)), "\(path)")
         }
-        #expect(try forGood(StubRule(id: "scratch"), attended: false))
-        #expect(try !forGood(StubRule(id: "evidence", safety: .irreplaceable), attended: true))
+        #expect(await executor.restore([entry]).isEmpty)
+        #expect(exists(tree.appending(path: "src/main.js")))
     }
 
     @Test func aPurgeFolderMUTXCantUseFallsBackToTrash() async throws {

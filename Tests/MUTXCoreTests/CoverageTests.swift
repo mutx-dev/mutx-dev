@@ -326,10 +326,9 @@ private final class CoverageFixture {
             var available: Bool { true }
             func measure() async throws -> [SystemMeasurement] { measurements }
             func candidates() async throws -> [SystemCandidate] { [] }
-            func hold(_ request: SystemHoldRequest) async throws -> SystemHeldItem { throw SystemRefusal("no") }
-            func restore(_ id: String) async throws {}
-            func purge(_ id: String, graceHours: Int) async throws {}
-            func held() async throws -> [SystemHeldItem] { [] }
+            func remove(_ request: SystemRemovalRequest) async throws -> SystemRemoval {
+                throw SystemRefusal("no")
+            }
             func purgePageCache() async throws {}
         }
         let f = try CoverageFixture()

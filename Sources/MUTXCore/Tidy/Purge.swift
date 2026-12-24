@@ -185,6 +185,57 @@ enum PurgeTree {
         return empty && (unlinkat(parent, name, AT_REMOVEDIR) == 0 || errno == ENOENT)
     }
 
+    /// Deletes the installed dependencies and build output anywhere inside the checkout `name` of the open folder
+    /// `parent`. Each kind needs the file beside or inside it that proves which tool made it. True when any went.
+    static func strip(_ name: String, in parent: Int32, device: dev_t) -> Bool {
+        let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_dev == device, let entries = names(fd) else { return false }
+        let siblings = Set(entries.map(text))
+        var stripped = false
+        for entry in entries {
+            let child = text(entry)
+            guard child != ".git", fstatat(fd, entry, &info, AT_SYMLINK_NOFOLLOW) == 0,
+                info.st_mode & S_IFMT == S_IFDIR
+            else { continue }
+            if rebuildable(child, beside: siblings, in: fd) {
+                _ = remove(entry, in: fd, device: device)
+                stripped = true
+            } else if strip(child, in: fd, device: device) {
+                stripped = true
+            }
+        }
+        return stripped
+    }
+
+    private static func rebuildable(_ name: String, beside siblings: Set<String>, in parent: Int32) -> Bool {
+        switch name {
+        case "node_modules", ".next", ".nuxt", ".turbo", ".svelte-kit", ".parcel-cache":
+            siblings.contains("package.json")
+        case ".build": siblings.contains("Package.swift")
+        case "target": siblings.contains("Cargo.toml")
+        case "Pods": siblings.contains("Podfile")
+        case ".venv", "venv": standardEnvironment(name, in: parent)
+        case "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache": true
+        default: false
+        }
+    }
+
+    /// People and agents keep other work in Python environments too. Only one with nothing extra at its top goes.
+    private static func standardEnvironment(_ name: String, in parent: Int32) -> Bool {
+        let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        guard let entries = names(fd).map({ Set($0.map(text)) }) else { return false }
+        return entries.isSuperset(of: ["pyvenv.cfg", "bin", "lib"])
+            && entries.isSubset(of: [
+                "pyvenv.cfg", "bin", "lib", "lib64", "include", "share", "etc", ".gitignore", ".lock",
+                "CACHEDIR.TAG", ".DS_Store",
+            ])
+    }
+
     /// A NUL-terminated entry name as text.
     static func text(_ name: [CChar]) -> String {
         String(decoding: name.dropLast().map { UInt8(bitPattern: $0) }, as: UTF8.self)

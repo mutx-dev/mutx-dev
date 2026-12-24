@@ -85,7 +85,6 @@ struct ReviewSelection {
     let estimate: Int64
     let repos: [TidyFinding]
     let commands: [TidyFinding]
-    let held: Int
     /// Items deleted for good instead of moved to Trash.
     let deleting: Int
 
@@ -98,13 +97,12 @@ struct ReviewSelection {
         estimate = selected.reduce(0) { $0 &+ $1.promised }
         repos = selected.filter { $0.rule == VerifiedCheckout.ruleID }
         commands = selected.filter { $0.action.kind == .pruneWorktrees || $0.action.kind == .command }
-        held = selected.count { $0.action.kind == .system }
         deleting = selected.count { TidyEngine.removesForGood($0, policy: policy) }
     }
 
     var confirmation: String {
         var lines = [String]()
-        let trash = selected.count - commands.count - held - deleting
+        let trash = selected.count - commands.count - deleting
         if deleting > 0 {
             lines.append(
                 "\(deleting) \(deleting == 1 ? "item" : "items") you can rebuild, download or check out again \(deleting == 1 ? "is" : "are") deleted for good, so the space comes back at once."
@@ -121,7 +119,6 @@ struct ReviewSelection {
             )
             lines += repos.map { "• \($0.title)  \($0.url?.shortPath ?? "")" }
         }
-        if held > 0 { lines.append("\(held) system items will be held until their grace period ends.") }
         if !commands.isEmpty {
             lines.append("\(commands.count) operations can’t be undone.")
             lines += commands.map { "• \($0.title)" }
@@ -222,7 +219,7 @@ struct TidyReview: View {
         let irreversible = !list.commands.isEmpty
         let verb =
             request.nuke != nil
-            ? "Nuke" : irreversible || list.held > 0 || list.deleting > 0 ? "Apply" : "Move to Trash"
+            ? "Nuke" : irreversible || list.deleting > 0 ? "Apply" : "Move to Trash"
         return VStack(alignment: .leading, spacing: 13) {
             HStack(alignment: .center, spacing: 11) {
                 if let level = request.nuke?.level {

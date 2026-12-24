@@ -253,7 +253,7 @@ private struct DeveloperScanResult: Sendable {
     var problems = Set<String>()
 }
 
-private struct DeveloperDiscovery {
+struct DeveloperDiscovery {
     let reader = DirectoryReader()
     let outputReader = DirectoryReader()
     private static let skip: Set<String> = [
@@ -306,7 +306,7 @@ private struct DeveloperDiscovery {
         return nil
     }
 
-    func review(_ survey: TidySurvey, in original: TidyContext) -> DeveloperScanResult {
+    fileprivate func review(_ survey: TidySurvey, in original: TidyContext) -> DeveloperScanResult {
         var found = DeveloperScanResult()
         let rule = DeveloperOutputRule()
         guard original.policy.mode(for: rule) != .off else { return found }
@@ -346,7 +346,7 @@ private struct DeveloperDiscovery {
         return found
     }
 
-    func walk(_ context: TidyContext) -> DeveloperScanResult {
+    fileprivate func walk(_ context: TidyContext) -> DeveloperScanResult {
         let rule = DeveloperOutputRule()
         let enabled = context.policy.mode(for: rule) != .off && context.liveness.summary.complete
         var found = DeveloperScanResult()

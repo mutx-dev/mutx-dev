@@ -25,7 +25,6 @@ extension Tidier {
             lines.append("Run \(run.id) · \(Self.stamp(run.started)) · \(run.trigger.rawValue)")
             let entries = run.entries.map { entry -> [String: Any] in
                 let ready = entry.state == .trashed && available.contains(entry.id)
-                let system = entry.state == .trashed && entry.held
                 // Pathless vendor actions record their arguments as the original. Never return them as a path.
                 let path = entry.state == .removed ? nil : entry.original
                 let recreate = Self.recreation(entry)
@@ -43,7 +42,7 @@ extension Tidier {
                 return [
                     "id": entry.id, "rule": entry.rule, "path": path ?? NSNull(),
                     "state": entry.state.rawValue, "bytes": entry.bytes,
-                    "undoable": system ? NSNull() : ready as Any, "undo": undo.map { $0 as Any } ?? NSNull(),
+                    "undoable": ready, "undo": undo.map { $0 as Any } ?? NSNull(),
                     "guidance": guidance,
                     "recreate": recreate.map { plan -> Any in
                         ["kind": plan.kind, "steps": plan.steps] as [String: Any]
@@ -78,7 +77,6 @@ extension Tidier {
         case .retained:
             return
                 "MUTX started deleting this for good because it can be recreated, but couldn’t finish. It has no Trash copy. MUTX tries again next launch."
-        case .trashed where entry.held: return "The system helper checks availability when you request Undo."
         case .trashed, .purged: break
         }
         return entry.state == .purged

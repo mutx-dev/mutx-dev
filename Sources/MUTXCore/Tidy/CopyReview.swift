@@ -18,7 +18,7 @@ extension SpaceReview {
 /// Executor only. No ordinary survey, policy or schedule can ask this rule to discover a file.
 struct CopyReviewRule: TidyRule {
     static let ruleID = "personal-copies"
-    fileprivate static let areas: [MediaArea] = [.downloads, .movies, .music, .pictures]
+    fileprivate static let areas: [MediaArea] = [.downloads, .movies, .music, .pictures, .documents]
     /// Large files of one type and exactly one length are suggested even with different names, such as a renamed
     /// export or a second download. Smaller ones need a matching name too. Compare still decides.
     static let renamedMinimum: Int64 = 50_000_000
@@ -56,8 +56,10 @@ struct CopyReviewRule: TidyRule {
 
     func activityTargets(for finding: TidyFinding, in context: TidyContext) -> [URL] {
         guard let pair = pair(finding, context) else { return [] }
-        var urls = pair
-        for file in pair {
+        // Nothing acts on a file in Documents. `retained` checks that it hasn’t changed since the comparison.
+        let documents = MediaArea.documents.root(context.home).path + "/"
+        var urls = pair.filter { !$0.path.hasPrefix(documents) }
+        for file in urls {
             let parts = file.path.dropFirst(context.home.path.count + 1).split(separator: "/")
             guard parts.count > 2 else { continue }
             let folder = context.home.appending(
@@ -74,6 +76,8 @@ struct CopyReviewRule: TidyRule {
             let target = finding.path, target.hasPrefix(prefix)
         else { return nil }
         let paths = [String(target.dropFirst(prefix.count)), finding.action.arguments[0]]
+        // Documents is where people keep things, so a copy there always stays.
+        guard !paths[0].hasPrefix(MediaArea.documents.rawValue + "/") else { return nil }
         for path in paths {
             let parts = path.split(separator: "/", omittingEmptySubsequences: false)
             guard (2...CopyScan.maximumDepth + 2).contains(parts.count),
@@ -122,9 +126,11 @@ private final class CopyScan {
         let identity: PathIdentity
         let numbered: Bool
         let inbox: Bool
+        let documents: Bool
         let advice: Bool
 
         func preferred(to other: Candidate) -> Bool {
+            if documents != other.documents { return documents }
             if numbered != other.numbered { return !numbered }
             if inbox != other.inbox { return !inbox }
             return url.path < other.url.path
@@ -179,8 +185,10 @@ private final class CopyScan {
             else { return .init(items: [], problems: [incomplete]) }
             for area in CopyReviewRule.areas {
                 if let wanted, wanted[context.home.path]?.contains(area.rawValue) != true { continue }
-                if area == .downloads, !CoverageReport.hasFullDiskAccess(home: context.home) {
-                    problems.insert("Downloads was skipped because MUTX doesn’t have Full Disk Access.")
+                if [.downloads, .documents].contains(area),
+                    !CoverageReport.hasFullDiskAccess(home: context.home)
+                {
+                    problems.insert("\(area.rawValue) was skipped because MUTX doesn’t have Full Disk Access.")
                     continue
                 }
                 try visit(area.root(context.home), area: area, home: home, depth: 0, ancestors: "\(home.inode)")
@@ -207,7 +215,7 @@ private final class CopyScan {
         defer { close(fd) }
         var info = stat()
         guard key.device == home.device, fstat(fd, &info) == 0, local(folder, info, directory: true),
-            depth != 1 || context.blocker(for: folder) == nil
+            depth != 1 || area == .documents || context.blocker(for: folder) == nil
         else { return }
         let chain = ancestors + "/\(key.inode)"
         var children = [URL]()
@@ -261,7 +269,8 @@ private final class CopyScan {
                         match,
                         Candidate(
                             url: url, ancestors: chain, identity: PathIdentity(entry.info),
-                            numbered: original != nil, inbox: area == .downloads, advice: advice)
+                            numbered: original != nil, inbox: area == .downloads,
+                            documents: area == .documents, advice: advice)
                     ))
             }
         }
@@ -298,13 +307,18 @@ private final class CopyScan {
             ]),
             values.isAliasFile == false, !directory || values.isPackage == false
         else { return false }
+        // Documents often syncs to iCloud. A file there is only compared and always stays, and one that isn't
+        // downloaded is already out by its flags.
+        let documents = MediaArea.documents.root(context.home).path
+        if url.path == documents || url.path.hasPrefix(documents + "/") { return true }
         return !(values.isUbiquitousItem ?? FileManager.default.isUbiquitousItem(at: url))
     }
 
     private func check(_ candidate: Candidate, length: Int64) -> stat? {
         let url = candidate.url
         var info = stat()
-        guard context.blocker(for: url) == nil, lstat(url.path, &info) == 0,
+        // No rule may act in Documents, so its files are blocked. Here they are only the copy that stays.
+        guard candidate.documents || context.blocker(for: url) == nil, lstat(url.path, &info) == 0,
             PathIdentity(info) == candidate.identity, info.st_mode & S_IFMT == S_IFREG,
             info.st_nlink == 1, info.st_mode & 0o111 == 0, info.st_size == length,
             info.st_blocks > 0, local(url, info, directory: false)
@@ -326,7 +340,7 @@ private final class CopyScan {
             guard let group = groups[match] else { continue }
             let ordered = group.sorted { $0.preferred(to: $1) }
             guard let kept = ordered.first, let original = check(kept, length: match.length) else { continue }
-            for file in ordered.dropFirst() {
+            for file in ordered.dropFirst() where !file.documents {
                 guard items.count < Self.maximumRows, !Task.isCancelled, .now < deadline else {
                     problems.insert(
                         "Only part of this review is shown. Check again after reviewing these files.")

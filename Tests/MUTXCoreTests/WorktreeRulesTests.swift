@@ -195,7 +195,7 @@ import Testing
         #expect(!FileManager.default.fileExists(atPath: purge.path))
     }
 
-    @Test func unattendedRunsAndKeepInTrashMoveWorktreesToTrash() async throws {
+    @Test func keepInTrashMovesWorktreesToTrash() async throws {
         let fixture = try await Fixture()
         let tree = try await fixture.worktree("projects/trees/kept", branch: "topic/kept")
         var policy = TidyPolicy()
@@ -205,7 +205,7 @@ import Testing
         let finding = try #require(plan.findings.first)
         #expect(
             !TidyExecutor.removesForGood(
-                finding, rule: fixture.developer, policy: TidyPolicy(), attended: false))
+                finding, rule: fixture.developer, policy: policy))
         let run = await (try executor(fixture)).apply(plan, trigger: .manual, context: context)
         #expect(run.entries.map(\.original) == [tree.path] && run.entries.map(\.state) == [.trashed])
     }

@@ -15,9 +15,8 @@ import Testing
             var candidates: [SystemCandidate] = []
             var measurements: [SystemMeasurement] = []
             var refusal: String?
-            var holds: [SystemHoldRequest] = []
-            var restored: [String] = []
-            var purged: [(String, Int)] = []
+            var removed: [SystemRemovalRequest] = []
+            var problem: String?
         }
 
         func update(_ change: (inout State) -> Void) { lock.withLock { change(&state) } }
@@ -26,18 +25,11 @@ import Testing
         var available: Bool { current.available }
         func measure() async throws -> [SystemMeasurement] { current.measurements }
         func candidates() async throws -> [SystemCandidate] { current.candidates }
-        func hold(_ request: SystemHoldRequest) async throws -> SystemHeldItem {
+        func remove(_ request: SystemRemovalRequest) async throws -> SystemRemoval {
             if let refusal = current.refusal { throw SystemRefusal(refusal) }
-            update { $0.holds.append(request) }
-            return SystemHeldItem(
-                id: request.id, run: request.run, cleanup: request.cleanup, original: request.path,
-                held: SystemRoots.heldFolder + "/\(request.run)/\(request.id)/"
-                    + (request.path as NSString).lastPathComponent,
-                bytes: 4096, date: Date(), state: .held, device: 1, inode: 2, parentDevice: 3, parentInode: 4)
+            update { $0.removed.append(request) }
+            return SystemRemoval(bytes: 4096, problem: current.problem)
         }
-        func restore(_ id: String) async throws { update { $0.restored.append(id) } }
-        func purge(_ id: String, graceHours: Int) async throws { update { $0.purged.append((id, graceHours)) } }
-        func held() async throws -> [SystemHeldItem] { [] }
         func purgePageCache() async throws {}
     }
 
@@ -166,38 +158,32 @@ import Testing
         #expect(found[1].detail.contains("couldn’t be read") && found[1].detail.contains("3 folders"))
     }
 
-    @Test func approvingHoldsThroughTheHelperAndUndoAndPurgeGoBackThroughIt() async throws {
+    @Test func approvingDeletesThroughTheHelperForGood() async throws {
         let f = try Fixture()
         let finding = try #require(try await f.rule.findings(in: f.context()).first)
+        #expect(TidyEngine.removesForGood(finding, policy: TidyPolicy()))
         let executor = f.executor()
         let run = await executor.apply(
             TidyPlan(findings: [finding], created: Date()), trigger: .manual, context: f.context())
         #expect(run.skipped.isEmpty)
         let entry = try #require(run.entries.first)
-        #expect(entry.state == .trashed && entry.held && entry.original == f.installer.path)
-        let request = try #require(f.helper.current.holds.first)
-        #expect(request.id == entry.id && request.run == run.id && request.cleanup == .installer)
+        #expect(entry.state == .deleted && entry.trashed == nil && entry.original == f.installer.path)
+        let request = try #require(f.helper.current.removed.first)
+        #expect(request.cleanup == .installer && request.path == f.installer.path)
         #expect(request.fingerprint == finding.fingerprint && request.hours == 720)
+        let journal = TidyJournal(directory: f.tidy.support)
+        #expect(await journal.undoable([entry]).isEmpty)
+        #expect(await !executor.restore([entry]).isEmpty)
+    }
 
-        // Undo asks the helper by id and records a correction, like any other put-back item.
-        #expect(await executor.restore([entry]).isEmpty)
-        #expect(f.helper.current.restored == [entry.id])
-        let journal = TidyJournal(directory: f.tidy.support, helper: f.helper)
-        #expect(await journal.runs().first?.entries.first?.state == .restored)
-        #expect(TidyPolicy.load(from: executor.policyFile).corrections["system-installers"]?.count == 1)
-        #expect(await !journal.redoable([entry.id]))
-
-        // A held item is purged after the grace period whoever approved it, even with automatic tidying off.
-        let fresh = try #require(try await f.rule.findings(in: f.context()).first)
-        let second = await executor.apply(
-            TidyPlan(findings: [fresh], created: Date()), trigger: .manual, context: f.context())
-        let held = try #require(second.entries.first)
-        #expect(await journal.purge(graceHours: 72, now: Date().addingTimeInterval(3600)) == (0, 0))
-        #expect(
-            await journal.purge(graceHours: 72, now: Date().addingTimeInterval(73 * 3600), heldOnly: true)
-                == (1, 4096))
-        #expect(f.helper.current.purged.map(\.0) == [held.id] && f.helper.current.purged.first?.1 == 72)
-        #expect(await journal.runs().first { $0.id == second.id }?.entries.first?.state == .purged)
+    @Test func aPartialDeletionIsAFailure() async throws {
+        let f = try Fixture()
+        f.helper.update { $0.problem = "The helper couldn’t delete all of it: Operation not permitted." }
+        let finding = try #require(try await f.rule.findings(in: f.context()).first)
+        let run = await f.executor().apply(
+            TidyPlan(findings: [finding], created: Date()), trigger: .manual, context: f.context())
+        #expect(run.entries.isEmpty)
+        #expect(await TidyJournal(directory: f.tidy.support).failures(of: run.id).count == 1)
     }
 
     @Test func aHelperRefusalChangesNothingAndIsNotAFailure() async throws {
@@ -227,13 +213,13 @@ import Testing
         let run = await f.executor().apply(
             TidyPlan(findings: [moved, trash], created: Date()), trigger: .manual, context: f.context())
         #expect(run.entries.isEmpty && run.skipped.count == 2)
-        #expect(f.helper.current.holds.isEmpty)
+        #expect(f.helper.current.removed.isEmpty)
 
         _ = try f.tidy.file("Applications/Install macOS Sonoma.app/new")
         let changed = await f.executor().apply(
             TidyPlan(findings: [finding], created: Date()), trigger: .manual, context: f.context())
         #expect(changed.skipped.map(\.reason) == ["It changed after MUTX found it."])
-        #expect(f.helper.current.holds.isEmpty)
+        #expect(f.helper.current.removed.isEmpty)
     }
 
     @Test func policyMarkersAreLeftToTheHelperForFoldersTheUserCantRead() throws {

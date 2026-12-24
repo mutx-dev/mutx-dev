@@ -4,7 +4,7 @@ import MUTXSystem
 
 extension TidyEngine {
     /// Rules for root-owned areas. They find nothing until the person turns on the system helper, and every action
-    /// goes through it: the helper checks the item again as root and moves it into its holding folder.
+    /// goes through it: the helper checks the item again as root and deletes it for good.
     static var systemRules: [any TidyRule] {
         SystemCleanup.allCases.map { SystemCleanupRule(cleanup: $0) } + [SystemAreasRule()]
     }
@@ -101,7 +101,7 @@ struct SystemCleanupRule: TidyRule, TidyActionKinds {
     }
 
     /// Only what the helper can check again as root: the folder, the name and the identity. Its contents, idle time
-    /// and evidence are the helper's to judge right before it moves the item.
+    /// and evidence are the helper's to judge right before it deletes the item.
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {
         guard finding.rule == id, let url = finding.url,
             finding.action == TidyAction(.system, [cleanup.rawValue])

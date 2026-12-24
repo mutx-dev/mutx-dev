@@ -57,6 +57,8 @@ final class Listener: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
 }
 
 let delegate = Listener()
+// Versions before 3.4 moved approved items into a holding folder. Nothing puts them back any more.
+SystemRemoval.clearHoldingFolder(SystemRoots())
 let listener = NSXPCListener(machServiceName: SystemNames.helper(of: SystemNames.app))
 listener.delegate = delegate
 listener.resume()
