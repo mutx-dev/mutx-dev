@@ -42,9 +42,10 @@ struct ProjectRendersRule: TidyRule {
                 && seen.insert(root.path).inserted
         }
         var found = [TidyFinding]()
+        var known = [String: Contents?]()
         for root in roots {
             try Task.checkCancellation()
-            found += try collect(root, below: root, cued: false, depth: 0, context: context)
+            found += try collect(root, below: root, cued: false, depth: 0, context: context, known: &known)
         }
         return try await untracked(TidyEngine.distinct(found))
     }
@@ -57,7 +58,10 @@ struct ProjectRendersRule: TidyRule {
         else { throw Failure("Choose a render from a project folder.") }
         if let reason = context.blocker(for: url) { throw Failure(reason) }
         if let holder = context.liveness.holder(of: url) { throw Failure("\(holder.name) is using it.") }
-        guard let fresh = try inspect(url, context: context), try await untracked([fresh]).count == 1 else {
+        var known = [String: Contents?]()
+        guard let fresh = try inspect(url, context: context, known: &known),
+            try await untracked([fresh]).count == 1
+        else {
             throw Failure("It changed, is protected or is now in Git.")
         }
         try Toolchain.confirm(fresh, matches: finding)
@@ -80,7 +84,8 @@ struct ProjectRendersRule: TidyRule {
 
     /// The topmost folder that is all media, or a single large file in a mixed one.
     private func collect(
-        _ folder: URL, below root: URL, cued: Bool, depth: Int, context: TidyContext
+        _ folder: URL, below root: URL, cued: Bool, depth: Int, context: TidyContext,
+        known: inout [String: Contents?]
     ) throws -> [TidyFinding] {
         try Task.checkCancellation()
         guard depth < Self.depth, !context.policy.protects(folder) else { return [] }
@@ -88,10 +93,7 @@ struct ProjectRendersRule: TidyRule {
         if let git = Toolchain.info(folder.appending(path: ".git")), git.st_mode & S_IFMT != S_IFDIR {
             return []
         }
-        // The survey's index knows most folders are too small without opening them.
-        if let known = DiskIndex.current?.subtree(folder.path), known.complete, known.bytes < minimumBytes {
-            return []
-        }
+        if tooSmall(folder) { return [] }
         var found = [TidyFinding]()
         for entry in Toolchain.list(
             folder, untilCancelled: true,
@@ -103,27 +105,35 @@ struct ProjectRendersRule: TidyRule {
             })
         {
             let marked = cued || Self.cue(entry.name)
-            if marked, entry.info.st_uid == geteuid(), let item = try inspect(entry.url, context: context) {
+            if marked, entry.info.st_uid == geteuid(),
+                let item = try inspect(entry.url, context: context, known: &known)
+            {
                 found.append(item)
             } else if entry.isDirectory {
                 found += try collect(
-                    entry.url, below: root, cued: marked, depth: depth + 1, context: context)
+                    entry.url, below: root, cued: marked, depth: depth + 1, context: context, known: &known)
             }
         }
         return found
     }
 
+    /// The survey's index knows most folders are too small without opening them.
+    private func tooSmall(_ folder: URL) -> Bool {
+        guard let known = DiskIndex.current?.subtree(folder.path) else { return false }
+        return known.complete && known.bytes < minimumBytes
+    }
+
     /// Nil unless everything of size inside is media that nothing touched for `idleHours`.
-    private func inspect(_ url: URL, context: TidyContext) throws -> TidyFinding? {
+    private func inspect(
+        _ url: URL, context: TidyContext, known: inout [String: Contents?]
+    ) throws -> TidyFinding? {
         guard let info = Toolchain.info(url), !context.policy.protects(url) else { return nil }
         let directory = info.st_mode & S_IFMT == S_IFDIR
         guard directory || info.st_mode & S_IFMT == S_IFREG else { return nil }
         guard directory || (Self.isMedia(url.lastPathComponent) && info.st_nlink == 1) else { return nil }
         if directory {
-            var media: Int64 = 0
-            var total: Int64 = 0
-            guard try allMedia(url, media: &media, total: &total, depth: 0), media >= minimumBytes,
-                Double(media) >= Double(total) * 0.95
+            guard !tooSmall(url), let contents = try contents(url, depth: 0, known: &known),
+                contents.media >= minimumBytes, Double(contents.media) >= Double(contents.total) * 0.95
             else { return nil }
         } else if Int64(info.st_blocks) * 512 < minimumBytes {
             return nil
@@ -141,24 +151,46 @@ struct ProjectRendersRule: TidyRule {
             action: .trash, fingerprint: try Fingerprint.of(url))
     }
 
-    /// False as soon as the folder holds a project, a hidden folder or a source file worth keeping apart.
-    private func allMedia(_ folder: URL, media: inout Int64, total: inout Int64, depth: Int) throws -> Bool {
+    private struct Contents {
+        var media: Int64 = 0
+        var total: Int64 = 0
+    }
+
+    /// Nil as soon as the folder holds a project, a hidden folder or a source file worth keeping apart. The search
+    /// asks again one level down after a refusal, so each folder's answer is kept in `known`.
+    private func contents(_ folder: URL, depth: Int, known: inout [String: Contents?]) throws -> Contents? {
+        if let answer = known[folder.path] { return answer }
+        let answer = try read(folder, depth: depth, known: &known)
+        known.updateValue(answer, forKey: folder.path)
+        return answer
+    }
+
+    private func read(_ folder: URL, depth: Int, known: inout [String: Contents?]) throws -> Contents? {
         try Task.checkCancellation()
-        guard depth < 32 else { return false }
-        for entry in Toolchain.list(folder, untilCancelled: true) where entry.name != ".DS_Store" {
-            if MediaKind.projectMarker(entry.name) || Self.isFinished(entry.name) { return false }
+        guard depth < 32 else { return nil }
+        var sum = Contents()
+        var folders = [URL]()
+        for entry in Toolchain.list(folder, untilCancelled: true) {
+            let name = entry.name
+            if name == ".DS_Store" { continue }
+            if MediaKind.projectMarker(name) || Self.isFinished(name) { return nil }
             if entry.isDirectory {
-                guard !entry.name.hasPrefix("."), !Self.skipped.contains(entry.name.lowercased()),
-                    try allMedia(entry.url, media: &media, total: &total, depth: depth + 1)
-                else { return false }
+                guard !name.hasPrefix("."), !Self.skipped.contains(name.lowercased()) else { return nil }
+                folders.append(entry.url)
             } else {
-                guard entry.isFile, !Self.isSource(entry.name) else { return false }
+                guard entry.isFile, !Self.isSource(name) else { return nil }
                 let bytes = Int64(entry.info.st_blocks) * 512
-                total += bytes
-                if Self.isMedia(entry.name) { media += bytes }
+                sum.total += bytes
+                if Self.isMedia(name) { sum.media += bytes }
             }
         }
-        return true
+        // Only once this level passes, so one source file here saves reading everything below it.
+        for folder in folders {
+            guard let inner = try contents(folder, depth: depth + 1, known: &known) else { return nil }
+            sum.media += inner.media
+            sum.total += inner.total
+        }
+        return sum
     }
 
     private static func isMedia(_ name: String) -> Bool {
