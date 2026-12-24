@@ -35,12 +35,7 @@ struct ProjectRendersRule: TidyRule {
     func territory(in context: TidyContext) -> [URL] { context.projectFolders }
 
     func findings(in context: TidyContext) async throws -> [TidyFinding] {
-        var seen = Set<String>()
-        let roots = context.projectFolders.map { StorageLocation.physical($0.standardizedFileURL) }.filter {
-            root in
-            root.path != "/" && !(context.home.path + "/").hasPrefix(root.path + "/")
-                && seen.insert(root.path).inserted
-        }
+        let roots = Self.roots(in: context)
         var found = [TidyFinding]()
         var known = [String: Contents?]()
         for root in roots {
@@ -48,6 +43,21 @@ struct ProjectRendersRule: TidyRule {
             found += try collect(root, below: root, cued: false, depth: 0, context: context, known: &known)
         }
         return try await untracked(TidyEngine.distinct(found))
+    }
+
+    /// A cleanup adds every repository it finds to the chosen folders, hundreds of them, so only the topmost of
+    /// nested folders is searched. A search from there reaches the rest.
+    static func roots(in context: TidyContext) -> [URL] {
+        var kept = [URL]()
+        let folders = context.projectFolders.map { StorageLocation.physical($0.standardizedFileURL) }.filter {
+            $0.path != "/" && !(context.home.path + "/").hasPrefix($0.path + "/")
+        }
+        // Sorted with a trailing slash, a folder comes right before everything inside it.
+        for folder in folders.sorted(by: { $0.path + "/" < $1.path + "/" }) {
+            if let last = kept.last, (folder.path + "/").hasPrefix(last.path + "/") { continue }
+            kept.append(folder)
+        }
+        return kept
     }
 
     func revalidate(_ finding: TidyFinding, in context: TidyContext) async throws {

@@ -122,6 +122,14 @@ import Testing
                 home: base.home, temporary: base.temporary, now: base.now, liveness: base.liveness,
                 policy: base.policy, projectFolders: [f.url("Repos/film")])
         }
+        let nested = TidyContext(
+            home: f.home, temporary: f.home, now: Date(), liveness: context(4).liveness, policy: TidyPolicy(),
+            projectFolders: ["Repos/film/scratch", "Repos/film-two", "Repos/film", "Repos/film"].map(f.url))
+        #expect(
+            ProjectRendersRule.roots(in: nested).map(\.path) == [
+                StorageLocation.physical(f.url("Repos/film-two")).path,
+                StorageLocation.physical(f.url("Repos/film")).path,
+            ])
         let rule = ProjectRendersRule(minimumBytes: Int64(mb))
         #expect(try await rule.findings(in: context(1)).isEmpty)
         let found = try await rule.findings(in: context(4))
