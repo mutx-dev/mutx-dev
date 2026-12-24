@@ -40,7 +40,7 @@ Until then, use **Undo** (⌘Z) to put everything back, or open **History → Re
 
 **Storage** has a separate **Undo move** button. If you dismiss the notice, choose **Undo last move**. Both cover only the last Storage move in the current app session. For an earlier move or after quitting MUTX, look in Finder’s Trash.
 
-**System items** approved for cleanup go to the optional helper’s holding folder. You can put them back until their grace period expires.
+**System items** approved for cleanup are deleted for good by the optional helper, right after it checks them again. You can’t put them back.
 
 **Simulator and Docker cleanup is permanent.** Deleting a simulator also erases its apps and data without using Trash.
 

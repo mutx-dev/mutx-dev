@@ -32,13 +32,14 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
     /// Possible copies stay out: only a content comparison proves the file that stays holds the same data.
     private static let moabRules: Set<String> = [
         "docker-volumes", "local-models", "ios-backups", "vm-disks", "project-context", "personal-media",
+        "personal-renders",
         MacAppRule.ruleID,
     ]
     static var extraRules: [any TidyRule] {
         [DeveloperWorktreeRule(), DeveloperOutputRule(), IdleCacheRule.developer, BrowserCacheRule()]
     }
     /// The Storage reviews' rules. Only MOAB's reviewed plan or the personal review can act on their findings.
-    static var personalRules: [any TidyRule] { [PersonalMediaRule(), MacAppRule()] }
+    static var personalRules: [any TidyRule] { [PersonalMediaRule(), MacAppRule(), ProjectRendersRule()] }
     static var planRules: [String: any TidyRule] {
         Dictionary(uniqueKeysWithValues: (TidyEngine.rules + extraRules + personalRules).map { ($0.id, $0) })
     }
@@ -80,7 +81,7 @@ package enum NukeLevel: Int, CaseIterable, Sendable {
         let rules =
             TidyEngine.rules.filter { includes($0.id) } + [
                 DeveloperWorktreeRule(), IdleCacheRule.developer, BrowserCacheRule(),
-            ]
+            ] + (self == .moab ? [ProjectRendersRule()] : [])
         async let personal = self == .moab ? Self.personal(context) : []
         let result = await TidyEngine.survey(
             context, rules: rules, seconds: TidyEngine.ruleSeconds, saveSnapshot: false, progress: progress)

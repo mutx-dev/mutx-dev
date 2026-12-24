@@ -56,6 +56,29 @@ import os
         #expect(rule.safety == .irreplaceable && rule.defaultMode == .review && !rule.permitsAutomatic)
     }
 
+    @Test func aCopyInDocumentsAlwaysStays() async throws {
+        let f = try home()
+        let kept = try f.file("home/Documents/Jumps/Exit (1).mov", "abcd")
+        let copy = try f.file("home/Downloads/Exit.mov", "abcd")
+        _ = try f.file("home/Documents/Jumps/Old/Exit.mov", "abcd")
+        let context = f.context()
+        let review = await SpaceReview.copies(context)
+        #expect(review.items.map(\.url.path) == [copy.path])
+        let stays = try #require(review.items.first?.compareWith)
+        #expect(stays.path.hasPrefix(f.home.path + "/Documents/"))
+        #expect(FileManager.default.fileExists(atPath: kept.path))
+        let finding = try #require(review.findings.first)
+        #expect(try rule.retained(finding, in: context).path == stays.path)
+        let item = try #require(review.items.first)
+        let result = try await review.compare(item, in: context)
+        #expect(result.equal)
+        let run = await review.comparing([result]).apply(
+            [finding.id], created: context.now, in: context, executor: f.executor([rule]))
+        #expect(run.entries.count == 1, "\(run.skipped)")
+        #expect(FileManager.default.fileExists(atPath: stays.path))
+        #expect(!FileManager.default.fileExists(atPath: copy.path))
+    }
+
     @Test func largeFilesOfOneTypeAndExactSizeArePossibleCopiesUnderAnotherName() async throws {
         let f = try home()
         let length = UInt64(CopyReviewRule.renamedMinimum) + 1
@@ -235,7 +258,7 @@ import os
         let f = try home()
         let original = try f.file("home/Downloads/Clip.mov")
         let copy = try f.file("home/Downloads/Clip (1).mov")
-        _ = try f.file("home/Documents/Clip.mov")
+        _ = try f.file("home/Documents/Clip.mov", "different length")
         let review = await SpaceReview.copies(f.context())
         let selected = try #require(review.findings.first)
         func forged(path: String? = nil, action: TidyAction? = nil) -> TidyFinding {
@@ -245,7 +268,7 @@ import os
                 action: action ?? selected.action, fingerprint: selected.fingerprint)
         }
         for path in [
-            "Documents/Clip.mov", "Downloads/../Documents/Clip.mov", "/Downloads/Clip.mov",
+            "Downloads/../Documents/Clip.mov", "/Downloads/Clip.mov",
             "Downloads//Clip.mov", "Downloads/.private/Clip.mov", "Downloads/Clip.mov\0.other", "Downloads",
         ] {
             let fake = forged(action: .init(.trash, [path] + selected.action.arguments.dropFirst()))
@@ -255,8 +278,11 @@ import os
                 try rule.retained(forged(path: f.home.path + "/" + path), in: f.context())
             }
         }
+        // A file in Documents can stay as the original but never be the one that moves.
+        let documents = forged(path: f.home.path + "/Documents/Clip.mov")
+        #expect(rule.activityTargets(for: documents, in: f.context()).isEmpty)
         for fake in [
-            forged(path: original.path), forged(action: .report), forged(action: .trash),
+            documents, forged(path: original.path), forged(action: .report), forged(action: .trash),
             forged(action: .init(.trash, ["Downloads/Clip.mov", "unverified"])),
         ] {
             #expect(throws: Failure.self) { try rule.retained(fake, in: f.context()) }

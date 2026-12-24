@@ -111,6 +111,21 @@ import Testing
         #expect(!MediaKind.download(".zip") && !MediaKind.download("notes"))
     }
 
+    @Test func unpackedArchivesAndInstallersOfInstalledAppsNeedNoWait() async throws {
+        let f = try home()
+        for path in ["Downloads/photos.zip", "Downloads/Lumen Studio-2.1.dmg", "Downloads/other.zip"] {
+            _ = try f.file("home/" + path)
+        }
+        _ = try f.file("home/Downloads/photos/a.txt")
+        _ = try f.folder("home/Applications/Lumen Studio.app")
+        let found = await review(f)
+        #expect(Set(found.findings.map(\.title)) == ["photos.zip", "Lumen Studio-2.1.dmg"])
+        #expect(found.items.first { $0.title == "photos.zip" }?.detail.contains("Already unpacked") == true)
+        #expect(
+            found.items.first { $0.title == "Lumen Studio-2.1.dmg" }?.detail.contains(
+                "Lumen Studio is already installed") == true)
+    }
+
     @Test func finderMetadataIsAllowedButOtherHiddenFilesAndIncompleteLivenessStillBlockRemoval() async throws {
         let f = try home()
         let episode = try f.file("home/Movies/Series/Season 1/Episode.mkv")

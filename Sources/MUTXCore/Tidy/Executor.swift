@@ -87,24 +87,27 @@ struct TidyExecutor: Sendable {
         self.directory = directory
         self.helper = helper
         journal =
-            directory == TidyJournal.directory ? .shared : TidyJournal(directory: directory, helper: helper)
+            directory == TidyJournal.directory ? .shared : TidyJournal(directory: directory)
         purge = PurgeFolder(url: directory.appending(path: "Purge", directoryHint: .isDirectory))
     }
 
     /// True when acting deletes `finding` for good instead of moving it to Trash, unless the person keeps everything
-    /// in Trash. Unattended runs do so only for rules whose items rebuild themselves. When a person asks, so does
-    /// what a tool builds or downloads again, and a clean worktree Git can check out again. An item the purge folder
-    /// can't take, such as one on another volume, goes to Trash.
+    /// in Trash: what rebuilds itself, what a tool builds or downloads again, and a clean worktree Git can check out
+    /// again. These hold most of the small files that make Trash slow, so scheduled runs delete them too. An item the
+    /// purge folder can't take, such as one on another volume, goes to Trash.
     static func removesForGood(
-        _ finding: TidyFinding, rule: any TidyRule, policy: TidyPolicy, attended: Bool = true
+        _ finding: TidyFinding, rule: any TidyRule, policy: TidyPolicy
     ) -> Bool {
-        guard finding.rule == rule.id, !policy.keepInTrash else { return false }
+        guard finding.rule == rule.id else { return false }
+        // The system helper has no Trash to use.
+        if finding.action.kind == .system { return true }
+        guard !policy.keepInTrash else { return false }
         switch finding.action.kind {
-        case .removeWorktree: return attended && finding.rebuilds == true
+        case .removeWorktree: return finding.rebuilds == true
         case .trash:
             guard rule.group != .worktrees else { return false }
             if rule.safety == .regenerable, manualActions[rule.id] == nil { return true }
-            return attended && (rule.safety != .irreplaceable || rule is DeveloperOutputRule)
+            return rule.safety != .irreplaceable || rule is DeveloperOutputRule
         default: return false
         }
     }
@@ -186,10 +189,6 @@ struct TidyExecutor: Sendable {
                     TidyPlan(findings: automatic, created: context.now), run, attended: false, fresh,
                     permission: permission, captured: captured)
             } else {
-                // The helper's holding folder has no Trash to empty by hand, so its grace runs out either way.
-                _ = await journal.purge(
-                    graceHours: context.policy.graceHours, now: clock(), heldOnly: true,
-                    permitted: { permission.problem == nil })
                 run.skipped = [.init(finding: "", reason: "Automatic tidying is off.")]
                 run.finished = Date()
             }
@@ -310,7 +309,7 @@ struct TidyExecutor: Sendable {
             switch finding.action.kind {
             case .pruneWorktrees: 0
             case .removeWorktree: 1
-            case .trash where purge != nil && purgesAlone(finding, context.policy, attended: attended): 2
+            case .trash where purge != nil && purgesAlone(finding, context.policy): 2
             default: 3
             }
         }
@@ -439,12 +438,12 @@ struct TidyExecutor: Sendable {
     }
 
     /// Items `act` deletes for good after checks that need no process census of their own.
-    private func purgesAlone(_ finding: TidyFinding, _ policy: TidyPolicy, attended: Bool) -> Bool {
+    private func purgesAlone(_ finding: TidyFinding, _ policy: TidyPolicy) -> Bool {
         guard let rule = rules.first(where: { $0.id == finding.rule }), rule.group != .worktrees,
             !(rule is DeveloperOutputRule), !(rule is MacAppRule), !(rule is BrowserCacheRule),
             !(rule is CopyReviewRule), rule.id != "personal-media", rule.id != VerifiedCheckout.ruleID
         else { return false }
-        return Self.removesForGood(finding, rule: rule, policy: policy, attended: attended)
+        return Self.removesForGood(finding, rule: rule, policy: policy)
     }
 
     /// Removes items `workers` at once: each spends most of its time waiting for Git and the disk.
@@ -812,7 +811,7 @@ struct TidyExecutor: Sendable {
             try Fingerprint.verify(url, finding.fingerprint)
             // Items that rebuild themselves are deleted for good when the purge folder on their volume opens.
             let bin =
-                Self.removesForGood(finding, rule: rule, policy: context.policy, attended: attended)
+                Self.removesForGood(finding, rule: rule, policy: context.policy)
                 ? bins?.folder(on: spot.device) : nil
             let destination = bin?.url.appending(path: id)
             try await intend(target: spot, purge: destination)
@@ -822,8 +821,11 @@ struct TidyExecutor: Sendable {
                         url, spot, fingerprint: finding.fingerprint, rule: finding.rule, into: bin, as: id)
                     return (entry(.deleted, original: url.path), nil, nil)
                 }
+                let stripped =
+                    rule.group == .worktrees
+                    ? try await strip(url, spot, finding, policy: context.policy) : false
                 let (target, identity) = try moveToTrash(
-                    url, spot, fingerprint: finding.fingerprint, rule: finding.rule)
+                    url, spot, fingerprint: stripped ? nil : finding.fingerprint, rule: finding.rule)
                 return (entry(.trashed, original: url.path, trashed: target?.path), identity, nil)
             } catch { throw Attempted(underlying: error) }
         case .removeWorktree:
@@ -869,7 +871,7 @@ struct TidyExecutor: Sendable {
                 .joined(separator: " ")
             let bin =
                 rebuilds
-                    && Self.removesForGood(finding, rule: rule, policy: context.policy, attended: attended)
+                    && Self.removesForGood(finding, rule: rule, policy: context.policy)
                 ? bins?.folder(on: spot.device) : nil
             try await intend(
                 target: spot, admin: adminSpot, common: common, restore: restore, worktree: worktree,
@@ -894,8 +896,9 @@ struct TidyExecutor: Sendable {
                         entry(.deleted, original: url.path, restore: restore, worktree: worktree), nil, nil
                     )
                 }
+                let stripped = try await strip(url, spot, finding, policy: context.policy)
                 let (target, identity) = try moveToTrash(
-                    url, spot, fingerprint: finding.fingerprint, rule: finding.rule)
+                    url, spot, fingerprint: stripped ? nil : finding.fingerprint, rule: finding.rule)
                 let record = try await trashAdmin(
                     admin, spot: adminSpot, common: common, policy: context.policy, permission: permission)
                 return (
@@ -954,14 +957,13 @@ struct TidyExecutor: Sendable {
                 let cleanup = SystemCleanup(rawValue: arguments[0])
             else { throw Failure("The system finding is incomplete.") }
             try Fingerprint.verify(url, finding.fingerprint)
-            // No target: the item goes to the helper's holding folder, whose manifest records it, not to Trash.
             try await intend()
-            let request = SystemHoldRequest(
-                id: id, run: run, cleanup: cleanup, path: url.path, fingerprint: finding.fingerprint,
-                hours: hours)
+            let request = SystemRemovalRequest(
+                cleanup: cleanup, path: url.path, fingerprint: finding.fingerprint, hours: hours)
             do {
-                let held = try await helper.hold(request)
-                return (entry(.trashed, original: url.path, trashed: held.held), nil, nil)
+                let removal = try await helper.remove(request)
+                if let problem = removal.problem { throw Failure(problem) }
+                return (entry(.deleted, original: url.path), nil, nil)
             } catch let refusal as SystemRefusal {
                 // The helper checked again and changed nothing.
                 try? await journal.settle(id, reason: refusal.message, failed: false)
@@ -1062,6 +1064,20 @@ struct TidyExecutor: Sendable {
                 device: spot.device, inode: spot.inode, parentDevice: spot.parentDevice,
                 parentInode: spot.parentInode, trashDevice: Int64(bin.device), trashInode: UInt64(bin.inode))
         )
+    }
+
+    /// Deletes installed dependencies and build output inside a checkout on its way to Trash, so Trash never fills
+    /// with their thousands of small files. True when it deleted any, which changes the checkout's fingerprint.
+    private func strip(_ url: URL, _ spot: TidyJournal.Spot, _ finding: TidyFinding, policy: TidyPolicy)
+        async throws -> Bool
+    {
+        guard !policy.keepInTrash else { return false }
+        let parent = try verifiedParent(
+            url, spot, fingerprint: finding.fingerprint, rule: finding.rule)
+        defer { close(parent) }
+        return await WorktreeCensus.offload {
+            PurgeTree.strip(url.lastPathComponent, in: parent, device: dev_t(spot.device))
+        }
     }
 
     /// After its worktree went to Trash, moves the worktree's Git folder there too: exactly what

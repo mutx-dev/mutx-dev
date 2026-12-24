@@ -74,7 +74,7 @@ struct SimulatorRule: TidyRule, TidyActionKinds {
         else { return nil }
         let result = try await Command.run(
             Toolchain.xcrun, ["simctl", "list", "devices", "-j"], in: URL(filePath: "/"),
-            environment: Toolchain.environment, timeout: 20)
+            environment: Toolchain.environment, timeout: 90)
         guard result.status == 0, !result.truncated else { return nil }
         return result.out
     }

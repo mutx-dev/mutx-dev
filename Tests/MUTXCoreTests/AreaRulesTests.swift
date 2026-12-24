@@ -101,6 +101,55 @@ import Testing
         await #expect(throws: Failure.self) { try await rule.revalidate(outside, in: context) }
     }
 
+    @Test func oldRendersAreOfferedOnlyWhenNamedIdleAndOutsideGit() async throws {
+        let f = try Fixture()
+        let mb = 1 << 20
+        let frames = try f.file("Repos/film/scratch/cut/frames/0001.png", size: 2 * mb)
+        try f.file("Repos/film/scratch/cut/assemble.py", text: "print(1)")
+        let draft = try f.file("Repos/film/Archive/Screening/v1.mov", size: 2 * mb)
+        try f.file("Repos/film/footage/camera.mov", size: 2 * mb)
+        try f.file("Repos/film/scratch/tiny/a.mov")
+        try f.file("Repos/film/scratch/final-16x9/film.mov", size: 2 * mb)
+        try f.file("Repos/film/output/Film master.mov", size: 2 * mb)
+        // A linked worktree's files are the worktree rules' business.
+        try f.file("Repos/film/other/.git", text: "gitdir: elsewhere")
+        try f.file("Repos/film/other/renders/a.mov", size: 2 * mb)
+        try f.file("Repos/film/scratch/app/package.json", text: "{}")
+        let own = try f.file("Repos/film/scratch/app/demo.mov", size: 2 * mb)
+        func context(_ days: Double) -> TidyContext {
+            let base = f.context(days: days)
+            return TidyContext(
+                home: base.home, temporary: base.temporary, now: base.now, liveness: base.liveness,
+                policy: base.policy, projectFolders: [f.url("Repos/film")])
+        }
+        let rule = ProjectRendersRule(minimumBytes: Int64(mb))
+        #expect(try await rule.findings(in: context(1)).isEmpty)
+        let found = try await rule.findings(in: context(4))
+        #expect(
+            Set(found.compactMap(\.path)) == [
+                frames.deletingLastPathComponent().path,
+                draft.deletingLastPathComponent().deletingLastPathComponent().path, own.path,
+            ])
+        #expect(found.allSatisfy { $0.action == .trash })
+        #expect(rule.safety == .irreplaceable && rule.defaultMode == .review)
+        #expect(NukeLevel.moab.includes(rule.id) && !NukeLevel.deep.includes(rule.id))
+        for item in found { try await rule.revalidate(item, in: context(4)) }
+
+        // Git's own files stay: only what the checkout ignores is a leftover.
+        let repository = f.url("Repos/film")
+        _ = try await Git(at: repository).run(["init", "-q"], timeout: 20)
+        _ = try await Git(at: repository).run(
+            [
+                "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty",
+                "-m",
+                "start",
+            ], timeout: 20)
+        #expect(try await rule.findings(in: context(4)).isEmpty)
+        try f.file("Repos/film/.gitignore", text: "scratch/\n")
+        let ignored = try await rule.findings(in: context(4))
+        #expect(ignored.compactMap(\.path) == [frames.deletingLastPathComponent().path])
+    }
+
     @Test func modelsAndOldToolchainsCanBeReviewedForTheTrash() async throws {
         let f = try Fixture()
         let model = try f.file(".lmstudio/models/pub/model-a/weights.gguf", size: 2 << 20)

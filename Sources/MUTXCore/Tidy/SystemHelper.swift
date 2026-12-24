@@ -8,10 +8,7 @@ package protocol SystemHelping: Sendable {
     var available: Bool { get }
     func measure() async throws -> [SystemMeasurement]
     func candidates() async throws -> [SystemCandidate]
-    func hold(_ request: SystemHoldRequest) async throws -> SystemHeldItem
-    func restore(_ id: String) async throws
-    func purge(_ id: String, graceHours: Int) async throws
-    func held() async throws -> [SystemHeldItem]
+    func remove(_ request: SystemRemovalRequest) async throws -> SystemRemoval
     func purgePageCache() async throws
 }
 
@@ -32,18 +29,10 @@ package struct SystemHelperClient: SystemHelping {
         try decode(try await data { $0.candidates(reply: $1) })
     }
 
-    package func hold(_ request: SystemHoldRequest) async throws -> SystemHeldItem {
+    package func remove(_ request: SystemRemovalRequest) async throws -> SystemRemoval {
         let payload = try JSONEncoder().encode(request)
-        return try decode(try await data { $0.hold(payload, reply: $1) })
+        return try decode(try await data { $0.remove(payload, reply: $1) })
     }
-
-    package func restore(_ id: String) async throws { try await done { $0.restore(id, reply: $1) } }
-
-    package func purge(_ id: String, graceHours: Int) async throws {
-        try await done { $0.purge(id, graceHours: graceHours, reply: $1) }
-    }
-
-    package func held() async throws -> [SystemHeldItem] { try decode(try await data { $0.held(reply: $1) }) }
 
     package func purgePageCache() async throws { try await done { $0.purgePageCache(reply: $1) } }
 
@@ -134,6 +123,6 @@ private final class Once: @unchecked Sendable {
 }
 
 extension TidyEntry {
-    /// True for an item the system helper holds, rather than one in Trash. Undo and purge go through the helper.
-    package var held: Bool { trashed?.hasPrefix(SystemRoots.heldFolder + "/") == true }
+    /// True for a receipt from a version that moved system items into the helper's holding folder.
+    package var wasHeld: Bool { trashed?.hasPrefix(SystemRoots.heldFolder + "/") == true }
 }

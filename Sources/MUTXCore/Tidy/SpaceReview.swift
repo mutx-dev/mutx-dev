@@ -37,7 +37,9 @@ package struct SpaceReview: Sendable {
             return item.groups.flatMap(\.findings)
         }
     }
-    static let minimum: Int64 = 500_000_000
+    static let minimum: Int64 = 100_000_000
+    /// Downloads fills up with many smaller files, so anything worth a click there is listed.
+    static let downloadMinimum: Int64 = 5_000_000
 
     package static func scan(_ context: TidyContext) async -> Self {
         await scan(context, minimumBytes: minimum)
@@ -176,6 +178,11 @@ private final class MediaScan {
     let disk: DiskIndex?
     let shared: SharedIndex?
     let fullAccess: Bool
+    /// Names of installed apps, longest first, without short ones that would match by accident.
+    private lazy var apps: [String] = ["/Applications", context.home.path + "/Applications"].flatMap {
+        (try? FileManager.default.contentsOfDirectory(atPath: $0)) ?? []
+    }.filter { $0.hasSuffix(".app") }.map { String($0.dropLast(4)) }
+        .filter { MediaKind.letters($0).count >= 4 }.sorted { $0.count > $1.count }
     let reader = DirectoryReader()
     let deadline = Date().addingTimeInterval(30)
     var problems = Set<String>()
@@ -423,6 +430,8 @@ private final class MediaScan {
 
     private func review(_ url: URL, in area: MediaArea, device: dev_t) throws -> SpaceReview.Item? {
         let name = url.lastPathComponent
+        let minimum =
+            area == .downloads ? min(rule.minimumBytes, SpaceReview.downloadMinimum) : rule.minimumBytes
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_dev == device, info.st_uid == geteuid(),
             info.st_flags & UInt32(SF_DATALESS | UF_HIDDEN) == 0
@@ -436,10 +445,11 @@ private final class MediaScan {
         // An old archive or disk image in Downloads is usually unpacked or installed long ago.
         let stale = !directory && area == .downloads && !MediaKind.installer(name) && MediaKind.download(name)
         let installer = !directory && (MediaKind.installer(name) || stale)
+        let leftover = installer && area == .downloads ? leftover(url) : nil
         let blocked = library || area == .cloud || area == .desktop || (area == .applications && !installer)
         let indexed = directory ? indexedBytes(url) : nil
-        if let indexed, indexed < rule.minimumBytes { return nil }
-        if !directory && Int64(info.st_blocks) * 512 < rule.minimumBytes { return nil }
+        if let indexed, indexed < minimum { return nil }
+        if !directory && Int64(info.st_blocks) * 512 < minimum { return nil }
         if !fullAccess && library && indexed == nil { problems.insert(permission); return nil }
 
         var proof = MediaProof()
@@ -456,7 +466,7 @@ private final class MediaScan {
                 url, info: info, device: device, allow: reviewable, installer: installer,
                 group: group, linked: &linked)
         }
-        guard proof.bytes >= rule.minimumBytes else { return nil }
+        guard proof.bytes >= minimum else { return nil }
         // The cover art and any other media beside the tracks are separate decisions.
         if directory && (proof.kinds.count > 1 || (proof.subtitles && !proof.video)) {
             proof.eligible = false
@@ -476,6 +486,8 @@ private final class MediaScan {
             detail = "In use. Close the files and review again before moving them."
         } else if proof.music || area == .music {
             detail = "Keep tracks used by playlists or DJ software local. Moving them can break links."
+        } else if let leftover {
+            detail = leftover
         } else if stale {
             detail =
                 "Archive or disk image download. Check you kept what was inside and can download it again before moving it to Trash."
@@ -489,7 +501,8 @@ private final class MediaScan {
         }
         let finding: TidyFinding?
         let hours =
-            stale ? max(context.hours(for: rule), MediaKind.staleDownloadHours) : context.hours(for: rule)
+            stale && leftover == nil
+            ? max(context.hours(for: rule), MediaKind.staleDownloadHours) : context.hours(for: rule)
         if proof.eligible, installer || proof.media, !proof.subtitles || proof.video,
             let newest = proof.latest,
             newest <= context.now.addingTimeInterval(-3600 * Double(hours)),
@@ -509,7 +522,7 @@ private final class MediaScan {
         {
             let findings = proof.choices.map(\.finding).sorted { $0.id < $1.id }
             let bytes = findings.reduce(Int64.zero) { $0 + $1.bytes }
-            if bytes >= rule.minimumBytes {
+            if bytes >= minimum {
                 groups.append(
                     .init(
                         url: url, title: "\(group.rawValue) in \(name)", detail: group.advice,
@@ -519,6 +532,21 @@ private final class MediaScan {
         }
         return SpaceReview.Item(
             url: url, title: name, detail: detail, bytes: proof.bytes, finding: finding, groups: groups)
+    }
+
+    /// Why an archive or installer in Downloads has done its job: what it held is beside it or already installed.
+    private func leftover(_ url: URL) -> String? {
+        var stem = url.deletingPathExtension()
+        if stem.pathExtension.lowercased() == "tar" { stem = stem.deletingPathExtension() }
+        var info = stat()
+        if lstat(stem.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR {
+            return "Already unpacked into the folder beside it."
+        }
+        guard ["dmg", "pkg", "xip"].contains(url.pathExtension.lowercased()) else { return nil }
+        let name = MediaKind.letters(stem.lastPathComponent)
+        return apps.first { name.hasPrefix(MediaKind.letters($0)) }.map {
+            "\($0) is already installed. Its site has the installer again."
+        }
     }
 
     private func outsideProject(_ collection: URL, in area: MediaArea) -> Bool {
@@ -656,6 +684,9 @@ enum MediaKind {
         "zip", "dmg", "iso", "img", "tar", "tgz", "gz", "bz2", "xz", "7z", "rar",
     ]
     static let staleDownloadHours = 90 * 24
+
+    /// Lowercase letters only, so `Some App-2.1 (1).dmg` compares as `someapp`.
+    static func letters(_ name: String) -> String { String(name.lowercased().filter(\.isLetter)) }
 
     static func download(_ name: String) -> Bool {
         let lower = name.lowercased()

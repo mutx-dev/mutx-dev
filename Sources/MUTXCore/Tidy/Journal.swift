@@ -122,13 +122,9 @@ package actor TidyJournal {
         let identity: Identity?
         let unattended: Bool
         let admin: Admin?
-        /// In the system helper's holding folder, which only the helper can reach.
-        var held: Bool { identity == nil && entry.held }
     }
 
     package let directory: URL
-    /// Puts back and purges held items.
-    private let helper: any SystemHelping
     private var file: URL { directory.appending(path: "journal.jsonl") }
     private var offset: off_t = 0
     private var runIDs: [String] = []
@@ -138,9 +134,8 @@ package actor TidyJournal {
     private var intents: [String: [Intent]] = [:]
     private var outcomes: [String: Outcome] = [:]
 
-    package init(directory: URL = TidyJournal.directory, helper: any SystemHelping = SystemHelperClient.live) {
+    package init(directory: URL = TidyJournal.directory) {
         self.directory = directory
-        self.helper = helper
     }
 
     /// Completed and interrupted runs, newest first, each with the current state of its entries.
@@ -167,7 +162,7 @@ package actor TidyJournal {
         .prefix(max(0, limit)).map { $0 }
     }
 
-    /// Read-only preflight for ordinary Trash. The system helper verifies its own items during restoration.
+    /// Read-only preflight for ordinary Trash.
     /// Undo always checks again under the tidy lock, including both halves of a linked worktree.
     package func undoable(_ entries: [TidyEntry]) -> Set<String> {
         refresh()
@@ -222,12 +217,6 @@ package actor TidyJournal {
     /// the worktree, then `git worktree repair` relinks them.
     package func restore(_ entry: TidyEntry) async throws {
         refresh()
-        if let item = items[entry.id], item.entry.state == .trashed, item.held {
-            // The helper checks the held item and its original folder by identity and never replaces anything.
-            try await helper.restore(entry.id)
-            try append(Line(change: Change(id: entry.id, state: .restored, date: Date())))
-            return
-        }
         guard let item = items[entry.id], item.entry.state == .trashed, let trashed = item.entry.trashed,
             let identity = item.identity
         else { throw Failure("Only items MUTX moved to Trash and hasn’t emptied can be put back.") }
@@ -299,13 +288,10 @@ package actor TidyJournal {
     /// A worktree's Git folder goes with it, which is what `git worktree prune` would have done. `shorter` maps rule
     /// ids to a shorter grace period of their own; a policy grace of 0 still leaves Trash alone. Returns how many
     /// items went and what they promised to free when they were trashed.
-    ///
-    /// Held system items are purged after the grace period whoever approved them: there is no Trash to empty by
-    /// hand. With `heldOnly`, Trash is left alone.
     package func purge(
-        graceHours: Int, now: Date, heldOnly: Bool = false, shorter: [String: Int] = [:],
+        graceHours: Int, now: Date, shorter: [String: Int] = [:],
         permitted: @Sendable () -> Bool = { true }
-    ) async
+    )
         -> (
             items: Int, promised: Int64
         )
@@ -318,16 +304,7 @@ package actor TidyJournal {
             guard let item = items[id], item.entry.state == .trashed else { continue }
             let grace = min(graceHours, shorter[item.entry.rule] ?? graceHours)
             guard item.entry.date <= now.addingTimeInterval(-Double(grace) * 3600) else { continue }
-            if item.held {
-                guard permitted() else { break }
-                guard (try? await helper.purge(id, graceHours: graceHours)) != nil,
-                    (try? append(Line(change: Change(id: id, state: .purged, date: now)))) != nil
-                else { continue }
-                purged += 1
-                bytes &+= item.entry.promised
-                continue
-            }
-            guard !heldOnly, item.unattended, let trashed = item.entry.trashed, let identity = item.identity,
+            guard item.unattended, let trashed = item.entry.trashed, let identity = item.identity,
                 safeToPurge(trashed, original: item.entry.original, identity: identity)
             else { continue }
             // Keep Undo viable for both halves when either one contains protected work.
@@ -378,14 +355,14 @@ package actor TidyJournal {
     }
 
     /// Permanently removes what one run moved to Trash, so the space comes back now. Each item goes only while it is
-    /// still the one MUTX moved and nothing inside changed; anything else stays and can still be put back. Held system items keep their grace period.
+    /// still the one MUTX moved and nothing inside changed; anything else stays and can still be put back.
     package func empty(run: String, now: Date) -> (items: Int, freed: Int64, left: Int) {
         refresh()
         var count = 0
         var bytes: Int64 = 0
         for id in itemIDs {
             guard !Task.isCancelled else { break }
-            guard let item = items[id], item.entry.run == run, item.entry.state == .trashed, !item.held,
+            guard let item = items[id], item.entry.run == run, item.entry.state == .trashed,
                 let trashed = item.entry.trashed, let identity = item.identity,
                 safeToPurge(trashed, original: item.entry.original, identity: identity)
             else { continue }
@@ -693,7 +670,11 @@ package actor TidyJournal {
             if headers[run.id] == nil { runIDs.append(run.id) }
             headers[run.id] = run
         }
-        if let entry = line.entry, items[entry.id] == nil {
+        if var entry = line.entry, items[entry.id] == nil {
+            // The helper deletes the old holding folder when it starts, so there is nothing to put back.
+            if entry.state == .trashed, entry.wasHeld {
+                entry.state = access(SystemRoots.heldFolder, F_OK) == 0 ? .retained : .deleted
+            }
             items[entry.id] = Item(
                 entry: entry, identity: line.identity, unattended: line.unattended == true, admin: line.admin)
             itemIDs.append(entry.id)

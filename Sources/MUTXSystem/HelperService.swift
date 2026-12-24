@@ -5,22 +5,20 @@ import Foundation
 /// it finds on disk; the connection only says who the client is. Tests call it directly with temporary roots.
 package final class SystemHelperService: NSObject, SystemHelperXPC, @unchecked Sendable {
     package let roots: SystemRoots
-    package let store: HeldStore
     /// The connecting user, from the kernel's audit token.
     package let client: uid_t
-    /// Moving, restoring and purging need an administrator, as installing the helper did.
+    /// Deleting needs an administrator, as installing the helper did.
     package let administrator: Bool
     package var census: @Sendable () -> SystemCensus = { SystemCensus.capture() }
     package var clock: @Sendable () -> Date = { Date() }
     package var purger: @Sendable () -> Int32 = SystemHelperService.purgeCache
 
-    /// One action at a time across every connection, so two holds can't race over the same folder.
+    /// One action at a time across every connection, so two deletions can't race over the same folder.
     private static let lock = NSLock()
     nonisolated(unsafe) private static var purged = Date.distantPast
 
     package init(roots: SystemRoots = SystemRoots(), client: uid_t, administrator: Bool) {
         self.roots = roots
-        store = HeldStore(root: roots.held, owner: roots.owner)
         self.client = client
         self.administrator = administrator
     }
@@ -38,41 +36,22 @@ package final class SystemHelperService: NSObject, SystemHelperXPC, @unchecked S
         }
     }
 
-    package func hold(_ request: Data, reply: @escaping @Sendable (Data?, String?) -> Void) {
+    package func remove(_ request: Data, reply: @escaping @Sendable (Data?, String?) -> Void) {
         answer(reply) {
             try requireAdministrator()
             guard request.count < 64 << 10,
-                let request = try? JSONDecoder().decode(SystemHoldRequest.self, from: request)
+                let request = try? JSONDecoder().decode(SystemRemovalRequest.self, from: request)
             else { throw SystemRefusal("The request isn’t one the helper understands.") }
             return try Self.lock.withLock {
-                let now = clock()
-                let checked = try SystemGate(roots: roots, now: now).check(
+                let checked = try SystemGate(roots: roots, now: clock()).check(
                     request.cleanup, path: request.path, hours: request.hours, census: census(),
                     deadline: Date().addingTimeInterval(600))
                 guard checked.candidate.fingerprint == request.fingerprint else {
                     throw SystemRefusal("It changed after MUTX found it.")
                 }
-                return try store.hold(checked, request, date: now)
+                return try SystemRemoval.remove(checked)
             }
         }
-    }
-
-    package func restore(_ id: String, reply: @escaping @Sendable (String?) -> Void) {
-        refuse(reply) {
-            try requireAdministrator()
-            _ = try Self.lock.withLock { try store.restore(id) }
-        }
-    }
-
-    package func purge(_ id: String, graceHours: Int, reply: @escaping @Sendable (String?) -> Void) {
-        refuse(reply) {
-            try requireAdministrator()
-            _ = try Self.lock.withLock { try store.purge(id, graceHours: graceHours, now: clock()) }
-        }
-    }
-
-    package func held(reply: @escaping @Sendable (Data?, String?) -> Void) {
-        answer(reply) { store.held() }
     }
 
     package func purgePageCache(reply: @escaping @Sendable (String?) -> Void) {

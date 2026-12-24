@@ -311,16 +311,18 @@ struct Tidier: Sendable {
     /// loading, replaying and saving took. With `verify`, also walks the disk from scratch right after and lists the
     /// folders whose numbers differ, which only changes made in between should explain. Reads metadata only.
     /// `scope` indexes one folder under its own file instead of the whole volume, for timing against other tools.
-    func index(verify: Bool = false, bench: Bool = false, scope root: String? = nil) async -> HeadlessReport {
+    func index(verify: Bool = false, bench: Bool = false, scope root: String? = nil, homeOnly: Bool = false)
+        async -> HeadlessReport
+    {
         if bench { return await benchmark() }
-        if !verify, root == nil, let shared = environment.sharedIndex() { return resident(shared) }
+        if !verify, root == nil, !homeOnly, let shared = environment.sharedIndex() { return resident(shared) }
         let folder = environment.indexFolder
         let home = environment.indexScope()
         let access = home.fullDiskAccess
         let scope =
             root.map {
                 DiskIndexScope(root: URL(filePath: $0, directoryHint: .isDirectory), fullDiskAccess: access)
-            } ?? home
+            } ?? (homeOnly ? DiskIndexScope.storage(fullDiskAccess: access) : home)
         let opened: (DiskIndex, DiskIndexStatus)
         do {
             guard let result = try await DiskIndex.open(scope, in: folder) else {

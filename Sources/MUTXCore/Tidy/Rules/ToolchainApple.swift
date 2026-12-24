@@ -69,7 +69,7 @@ struct SimulatorRuntimesRule: TidyRule, TidyActionKinds {
         guard FileManager.default.isExecutableFile(atPath: Toolchain.xcrun),
             let result = try? await Command.run(
                 Toolchain.xcrun, ["simctl"] + arguments, in: URL(filePath: "/"),
-                environment: Toolchain.environment, timeout: 20),
+                environment: Toolchain.environment, timeout: 90),
             result.status == 0, !result.truncated
         else { return nil }
         return result.out

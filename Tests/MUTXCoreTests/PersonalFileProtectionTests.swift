@@ -243,7 +243,7 @@ import Testing
         #expect(try String(contentsOf: original.appending(path: "notes.md"), encoding: .utf8) == "new work")
     }
 
-    @Test func theSystemHelperChecksForPersonalFilesBeforeHoldingAndPurging() throws {
+    @Test func theSystemHelperChecksForPersonalFilesBeforeDeleting() throws {
         let fixture = try SystemHelperTests.Fixture()
         let path = fixture.roots.caches + "/org.example"
         try fixture.file(path + "/.hidden/blob")
@@ -255,18 +255,13 @@ import Testing
         #expect(candidate() == nil)
         try FileManager.default.removeItem(atPath: key)
         let fingerprint = try #require(candidate()?.fingerprint)
-        let service = fixture.service()
-        let held = try SystemHelperTests.hold(
-            service,
-            SystemHoldRequest(
-                id: UUID().uuidString, run: UUID().uuidString, cleanup: .libraryCache,
-                path: path, fingerprint: fingerprint, hours: 720))
-        let protected = try fixture.file(held.held + "/.hidden/.envrc", bytes: 0)
+        let protected = try fixture.file(path + "/.hidden/.envrc", bytes: 0)
         #expect(throws: SystemRefusal.self) {
-            _ = try service.store.purge(held.id, graceHours: 24, now: held.date.addingTimeInterval(25 * 3600))
+            try SystemHelperTests.remove(
+                fixture.service(),
+                SystemRemovalRequest(cleanup: .libraryCache, path: path, fingerprint: fingerprint, hours: 720))
         }
         #expect(FileManager.default.fileExists(atPath: protected))
-        #expect(service.store.held().map(\.id) == [held.id])
     }
 
     @Test func ignoresSavedPreviewsFromBeforeNestedFileProtection() throws {

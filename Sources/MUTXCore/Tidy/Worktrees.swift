@@ -1489,7 +1489,7 @@ package enum WorktreeCensus {
 
     /// Dispatch doesn't inherit task-local values or priority. Pass the survey's caches to the blocking walk and run
     /// it at the caller's priority: at utility, a walk's disk reads wait behind every busier process's.
-    private static func offload<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+    static func offload<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
         let cache = SurveyCache.current
         let index = DiskIndex.current
         let shared = SharedIndex.current

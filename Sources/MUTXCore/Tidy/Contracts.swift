@@ -48,8 +48,8 @@ package struct TidyAction: Codable, Sendable, Hashable {
         case pruneWorktrees
         /// A fixed allowlisted command. `arguments[0]` is the absolute executable, the rest its arguments.
         case command
-        /// A root-owned item the system helper moves into its holding folder after checking it again as root.
-        /// `arguments[0]` is the `SystemCleanup` it qualifies for. Undo and the grace purge also go through the helper.
+        /// A root-owned item the system helper deletes for good after checking it again as root.
+        /// `arguments[0]` is the `SystemCleanup` it qualifies for.
         case system
         /// Nothing to do. Shown so coverage stays honest.
         case report

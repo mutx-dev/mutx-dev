@@ -141,7 +141,8 @@ struct CleanupPanel: View {
         let personal = chosen.filter { $0.rule.hasPrefix("personal-") }.reduce(Int64(0)) { $0 &+ $1.promised }
         var lines = ["Anything in use or changed since the scan stays put."]
         if personal > 0 {
-            lines.append("This includes \(Readout.size(personal)) of your music, movies, downloads and apps.")
+            lines.append(
+                "This includes \(Readout.size(personal)) of your music, movies, renders, downloads and apps.")
         }
         if deleting > 0 {
             lines.append(

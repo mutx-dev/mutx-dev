@@ -147,13 +147,36 @@ private actor StorageWorker {
         building = true
         let (scope, folder) = (indexScope, indexFolder)
         Task.detached(priority: .unattended) {
-            _ = try? await DiskIndex.open(scope, in: folder)
+            // Walking home takes hundreds of megabytes that malloc keeps. In a process of its own they all go back.
+            if let program = Bundle.main.executableURL, TidyJournal.identifier.hasPrefix("dev.mutx.desktop"),
+                Bundle.main.bundleIdentifier != nil, scope == .storage(fullDiskAccess: scope.fullDiskAccess)
+            {
+                await Self.run(program, ["--index", "--home", "--json"])
+            } else {
+                _ = try? await DiskIndex.open(scope, in: folder)
+            }
             await relieveMemory()
             await self.built()
         }
     }
 
     private func built() { building = false }
+
+    private static func run(_ program: URL, _ arguments: [String]) async {
+        let process = Process()
+        process.executableURL = program
+        process.arguments = arguments
+        process.qualityOfService = .utility
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        await withCheckedContinuation { done in
+            process.terminationHandler = { _ in done.resume() }
+            do { try process.run() } catch {
+                process.terminationHandler = nil
+                done.resume()
+            }
+        }
+    }
 
     func clear() throws {
         for file in [historyFile, summaryFile] where FileManager.default.fileExists(atPath: file.path) {

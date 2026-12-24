@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 /// The only root-owned cleanups MUTX knows. Each names one folder, a name pattern and its own evidence, and the
-/// helper checks all of it again before it moves anything. There is no general "remove this path".
+/// helper checks all of it again before it deletes anything. There is no general "remove this path".
 package enum SystemCleanup: String, Codable, Sendable, CaseIterable {
     /// `/Applications/Install macOS <name>.app` for a macOS older than the one running.
     case installer
@@ -26,7 +26,7 @@ package struct SystemRoots: Sendable {
     package var simulatorCaches = "/Library/Developer/CoreSimulator/Caches/dyld"
     package var runtimes = "/Library/Developer/CoreSimulator/Profiles/Runtimes"
     package var users = "/Users"
-    /// MUTX's holding folder. Only the helper writes here.
+    /// Where earlier versions kept approved items for a while. The helper deletes it when it starts.
     package var held = SystemRoots.heldFolder
     /// Where xcode-select records the selected developer folder, newest scheme first.
     package var selections = ["/private/var/select/developer_dir", "/private/var/db/xcode_select_link"]
@@ -76,7 +76,7 @@ package struct SystemGate: Sendable {
         self.now = now
     }
 
-    /// An item that passed every check, with its folder still open so the move acts on what was checked.
+    /// An item that passed every check, with its folder still open so deleting acts on what was checked.
     package final class Checked {
         package let parent: Int32
         package let name: String
@@ -116,7 +116,7 @@ package struct SystemGate: Sendable {
         let name = (path as NSString).lastPathComponent
         guard folder == roots.folder(cleanup),
             try evidence(cleanup, name: name, folder: folder, checking: false)
-        else { throw SystemRefusal("It isn’t something the \(cleanup.rawValue) cleanup may move.") }
+        else { throw SystemRefusal("It isn’t something the \(cleanup.rawValue) cleanup may delete.") }
 
         let parent = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard parent >= 0 else {
