@@ -66,7 +66,7 @@ Tools/build.sh debug && open dist/debug/MUTX.app        # also: profile, release
 python3 -m http.server 8080 --bind 127.0.0.1 --directory Site
 ```
 
-A change is done when the "What to check" list in CONTRIBUTING.md passes. Hosted CI (`.github/workflows/mac.yml`, arm64 and Intel) currently doesn't start because of an account billing lock. Run its steps locally and say so in the PR. Run `Tools/budget.sh` (`WINDOW=1` for the window) for changes that add timers, watchers, scans or animation. MUTX and Bollard together stay under 1% CPU and 100 MB, and MUTX's share is 0.5% and 40 MB.
+A change is done when the "What to check" list in CONTRIBUTING.md passes. Hosted CI (`.github/workflows/mac.yml`, arm64 and Intel) is manual only, because an account billing lock stops every hosted job. Run its steps locally and say so in the PR. Run `Tools/budget.sh` (`WINDOW=1` for the window) for changes that add timers, watchers, scans or animation. MUTX and Bollard together stay under 1% CPU and 100 MB, and MUTX's share is 0.5% and 40 MB.
 
 ## Rules
 

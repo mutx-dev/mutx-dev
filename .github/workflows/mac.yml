@@ -1,17 +1,9 @@
 name: MUTX for Mac
-on:
-  pull_request:
-  merge_group:
-  push:
-    branches: [main]
-  workflow_dispatch:
+# Manual only: hosted runners can't start under the account's billing lock.
+on: workflow_dispatch
 
 permissions:
   contents: read
-
-concurrency:
-  group: mac-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   mac:
@@ -45,13 +37,3 @@ jobs:
       - name: Build the Intel app
         if: runner.arch == 'X64'
         run: Tools/build.sh debug
-
-  validation:
-    name: Required Validation
-    runs-on: ubuntu-latest
-    needs: mac
-    if: always()
-    timeout-minutes: 2
-    steps:
-      - name: Require both architectures
-        run: test "${{ needs.mac.result }}" = success
